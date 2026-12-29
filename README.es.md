@@ -78,14 +78,14 @@ Hay un programa listo para usar, para Linux. No hace falta tener Blood.
 
 | Ordenador | Archivo |
 |---|---|
-| PC, de 2013 en adelante | [venacava-linux-x64.tar.gz](https://github.com/anartz/Venacava-1.0/releases/latest/download/venacava-linux-x64.tar.gz) |
-| PC más antiguo | [venacava-linux-x64-old.tar.gz](https://github.com/anartz/Venacava-1.0/releases/latest/download/venacava-linux-x64-old.tar.gz) |
-| ARM, como una Raspberry Pi con un sistema de 64 bits | [venacava-linux-arm64.tar.gz](https://github.com/anartz/Venacava-1.0/releases/latest/download/venacava-linux-arm64.tar.gz) |
+| PC, de 2013 en adelante | [venacava-linux-x64.tar.gz](https://github.com/anartz/Venacava-1.0/raw/main/downloads/venacava-linux-x64.tar.gz) |
+| PC más antiguo | [venacava-linux-x64-old.tar.gz](https://github.com/anartz/Venacava-1.0/raw/main/downloads/venacava-linux-x64-old.tar.gz) |
+| ARM, como una Raspberry Pi con un sistema de 64 bits | [venacava-linux-arm64.tar.gz](https://github.com/anartz/Venacava-1.0/raw/main/downloads/venacava-linux-arm64.tar.gz) |
 
 En un PC, por ejemplo:
 
 ```sh
-curl -L https://github.com/anartz/Venacava-1.0/releases/latest/download/venacava-linux-x64.tar.gz | tar xz
+curl -L https://github.com/anartz/Venacava-1.0/raw/main/downloads/venacava-linux-x64.tar.gz | tar xz
 cd venacava
 ./venacava
 ```
