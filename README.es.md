@@ -7,9 +7,11 @@ programa pequeño, escrito de principio a fin en el lenguaje [Blood](https://git
 Sus páginas no llevan JavaScript, así que funcionan en
 [Hemoglobin](https://github.com/G-man3207/Hemoglobin) y también en los navegadores de siempre.
 
-![La lista de archivos, con una carpeta de vacaciones, una receta y una factura de la luz](docs/files.png)
+![Tu propio Google Drive, en casa. Las fotos en un ordenador y el calendario en un móvil](docs/cover.webp)
 
 ## Qué hace
+
+![La lista de archivos, con una carpeta de vacaciones, una receta y una factura de la luz](docs/files.png)
 
 - **Archivos:** sube archivos o carpetas enteras, crea carpetas, mueve, copia, cambia nombres, busca y
   descarga muchas cosas a la vez en un .zip.
@@ -33,9 +35,9 @@ Tus archivos son archivos normales y están en `venacava-data/users/NOMBRE/files
 .ics y cada contacto un archivo .vcf, en las carpetas de al lado. Para hacer una copia de seguridad, copia
 `venacava-data`.
 
-![Un mes en el calendario, con natación, dentista y las vacaciones del colegio](docs/calendar.png)
+![Todas las fotos, mes a mes, con el aspecto oscuro, y una puesta de sol en un móvil](docs/photos.webp)
 
-![Los contactos, por orden alfabético](docs/contacts.png)
+![Un mes en el calendario, y un contacto con foto, teléfonos y cumpleaños](docs/days.webp)
 
 ## Lo ligera que es
 
@@ -54,6 +56,8 @@ Medido en Linux de 64 bits:
 | Un .zip de 9 GB | Se hace mientras se descarga, con 27 MB de memoria |
 
 ## Dónde funciona
+
+![Funciona en todos los navegadores: primero Hemoglobin, y luego Chrome, Edge, Firefox y Safari](docs/browsers.webp)
 
 El servidor va en Linux de 64 bits con glibc 2.34 o posterior (Ubuntu 22.04, Debian 12 o más nuevos), en
 un PC o en un ordenador ARM, como una Raspberry Pi con un sistema de 64 bits.
@@ -122,6 +126,8 @@ puede cambiar la aplicación de la que vienen.
 
 ## Mantener una carpeta al día
 
+![Una carpeta de un ordenador y los archivos del servidor de casa, unidos por dos venas, una en cada sentido](docs/sync.webp)
+
 `venacava sync` mantiene iguales una carpeta de un ordenador con Linux y tus archivos del servidor, en los dos
 sentidos, mientras esté en marcha:
 
@@ -161,6 +167,8 @@ WantedBy=default.target
 ```
 
 ## HTTPS
+
+![HTTPS incluido: lleva MitralS dentro. Una gota pasa por una válvula que solo se abre hacia un lado](docs/https.webp)
 
 `--https home` cifra las conexiones dentro de casa, con certificados de una autoridad que es solo de tu
 servidor. Instala `venacava-data/https/authority.pem` una vez en cada dispositivo y los navegadores se

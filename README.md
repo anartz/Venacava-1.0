@@ -7,9 +7,11 @@ written from end to end in the [Blood](https://github.com/anomalyco/blood) langu
 JavaScript, so they work in [Hemoglobin](https://github.com/G-man3207/Hemoglobin) as well as in the
 browsers that everybody has.
 
-![The list of files, with a folder of holidays, a recipe and an electricity bill](docs/files.png)
+![Your own Google Drive, at home. The photos on a computer and the calendar on a phone](docs/cover.webp)
 
 ## What it does
+
+![The list of files, with a folder of holidays, a recipe and an electricity bill](docs/files.png)
 
 - **Files:** upload files or whole folders, make folders, move, copy, rename, search, and download many
   things at once as a .zip.
@@ -30,9 +32,9 @@ browsers that everybody has.
 Your files are ordinary files in `venacava-data/users/NAME/files`. Each event is an .ics file and each contact
 a .vcf file, in the folders next to it. To make a backup, copy `venacava-data`.
 
-![A month in the calendar, with swimming, a dentist and the school holidays](docs/calendar.png)
+![Every photo, month by month, in the dark look, and a sunset on a phone](docs/photos.webp)
 
-![The contacts, in alphabetical order](docs/contacts.png)
+![A month in the calendar, and a contact with a photo, telephones and a birthday](docs/days.webp)
 
 ## How light it is
 
@@ -51,6 +53,8 @@ Measured on 64-bit Linux:
 | A .zip of 9 GB | Made while it is downloaded, with 27 MB of memory |
 
 ## Where it works
+
+![Works in every browser: Hemoglobin first, then Chrome, Edge, Firefox and Safari](docs/browsers.webp)
 
 The server runs on 64-bit Linux with glibc 2.34 or later (Ubuntu 22.04, Debian 12, or newer), on a PC or
 on an ARM computer such as a Raspberry Pi with a 64-bit system.
@@ -118,6 +122,8 @@ they come from can change them.
 
 ## Keeping a folder in step
 
+![A folder on a computer and the files on the server at home, joined by two veins, one each way](docs/sync.webp)
+
 `venacava sync` keeps a folder on a Linux computer and your files on the server the same, both ways, for as
 long as it runs:
 
@@ -156,6 +162,8 @@ WantedBy=default.target
 ```
 
 ## HTTPS
+
+![HTTPS included: MitralS is inside. A drop passes through a valve that opens one way only](docs/https.webp)
 
 `--https home` encrypts the connections within your home, with certificates from an authority that belongs
 to your server alone. Install `venacava-data/https/authority.pem` once on each device, and browsers trust
