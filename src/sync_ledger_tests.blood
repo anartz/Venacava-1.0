@@ -1,0 +1,99 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 anartz
+namespace venacava.sync_ledger
+
+priv fn look(n: u64) -> venacava.sync_plan.Look { venacava.sync_plan.Look { size: n, modified: n.to_i64() - 5, id: n + 2, touched: n.to_i64() + 3 } }
+priv fn there(n: u64) -> venacava.sync_plan.Look { venacava.sync_plan.Look { size: n, modified: n.to_i64() - 5, id: n + 2, touched: 0 } }
+priv fn file(n: u64) -> venacava.sync_plan.Saved { venacava.sync_plan.Saved { folder: false, here: look(n), there: there(n * 2), hash: "0123456789abcdef0123456789abcdef" } }
+
+priv fn folder(n: u64) -> venacava.sync_plan.Saved {
+    let x = venacava.sync_plan.Look { size: 0, modified: 0, id: n, touched: 0 }
+    venacava.sync_plan.Saved { folder: true, here: x, there: x, hash: "" }
+}
+
+/// All that a ledger knows, as text.
+priv fn told(list: Vec<(str, venacava.sync_plan.Saved)>) -> str {
+    let out = std.bytes.Bytes.new()
+    for (path, s) in list { push_saved(mut out, path, s) }
+    out.into_str_lossy()
+}
+
+test "what was put down is there again" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("venacava")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = "${dir.path()}/ledger"
+        let l = Ledger.open(path)?
+        defer Ledger.drop(move l)
+        l.put("Photos", folder(7), .None)
+        // One from before 1970, whose time is below zero.
+        l.put("Photos/a  b.jpg", file(1), .Some(dir.path()))
+        l.put("Photos/ñ", file(100), .None)
+        l.put("gone", file(3), .None)
+        l.forget("gone")
+        l.moved("Photos", "Old photos")
+        l.settle(true)?
+        // This one never reaches the disk.
+        l.put("late", file(4), .None)
+        let m = Ledger.open(path)?
+        defer Ledger.drop(move m)
+        assert told(m.all) == told([("Old photos", folder(7)), ("Old photos/a  b.jpg", file(1)), ("Old photos/ñ", file(100))])
+        assert m.all[1].1.here == look(1) && m.all[1].1.there == there(1 * 2) && m.all[0].1.folder
+        // Once there is much history, it is written anew, and is as good as before.
+        m.forget("Old photos")
+        m.forget("Old photos/a  b.jpg")
+        m.forget("Old photos/ñ")
+        for n in 0..1100 { m.put("x", file(n), .None) }
+        m.put("x", file(9), .None)
+        m.settle(true)?
+        assert std.sys.Fs.read_text(path)?.split("\n").len() > 1000
+        m.finish([("x", file(9))])?
+        assert std.sys.Fs.read_text(path)?.split("\n").len() == 3
+        m.put("y", file(10), .None)
+        m.settle(true)?
+        let n = Ledger.open(path)?
+        defer Ledger.drop(move n)
+        assert told(n.all) == told([("x", file(9)), ("y", file(10))])
+    }
+}
+
+test "being cut off at any byte costs no more than the last lines" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("venacava")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = "${dir.path()}/ledger"
+        let l = Ledger.open(path)?
+        defer Ledger.drop(move l)
+        for n in 1..4 { l.put("f$n", file(n), .None) }
+        l.settle(true)?
+        let whole = std.sys.Fs.read(path)?
+        let least: u64 = 0
+        for end in TITLE.len() + 1..whole.len() + 1 {
+            std.sys.Fs.write(path, std.slice.to_vec(whole[0..end]))?
+            let m = Ledger.open(path)?
+            defer Ledger.drop(move m)
+            let all = m.all.clone()
+            for i in 0..all.len() { assert all[i].0 == "f${i + 1}" && all[i].1.here == look(i + 1) }
+            assert all.len() >= least
+            least = all.len()
+        }
+        assert least == 3
+    }
+}
+
+test "another file isn't taken for this one" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("venacava")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = "${dir.path()}/ledger"
+        std.sys.Fs.write(path, std.slice.to_vec("a letter\nto somebody\n"))?
+        let opened: Option<Ledger> = try Ledger.open(path)
+        match move opened {
+            .Some(l) => {
+                l.drop()
+                assert false
+            }
+            .None => assert std.sys.Fs.read_text(path)? == "a letter\nto somebody\n"
+        }
+    }
+}

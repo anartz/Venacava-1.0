@@ -1,0 +1,346 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 anartz
+/// What a program that keeps a folder in step asks the server, besides WebDAV: whether anything
+/// changed, what there is, and what is in some files.
+///
+///     GET /sync/tree       all files and folders, one per line; with `If-None-Match`, only news
+///     POST /sync/hashes    the BLAKE3 hashes of the files whose paths are in the body
+namespace venacava.sync_tree
+
+/// The first line of a list. Another way to write one would get another number.
+pub const TITLE: str = "vena-cava-tree 1"
+
+priv const SECOND: i64 = 1_000_000_000
+
+/// A folder as it was when it was read. New, deleted and renamed files change its time.
+priv struct Folder { path: str, modified: i64 }
+
+/// All that is in somebody's folder, or in one on another computer.
+pub struct Tree {
+    pub text: std.bytes.Bytes
+    /// Stands for the whole of `text`.
+    pub mark: str
+    /// Names that can't be written in a list, or not all of them if there are many.
+    pub strange: Vec<str>
+    priv folders: Vec<Folder>
+}
+
+/// What is known about somebody's files from the last time.
+priv struct Known { user: str, mark: str, folders: Vec<Folder>, at: u64 }
+
+pub struct Watches { priv all: Mutex<Vec<Known>> }
+
+pub fn Watches.new() -> Watches { Watches { all: Mutex.new([]) } }
+
+pub fn Watches.close(move w: Watches) {
+    let Watches { all } = move w
+    let _ = Mutex.into_inner(move all)
+}
+
+/// Files that other programs change in place leave no trace in their folder. They are looked for
+/// after so many seconds.
+priv const LOOK_CLOSELY: u64 = 60
+
+priv fn Watches.of(w: Watches, user: str) -> Option<Known> {
+    w.all.with { mut all =>
+        for x in all { if x.user == user { return .Some(x.clone()) } }
+        .None
+    }
+}
+
+priv fn Watches.keep(w: Watches, known: Known) {
+    w.all.with { mut all =>
+        all.retain { x => x.user != known.user }
+        all.push(known.clone())
+    }
+}
+
+/// Whether `mark` still stands for all files of `user`. For that only the folders are looked at.
+priv fn Watches.is_still(w: Watches, user: str, root: str, mark: str) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    let known = w.of(user) ?? return false
+    if known.mark != mark || std.sys.Clock.now() - known.at > LOOK_CLOSELY * 1_000_000_000 { return false }
+    for f in known.folders {
+        let s = std.sys.Fs.stat("$root/${f.path}") catch { std.sys.IoError { .. } => return false }
+        if s.modified.ns != f.modified { return false }
+    }
+    true
+}
+
+/// Reads all that is in the folder `root`.
+///
+/// Each line has how deep it is, then `d ID NAME` for a folder, `f SIZE TIME ID NAME` for a file,
+/// or `x NAME` for something that has to be left alone; numbers are in hex. What is in a folder
+/// comes right behind it. The last line begins with `=`, or with `~` if so much was going on that
+/// something may be missing which was only moved.
+///
+/// With `closely`, a file has one more number behind its ID: when its content, its name or its
+/// rights were changed. That is of no use to others.
+pub fn read(root: str, closely: bool) -> Tree needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let tree = read_once(root, closely)?
+    for wait in [20i64, 100, 400] {
+        if is_calm(root, mut tree)? { return tree }
+        std.sys.Clock.sleep(std.time.Duration { ns: wait * 1_000_000 })
+        tree = read_once(root, closely)?
+    }
+    if !is_calm(root, mut tree)? {
+        // Such a list is good for once, so its mark never fits again.
+        tree.text.push_str("~\n")
+        tree.mark = "\"busy-${std.sys.Clock.wall().ns}\""
+    }
+    tree
+}
+
+/// Ends a list, unless a folder changed while it was being read.
+priv fn is_calm(root: str, mut tree: Tree) -> bool needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let now = std.sys.Clock.wall().ns
+    for i in 0..tree.folders.len() {
+        let s = std.sys.Fs.stat("$root/${tree.folders[i].path}") catch {
+            e => {
+                if e.kind is .NotFound | .NotDir { return false }
+                fail e
+            }
+        }
+        if s.modified.ns != tree.folders[i].modified { return false }
+        // The clock of the disk has ticks. A change within the same one can't be seen, so what
+        // changed just now is read once more the next time.
+        if now - s.modified.ns < 2 * SECOND { tree.folders[i].modified = 0 }
+    }
+    let hash = std.hash.blake3(tree.text.view_of())
+    tree.mark = "\"${std.enc.hex_str(hash[0..16])}\""
+    tree.text.push_str("=\n")
+    true
+}
+
+/// Something that is still to be written down.
+priv struct Next { path: str, name: str, kind: std.sys.FileKind, depth: u64 }
+
+priv fn read_once(root: str, closely: bool) -> Tree needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out = std.bytes.Bytes.new()
+    out.push_str("$TITLE\n")
+    let folders: Vec<Folder> = []
+    let waiting: Vec<Next> = []
+    let strange: Vec<str> = []
+    open(root, "", 0, mut folders, mut waiting, mut strange)?
+    while (try waiting.pop()).ok() is .Some(x) {
+        let sort = "x"
+        let numbers: Vec<u64> = []
+        if x.kind is .Dir | .File {
+            // It may have gone in the meantime.
+            let s = std.sys.Fs.stat("$root/${x.path}") catch { std.sys.IoError { .. } => continue }
+            if s.kind is .File {
+                sort = "f"
+                numbers = [s.len, s.modified.ns.to_u64(), s.inode]
+                if closely { numbers.push(s.changed.ns.to_u64()) }
+            } else if s.kind is .Dir && (try open(root, x.path, x.depth + 1, mut folders, mut waiting, mut strange)).is_ok() {
+                // What is in a folder that can't be read must not look as if it were deleted.
+                sort = "d"
+                numbers = [s.inode]
+            }
+        }
+        out.push_u64(x.depth)
+        out.push_byte(' ')
+        out.push_str(sort)
+        for n in numbers {
+            out.push_byte(' ')
+            out.push_hex(n, 1, .Lower)
+        }
+        out.push_byte(' ')
+        out.push_str(x.name)
+        out.push_byte('\n')
+    }
+    Tree { text: out, mark: "", folders, strange }
+}
+
+/// Puts what is in a folder on top of `waiting`, the first name last.
+priv fn open(root: str, path: str, depth: u64, mut folders: Vec<Folder>, mut waiting: Vec<Next>, mut strange: Vec<str>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let place = if path.is_empty() { root.clone() } else { "$root/$path" }
+    let before = std.sys.Fs.stat(place)?
+    let found = std.sys.Fs.list_lossless(place)?
+    folders.push(Folder { path: path.clone(), modified: before.modified.ns })
+    found.entries.sort_by { a, b => b.name.cmp(a.name) }
+    let inside = if path.is_empty() { "" } else { "$path/" }
+    for raw in found.invalid { if strange.len() < 20 { strange.push("$inside${std.text.from_utf8_lossy(raw)}") } }
+    for item in found.entries {
+        if !venacava.paths.is_name(item.name) {
+            if strange.len() < 20 { strange.push("$inside${item.name}") }
+            continue
+        }
+        waiting.push(Next { path: "$inside${item.name}", name: item.name.clone(), kind: item.kind, depth })
+    }
+}
+
+/// A list that was read, in the order of `sync_plan.by_path`.
+pub struct List {
+    pub things: Vec<(str, venacava.sync_plan.Thing)>
+    /// What has to be left alone, with all that is in it.
+    pub alone: Vec<str>
+    /// What a synchroniser left there for itself.
+    pub leftovers: Vec<(str, venacava.sync_plan.Thing)>
+    /// Whether nothing was going on, so that what isn't in the list isn't there.
+    pub calm: bool
+}
+
+/// Files that programs keep only while they run, and those that nobody would miss.
+pub fn is_passing(name: str) -> bool {
+    if venacava.dav.is_litter(name) { return true }
+    if !name.starts_with(".") { return false }
+    for start in [".venacava-", ".goutputstream-", ".fuse_hidden", ".nfs", ".Trash-"] { if name.starts_with(start) { return true } }
+    name.ends_with(".swp") || name.ends_with(".swx")
+}
+
+/// Reads what `read` wrote. Nothing comes back unless all of it is there and makes sense: what is
+/// missing in a list would be taken for deleted.
+pub fn parse(text: [u8], closely: bool) -> Option<List> {
+    let list = List { things: [], alone: [], leftovers: [], calm: false }
+    // The folders that the line is in, each with its path, and whether they are of interest.
+    let open: Vec<(str, bool)> = []
+    let at: u64 = 0
+    let first = true
+    let last = ""
+    while at < text.len() {
+        let end = std.bytes.find_byte(text, at, text.len(), '\n')
+        if end == text.len() { return .None }
+        let line = std.text.from_utf8_slice(text[at..end]) ?? return .None
+        at = end + 1
+        if first {
+            if line != TITLE { return .None }
+            first = false
+            continue
+        }
+        if line == "=" || line == "~" {
+            if at != text.len() { return .None }
+            list.calm = line == "="
+            return .Some(list)
+        }
+        let rest = line.splitn(" ", 3)
+        if rest.len() != 3 { return .None }
+        let depth = std.num.parse_u64(rest[0]) ?? return .None
+        if depth > open.len() { return .None }
+        open.truncate(depth)
+        let sort = rest[1]
+        let count: u64 = if sort == "f" { if closely { 4 } else { 3 } } else if sort == "d" { 1 } else { 0 }
+        let parts = rest[2].splitn(" ", count + 1)
+        if parts.len() != count + 1 { return .None }
+        let numbers: Vec<u64> = []
+        for i in 0..count { numbers.push(std.num.parse_u64_radix(parts[i], 16) ?? return .None) }
+        let name = parts[count].clone()
+        if !venacava.paths.is_name(name) { return .None }
+        let path = if depth == 0 { name.clone() } else { "${open[depth - 1].0}/$name" }
+        let counts = !is_passing(name) && (depth == 0 || open[depth - 1].1)
+        // A list in another order would be compared wrongly.
+        if !last.is_empty() && !(venacava.sync_plan.by_path(last, path) is .Less) { return .None }
+        last = path.clone()
+        match sort {
+            "d" | "f" => {
+                let folder = sort == "d"
+                let look = if folder {
+                    venacava.sync_plan.Look { size: 0, modified: 0, id: numbers[0], touched: 0 }
+                } else {
+                    venacava.sync_plan.Look { size: numbers[0], modified: numbers[1].to_i64(), id: numbers[2], touched: if closely { numbers[3].to_i64() } else { 0 } }
+                }
+                let thing = venacava.sync_plan.Thing { folder, look }
+                if counts { list.things.push((path.clone(), thing)) }
+                if name.starts_with(venacava.sync_here.OWN) { list.leftovers.push((path.clone(), thing)) }
+                if folder { open.push((path, counts)) }
+            }
+            "x" => if counts { list.alone.push(path) }
+            _ => return .None
+        }
+    }
+    .None
+}
+
+/// The version of a file on the server, as `files.Entry.etag` writes it.
+pub fn etag(look: venacava.sync_plan.Look) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_byte('"')
+    out.push_hex(look.size, 1, .Lower)
+    out.push_byte('-')
+    out.push_hex(look.modified.to_u64(), 1, .Lower)
+    out.push_byte('"')
+    out.into_str_lossy()
+}
+
+/// Answers whoever has shown to be `user`.
+pub fn answer(a: venacava.app.App, mut c: venacava.wire.Conn, r: venacava.wire.Request, user: str)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { venacava.wire.Hangup, venacava.dav.No } {
+    if r.path == "/sync/tree" && r.method == "GET" { return tree(a, mut c, r, user)? }
+    if r.path == "/sync/hashes" && r.method == "POST" { return hashes(a, mut c, user)? }
+    fail venacava.dav.No { status: if r.path == "/sync/tree" || r.path == "/sync/hashes" { 405 } else { 404 } }
+}
+
+priv fn tree(a: venacava.app.App, mut c: venacava.wire.Conn, r: venacava.wire.Request, user: str)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { venacava.wire.Hangup, venacava.dav.No } {
+    let root = a.store.home(user).files()
+    let known = r.header_or("If-None-Match", "")
+    let h = venacava.wire.Headers.new()
+    h.set("Content-Type", "text/plain; charset=utf-8")
+    h.set("Cache-Control", "private, no-cache")
+    if !known.is_empty() && a.watches.is_still(user, root, known) {
+        h.set("ETag", known)
+        return c.reply(304, h, "")?
+    }
+    let now = std.sys.Clock.now()
+    let t = read(root, false) catch { _ => fail venacava.dav.No { status: 500 } }
+    h.set("ETag", t.mark)
+    a.watches.keep(Known { user: user.clone(), mark: t.mark.clone(), folders: t.folders.clone(), at: now })
+    if known == t.mark { return c.reply(304, h, "")? }
+    c.reply(200, h, t.text.view_of())?
+}
+
+/// The most that a list of paths may take.
+priv const MOST_PATHS: u64 = 4 * 1024 * 1024
+
+/// Sends a line for each path in the body: `HASH SIZE TIME ID`, or `-` for what can't be read.
+/// Empty lines in between only say that a long file is still being read.
+priv fn hashes(a: venacava.app.App, mut c: venacava.wire.Conn, user: str)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { venacava.wire.Hangup, venacava.dav.No } {
+    let home = a.store.home(user)
+    let paths = (c.read_all(MOST_PATHS)? ?? fail venacava.dav.No { status: 413 }).into_str_lossy()
+    let h = venacava.wire.Headers.new()
+    h.set("Content-Type", "text/plain; charset=utf-8")
+    c.start(200, h, .None)?
+    let out = std.bytes.Bytes.new()
+    for path in paths.split("\n") {
+        if path.is_empty() { continue }
+        out.push_str(hash_line(mut c, home, path)?)
+        out.push_byte('\n')
+        if out.len() > 4096 {
+            c.send(out.view_of())?
+            out.clear()
+        }
+    }
+    c.send(out.view_of())?
+    c.done()?
+}
+
+priv fn hash_line(mut c: venacava.wire.Conn, home: venacava.files.Home, path: str) -> str
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { venacava.wire.Hangup } {
+    let place = venacava.paths.Place.parse(path) ?? return "-"
+    let entry = home.stat(place) ?? return "-"
+    if entry.folder { return "-" }
+    let fd = home.open(place) ?? return "-"
+    defer std.sys.Fs.close_quiet(move fd)
+    let was = std.sys.Fs.stat_fd(fd) ?? return "-"
+    let sum = std.hash.Blake3.new()
+    let piece = std.bytes.Bytes.with_capacity(venacava.wire.PIECE)
+    let at: u64 = 0
+    while true {
+        piece.clear()
+        let n = std.sys.Fs.read_at(fd, at, venacava.wire.PIECE, mut piece) ?? return "-"
+        if n == 0 { break }
+        sum.update(piece.view_of())
+        at += n
+        if at % (256 * 1024 * 1024) < n { c.send("\n")? }
+    }
+    let now = std.sys.Fs.stat_fd(fd) ?? return "-"
+    if at != was.len || now.len != was.len || now.modified.ns != was.modified.ns { return "-" }
+    let hash = sum.finish()
+    let line = std.bytes.Bytes.new()
+    line.push_str(std.enc.hex_str(hash[0..16]))
+    for n in [was.len, was.modified.ns.to_u64(), was.inode] {
+        line.push_byte(' ')
+        line.push_hex(n, 1, .Lower)
+    }
+    line.into_str_lossy()
+}

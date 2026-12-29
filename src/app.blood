@@ -20,6 +20,7 @@ pub struct App {
     pub shelves: venacava.shelf.Shelves
     /// What all connections come through. It knows about the certificates.
     pub door: MitralS.Door
+    pub watches: venacava.sync_tree.Watches
 }
 
 /// `hint` is what the zone may be called.
@@ -39,15 +40,17 @@ pub fn App.open(data: str, code: str, hint: str, door: MitralS.Settings) -> App
         busy: std.sync.Semaphore.new(2)
         guests: std.sync.Atomic.new(0u32)
         locks: venacava.dav.Locks.new()
+        watches: venacava.sync_tree.Watches.new()
     }
 }
 
 pub fn App.close(move a: App) {
-    let App { store, locks, shelves, door, .. } = move a
+    let App { store, locks, shelves, door, watches, .. } = move a
     MitralS.Door.close(move door)
     venacava.shelf.Shelves.close(move shelves)
     venacava.store.Store.close(move store)
     venacava.dav.Locks.close(move locks)
+    venacava.sync_tree.Watches.close(move watches)
 }
 
 /// The certificates can't be made or read.
@@ -123,7 +126,7 @@ priv fn cookie_text(r: venacava.wire.Request, name: str, value: str, path: str, 
 
 /// Answers one request, whatever comes of it.
 pub fn App.serve(a: App, mut c: venacava.wire.Conn, r: venacava.wire.Request) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { venacava.wire.Hangup } {
-    if r.path == "/dav" || r.path.starts_with("/dav/") {
+    if r.path == "/dav" || r.path.starts_with("/dav/") || r.path.starts_with("/sync/") {
         venacava.dav.serve(a, mut c, r)?
         return
     }

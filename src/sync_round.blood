@@ -1,0 +1,1020 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 anartz
+/// Makes a folder here and the files on the server the same. A round looks at both, plans, and
+/// then does one thing after the other.
+///
+/// Nothing in here trusts that the world stood still since the plan was made. The server is told
+/// which version a request is about and refuses if there is another one by then, and here every
+/// file is looked at again right before it is touched. What doesn't fit any more is left for the
+/// next round. What is replaced or deleted by one side goes to a trash on the other.
+namespace venacava.sync_round
+
+pub enum Trouble {
+    /// The server can't be reached. That may pass.
+    Away { why: str }
+    /// Somebody has to do something about it first.
+    Stop { why: str }
+    /// A test ended the round at this point, as a power cut would.
+    Cut
+}
+
+pub struct Settings {
+    pub target: venacava.sync_link.Target
+    /// The folder on this computer, and the one for what has to be remembered about it.
+    pub folder: str
+    pub state: str
+    /// What this computer is called in the names of conflicting files.
+    pub host: str
+    /// For how long nobody may have written to a file before it is sent, in nanoseconds.
+    pub rest: i64
+    /// Whether most of the files may be deleted at once.
+    pub allow: bool
+    pub quiet: bool
+}
+
+/// Something that didn't work, and when to try it again.
+priv struct Grudge { path: str, until: u64, wait: u64, tries: u64, why: str }
+
+/// What a round came to.
+@derive(Copy, Eq, Show)
+pub struct Outcome {
+    /// How many files and folders were sent, fetched, moved or deleted.
+    pub done: u64
+    /// Whether something changed in the meantime, so that another round should follow soon.
+    pub again: bool
+    /// Whether something couldn't be done.
+    pub stuck: bool
+}
+
+pub linear struct Keeper {
+    priv s: Settings
+    priv link: venacava.sync_link.Link
+    priv ledger: venacava.sync_ledger.Ledger
+    /// The sign in the folder. As long as this is open, no other synchroniser can work there.
+    priv sign: std.os.Fd
+    /// What stands for all files on each side, if both were the same after the last round.
+    priv mark_here: str
+    priv mark_there: str
+    /// What the server has that can't be synchronised, from its last list.
+    priv alone_there: Vec<str>
+    priv grudges: Vec<Grudge>
+    /// What was said already and needn't be said in every round.
+    priv told: Set<str>
+    priv now: Outcome
+    /// Whether this round changed something here, and on the server.
+    priv touched_here: bool
+    priv touched_there: bool
+    /// Tests end a round after so many steps.
+    pub fuse: u64
+}
+
+priv const SECOND: i64 = 1_000_000_000
+
+/// Prepares a folder. Whoever calls this has a connection already.
+pub fn Keeper.open(s: Settings, move link: venacava.sync_link.Link) -> Keeper needs { std.sys.Host } fails { Trouble } {
+    let ready = try prepare(s)
+    match move ready {
+        .Ok(pair) => {
+            let (ledger, sign) = move pair
+            Keeper { s: s.clone(), link, ledger, sign, mark_here: "", mark_there: "", alone_there: [], grudges: [], told: Set.new(), now: Outcome { done: 0, again: false, stuck: false }, touched_here: false, touched_there: false, fuse: std.u64.MAX }
+        }
+        .Err(e) => {
+            venacava.sync_link.Link.close(move link)
+            fail e
+        }
+    }
+}
+
+pub fn Keeper.close(move k: Keeper) needs { std.sys.Host } {
+    let Keeper { link, ledger, sign, .. } = move k
+    venacava.sync_link.Link.close(move link)
+    venacava.sync_ledger.Ledger.drop(move ledger)
+    std.sys.Fs.close_quiet(move sign)
+}
+
+priv fn local(what: str, e: std.sys.IoError) -> Trouble { .Stop { why: "$what: $e" } }
+
+/// Opens what is known about the folder, and makes sure that it is the right one and that nobody
+/// else works in it.
+priv fn prepare(s: Settings) -> (venacava.sync_ledger.Ledger, std.os.Fd) needs { std.sys.Fs, std.sys.Clock } fails { Trouble } {
+    let ledger = venacava.sync_ledger.Ledger.open("${s.state}/state") catch {
+        std.sys.IoError { kind, path } => fail local("can't use the folder ${s.state}", std.sys.IoError { kind, path }),
+        venacava.sync_ledger.Damaged {} => fail .Stop { why: "${s.state}/state is damaged, or from another version. Without that file both sides are compared anew, and nothing is deleted" },
+    }
+    let sign = try sign_in(s, !ledger.all.is_empty())
+    match move sign {
+        .Ok(fd) => (ledger, fd)
+        .Err(e) => {
+            venacava.sync_ledger.Ledger.drop(move ledger)
+            fail e
+        }
+    }
+}
+
+priv fn sign_in(s: Settings, known: bool) -> std.os.Fd needs { std.sys.Fs } fails { Trouble } {
+    let place = "${s.folder}/${venacava.sync_here.SIGN}"
+    let id = venacava.sync_here.name_in(s.state)
+    let old = std.sys.Fs.read_text(place) ?? ""
+    if known && !old.contains(id) && !s.allow {
+        fail .Stop { why: "${s.folder} isn't the folder that was kept in step, or not all of it is there. Is its disk connected? If its files are really gone and should be deleted on the server too, use --allow-deletions" }
+    }
+    std.sys.Fs.make_dir_all(s.folder) catch { e => fail local("can't use the folder ${s.folder}", e) }
+    let fd = std.sys.Fs.open(place, .ReadWriteCreate) catch { e => fail local("can't write to the folder ${s.folder}", e) }
+    let signed = try {
+        std.sys.Fs.lock(fd, .ExclusiveNonBlocking)?
+        if !old.contains(id) {
+            let head = if old.is_empty() { "This folder is kept in step by Vena Cava, which stops if this file is missing, as its disk may be missing too.\n" } else { "" }
+            let _ = std.sys.Fs.write_at(fd, std.sys.Fs.size(fd)?, "$head$id\n")?
+        }
+    }
+    if signed is .Err(e) {
+        std.sys.Fs.close_quiet(move fd)
+        if e.kind is .WouldBlock { fail .Stop { why: "another synchroniser is at work in ${s.folder}" } }
+        fail local("can't write to the folder ${s.folder}", e)
+    }
+    fd
+}
+
+/// Says something in one line, whatever the names in it are made of.
+priv fn Keeper.tell(k: Keeper, line: str) needs { std.sys.Stdio } {
+    if k.s.quiet { return }
+    let bytes: [u8] = line
+    let out = std.bytes.Bytes.with_capacity(bytes.len() + 1)
+    for b in bytes { out.push_byte(if b < 32 || b == 127 { '?' } else { b }) }
+    std.sys.Stdio.write_out("${out.into_str_lossy()}\n") ?? ()
+}
+
+/// Says something that stays true for a while, but only once.
+priv fn Keeper.mention(mut k: Keeper, line: str) needs { std.sys.Stdio } { if k.told.insert(line.clone()) { k.tell(line) } }
+
+/// A place where a test may end the round.
+priv fn Keeper.step(mut k: Keeper) fails { Trouble } {
+    if k.fuse == 0 { fail .Cut }
+    k.fuse -= 1
+}
+
+priv fn Keeper.at(k: Keeper, path: str) -> str { "${k.s.folder}/$path" }
+
+/// The address of a file on the server.
+priv fn url(path: str) -> str { "/dav/${(venacava.paths.Place.parse(path) ?? venacava.paths.Place.top()).url()}" }
+
+/// Turns answers that concern more than one file into troubles.
+priv fn sound(r: venacava.sync_link.Reply) fails { Trouble } {
+    match r.status {
+        401 => fail .Stop { why: "the server doesn't accept this name and password. To give another password, use --password-file or VENACAVA_PASSWORD once" }
+        429 => fail .Away { why: "there were too many wrong passwords, so it wants a pause" }
+        502 | 503 | 504 => fail .Away { why: "what stands in front of it can't reach it (${r.status})" }
+        301 | 302 | 307 | 308 => fail .Stop { why: "the server sends all requests elsewhere, to ${r.header("location")}. Use that address" }
+        _ => {}
+    }
+}
+
+priv fn of_link(t: venacava.sync_link.Trouble) -> Trouble {
+    match t {
+        .Away { why } => .Away { why: why.clone() }
+        .Unsafe { why } => .Stop { why: why.clone() }
+    }
+}
+
+/// Sends a request without a body, or with a short one, and leaves the answer's body unread.
+priv fn Keeper.ask(mut k: Keeper, method: str, path: str, headers: Vec<(str, str)>, body: [u8]) -> venacava.sync_link.Reply needs { std.sys.Host } fails { Trouble } {
+    let r = k.link.ask(method, path, headers, body) catch { t => fail of_link(t) }
+    sound(r)?
+    r
+}
+
+/// The same when only the number of the answer matters.
+priv fn Keeper.tell_server(mut k: Keeper, method: str, path: str, headers: Vec<(str, str)>) -> u16 needs { std.sys.Host } fails { Trouble } {
+    let r = k.ask(method, path, headers, "")?
+    k.link.skip() catch { t => fail of_link(t) }
+    if r.status < 300 { k.touched_there = true }
+    r.status
+}
+
+/// The list of all that the server has, or nothing if it is as after the last round.
+priv fn Keeper.fetch_list(mut k: Keeper) -> Option<(venacava.sync_tree.List, str)> needs { std.sys.Host } fails { Trouble } {
+    let headers: Vec<(str, str)> = [("Accept-Encoding", "gzip")]
+    if !k.mark_there.is_empty() { headers.push(("If-None-Match", k.mark_there.clone())) }
+    let r = k.ask("GET", "/sync/tree", headers, "")?
+    if r.status == 304 { return .None }
+    if r.status == 404 { fail .Stop { why: "there is no Vena Cava at that address, or one that is too old" } }
+    if r.status != 200 { fail .Away { why: "it can't list its files (${r.status})" } }
+    let text = k.link.text(r) catch { t => fail of_link(t) }
+    let list = venacava.sync_tree.parse(text.view_of(), false) ?? fail .Away { why: "its list of files makes no sense" }
+    .Some((list, r.header("etag")))
+}
+
+/// Asks the server for the hashes of files, together with the versions that they are of.
+priv fn Keeper.fetch_hashes(mut k: Keeper, paths: Vec<str>) -> Map<str, (str, venacava.sync_plan.Look)> needs { std.sys.Host } fails { Trouble } {
+    let out: Map<str, (str, venacava.sync_plan.Look)> = Map.new()
+    let from: u64 = 0
+    while from < paths.len() {
+        let to = std.num.min(from + 500, paths.len())
+        let body = ""
+        for i in from..to { body.push("${paths[i]}\n") }
+        let r = k.ask("POST", "/sync/hashes", [("Content-Type", "text/plain; charset=utf-8")], body)?
+        if r.status != 200 { fail .Away { why: "it can't read its files (${r.status})" } }
+        let text = (k.link.text(r) catch { t => fail of_link(t) }).into_str_lossy()
+        for line in text.split("\n") {
+            if line.is_empty() { continue }
+            if from == to { fail .Away { why: "its answer makes no sense" } }
+            let path = paths[from].clone()
+            from += 1
+            let words = line.split(" ")
+            if words.len() != 4 { continue }
+            let look = venacava.sync_plan.Look { size: number(words[1]), modified: number(words[2]).to_i64(), id: number(words[3]), touched: 0 }
+            out.insert(path, (words[0].clone(), look))
+        }
+        if from != to { fail .Away { why: "its answer makes no sense" } }
+    }
+    out
+}
+
+priv fn number(hex: str) -> u64 { std.num.parse_u64_radix(hex, 16) ?? 0 }
+
+/// Makes both sides the same, as far as that can be done now.
+pub fn Keeper.round(mut k: Keeper) -> Outcome needs { std.sys.Host } fails { Trouble } {
+    k.now = Outcome { done: 0, again: false, stuck: false }
+    k.touched_here = false
+    k.touched_there = false
+    if !(std.sys.Fs.exists(k.at(venacava.sync_here.SIGN)) ?? false) {
+        fail .Stop { why: "${k.s.folder} isn't there any more, or its disk isn't. Nothing was deleted on the server" }
+    }
+    let tree = venacava.sync_tree.read(k.s.folder, true) catch { e => fail local("can't read ${k.s.folder}", e) }
+    let news = k.fetch_list()?
+    if news is .None && tree.mark == k.mark_here { return k.now }
+    let here = venacava.sync_tree.parse(tree.text.view_of(), true) ?? fail .Stop { why: "can't read ${k.s.folder}" }
+    for name in tree.strange { k.mention("Left alone, as the server can't have files called that: $name") }
+    for path in here.alone { k.mention("Left alone, as it is a link, a device or can't be read: $path") }
+    k.clear_leftovers(here.leftovers)
+    let mark = ""
+    let calm = here.calm
+    let there: Vec<(str, venacava.sync_plan.Thing)> = []
+    if move news is .Some(pair) {
+        let (list, version) = move pair
+        there = list.things.clone()
+        k.alone_there = list.alone.clone()
+        calm = calm && list.calm
+        if list.calm { mark = version.clone() }
+    } else {
+        // Nothing changed there, so it is what both sides had.
+        for (path, saved) in k.ledger.all { there.push((path.clone(), venacava.sync_plan.Thing { folder: saved.folder, look: saved.there })) }
+        mark = k.mark_there.clone()
+    }
+    k.mark_here = ""
+    k.mark_there = ""
+    if calm { k.follow_moves(mut here.things, mut there)? }
+    let rows = venacava.sync_plan.match_up(k.ledger.all, here.things, there)
+    // From here on some things may have been done and noted, whatever happens.
+    let worked = try k.work(mut rows, here.alone, calm)
+    if worked is .Err(.Cut) { fail .Cut }
+    let all: Vec<(str, venacava.sync_plan.Saved)> = []
+    for r in rows { if r.was is .Some(s) { all.push((r.path.clone(), s.clone())) } }
+    k.ledger.finish(all) catch { e => fail local("can't write to ${k.s.state}", e) }
+    let hidden = worked?
+    if calm && !k.now.again && !k.now.stuck {
+        let fresh = std.sys.Clock.wall().ns - 2 * SECOND
+        let settled = true
+        for (_, x) in here.things { if x.look.modified >= fresh { settled = false } }
+        if settled && !k.touched_here { k.mark_here = tree.mark }
+        if !hidden && !k.touched_there { k.mark_there = mark.clone() }
+    }
+    k.s.allow = false
+    k.now
+}
+
+/// Does all that is left to do. The answer is whether the server has files that can't be here.
+priv fn Keeper.work(mut k: Keeper, mut rows: Vec<venacava.sync_plan.Row>, alone_here: Vec<str>, calm: bool) -> bool needs { std.sys.Host } fails { Trouble } {
+    let hidden = false
+    let skip: Vec<bool> = []
+    for r in rows {
+        let alone = is_in(r.path, alone_here) || is_in(r.path, k.alone_there)
+        if alone && r.there.is_some() { hidden = true }
+        skip.push(alone)
+    }
+    let hashes = k.wanted_hashes(rows, skip)?
+    let steps: Vec<venacava.sync_plan.Step> = []
+    for i in 0..rows.len() {
+        if skip[i] {
+            steps.push(.Nothing)
+            continue
+        }
+        let there = k.state_there(mut rows[i], hashes)
+        let here = k.state_here(mut rows[i])
+        let had: venacava.sync_plan.Had = if rows[i].was is .Some(w) { if w.folder { .Folder } else { .File } } else { .Nothing }
+        steps.push(venacava.sync_plan.decide(had, here, there))
+    }
+    venacava.sync_plan.settle(rows, mut steps)
+    if !calm {
+        // Something may be missing in a list that was only moved, so nothing is deleted now.
+        for i in 0..rows.len() {
+            if steps[i] is .RemoveHere | .RemoveThere | .SwapHere | .SwapThere | .Forget { k.leave(rows, mut steps, i) }
+        }
+    }
+    let loss = venacava.sync_plan.loss(rows, steps)
+    if loss.is_alarming() && !k.s.allow {
+        let (many, where, other) = if loss.here >= loss.there { (loss.here, "on the server", "here") } else { (loss.there, "in ${k.s.folder}", "on the server") }
+        fail .Stop { why: "$many of ${loss.of} files were deleted $where. If that is no accident and they should be deleted $other too, use --allow-deletions" }
+    }
+    // First what is deleted and all folders, which takes no time. Files follow.
+    for i in 0..rows.len() { k.arrange(mut rows, mut steps, i)? }
+    for i in 0..rows.len() {
+        if steps[i] is .Upload | .Download | .Compare {
+            if k.is_held(rows[i].path) { continue }
+            match steps[i] {
+                .Upload => k.upload(mut rows[i])?
+                .Download => k.download(mut rows[i])?
+                _ => k.compare(mut rows[i], hashes)?
+            }
+        }
+        k.note(false)?
+    }
+    k.note(true)?
+    hidden
+}
+
+priv fn is_in(path: str, folders: Vec<str>) -> bool {
+    for f in folders { if path == f || venacava.sync_plan.is_below(path, f) { return true } }
+    false
+}
+
+priv fn Keeper.note(mut k: Keeper, now: bool) needs { std.sys.Fs, std.sys.Clock } fails { Trouble } {
+    k.ledger.settle(now) catch { e => fail local("can't write to ${k.s.state}", e) }
+}
+
+/// Leaves a path and all that is in it for the next round.
+priv fn Keeper.leave(mut k: Keeper, rows: Vec<venacava.sync_plan.Row>, mut steps: Vec<venacava.sync_plan.Step>, i: u64) {
+    k.now.again = true
+    steps[i] = .Nothing
+    let j = i + 1
+    while j < rows.len() && venacava.sync_plan.is_below(rows[j].path, rows[i].path) {
+        steps[j] = .Nothing
+        j += 1
+    }
+}
+
+// What changed
+
+/// The hashes that the server has to be asked for: those of files whose version is another one
+/// but whose size isn't, because the content may be the same.
+priv fn Keeper.wanted_hashes(mut k: Keeper, rows: Vec<venacava.sync_plan.Row>, skip: Vec<bool>) -> Map<str, (str, venacava.sync_plan.Look)> needs { std.sys.Host } fails { Trouble } {
+    let paths: Vec<str> = []
+    for i in 0..rows.len() {
+        let there = rows[i].there ?? continue
+        if skip[i] || there.folder { continue }
+        let wanted = false
+        if rows[i].was is .Some(w) && !w.folder {
+            if venacava.sync_here.is_same(w.there, there.look) { continue }
+            wanted = w.there.size == there.look.size
+        }
+        if rows[i].here is .Some(h) && !h.folder && h.look.size == there.look.size { wanted = true }
+        if wanted { paths.push(rows[i].path.clone()) }
+    }
+    if paths.is_empty() { return Map.new() }
+    k.fetch_hashes(paths)?
+}
+
+/// Compares the server's side of a row with what was there. If only the version is another one,
+/// that is noted.
+priv fn Keeper.state_there(mut k: Keeper, mut row: venacava.sync_plan.Row, hashes: Map<str, (str, venacava.sync_plan.Look)>) -> venacava.sync_plan.Has {
+    let there = row.there ?? return .Nothing
+    let was = row.was.clone()
+    if there.folder {
+        if was is .Some(w) && w.folder && w.there.id != there.look.id {
+            w.there = there.look
+            k.keep(mut row, w, false)
+        }
+        return .Folder
+    }
+    if was is .Some(w) && !w.folder {
+        if venacava.sync_here.is_same(w.there, there.look) { return .Same }
+        if (try hashes.get(row.path)).ok() is .Some(found) && venacava.sync_here.is_same(found.1, there.look) && found.0 == w.hash {
+            w.there = there.look
+            k.keep(mut row, w, false)
+            return .Same
+        }
+    }
+    .Other
+}
+
+/// The same for the side here.
+priv fn Keeper.state_here(mut k: Keeper, mut row: venacava.sync_plan.Row) -> venacava.sync_plan.Has needs { std.sys.Fs, std.sys.Clock } {
+    let here = row.here ?? return .Nothing
+    let was = row.was.clone()
+    if here.folder {
+        if was is .Some(w) && w.folder && w.here.id != here.look.id {
+            w.here = here.look
+            k.keep(mut row, w, false)
+        }
+        return .Folder
+    }
+    if was is .Some(w) && !w.folder {
+        if w.here == here.look { return .Same }
+        if w.here.size == here.look.size && (venacava.sync_here.hash_of(k.at(row.path), here.look) ?? "") == w.hash {
+            w.here = lasting(here.look)
+            k.keep(mut row, w, false)
+            return .Same
+        }
+    }
+    .Other
+}
+
+/// The clock of a disk has ticks, so a file that was written to just now could change once more
+/// without looking any different. Such a file is taken for a changed one the next time.
+priv fn lasting(look: venacava.sync_plan.Look) -> venacava.sync_plan.Look needs { std.sys.Clock } {
+    let age = std.sys.Clock.wall().ns - look.modified
+    if age < 2 * SECOND && age > -2 * SECOND { venacava.sync_plan.Look { size: look.size, modified: look.modified, id: look.id, touched: 0 } } else { look }
+}
+
+/// Notes what both sides have. `named` says that the file got its name here just now.
+priv fn Keeper.keep(mut k: Keeper, mut row: venacava.sync_plan.Row, s: venacava.sync_plan.Saved, named: bool) {
+    let folder: Option<str> = if named { .Some(venacava.sync_here.folder_of(k.at(row.path))) } else { .None }
+    k.ledger.put(row.path, s, folder)
+    row.was = .Some(s.clone())
+}
+
+priv fn Keeper.forget(mut k: Keeper, mut row: venacava.sync_plan.Row) {
+    if row.was.is_some() { k.ledger.forget(row.path) }
+    row.was = .None
+}
+
+// What didn't work
+
+/// Remembers that something didn't work, and says so unless it is an old story. `passing` is for
+/// what happens when somebody moves things around at this moment: the next round sees them as
+/// they are by then. Only if it goes on it is a real trouble.
+priv fn Keeper.resent(mut k: Keeper, path: str, why: str, passing: bool) needs { std.sys.Clock, std.sys.Stdio } {
+    let wait: u64 = 60
+    let tries: u64 = 1
+    let old = false
+    for g in k.grudges {
+        if g.path != path { continue }
+        if g.wait > 0 { wait = std.num.min(g.wait * 2, 3600) }
+        tries = g.tries + 1
+        old = g.wait > 0 && g.why == why
+    }
+    k.grudges.retain { g => g.path != path }
+    if passing && tries < 4 {
+        k.grudges.push(Grudge { path: path.clone(), until: 0, wait: 0, tries, why: why.clone() })
+        k.now.again = true
+        return
+    }
+    k.grudges.push(Grudge { path: path.clone(), until: std.sys.Clock.now() + wait * SECOND.to_u64(), wait, tries, why: why.clone() })
+    k.now.stuck = true
+    if !old { k.tell("$path: $why. This will be tried again later") }
+}
+
+/// Whether this is what the disk says if somebody moved things around just now.
+priv fn is_passing(e: std.sys.IoError) -> bool { e.kind is .NotFound | .Exists | .NotDir | .IsDir | .NotEmpty }
+
+/// Whether it is too early to try something again.
+priv fn Keeper.is_held(mut k: Keeper, path: str) -> bool needs { std.sys.Clock } {
+    for g in k.grudges {
+        if g.path == path && std.sys.Clock.now() < g.until {
+            k.now.stuck = true
+            return true
+        }
+    }
+    false
+}
+
+priv fn Keeper.worked(mut k: Keeper, path: str, line: str) needs { std.sys.Stdio } {
+    if !k.grudges.is_empty() { k.grudges.retain { g => g.path != path } }
+    k.now.done += 1
+    k.tell(line)
+}
+
+/// What the number of an answer means for one file.
+priv fn meaning(status: u16) -> str {
+    match status {
+        403 => "the server isn't allowed to change that"
+        413 => "that is too large for what stands in front of the server"
+        423 => "somebody else is working on that file"
+        507 => "the disk of the server is full"
+        _ => "the server answered with $status"
+    }
+}
+
+/// Takes care of what an earlier run left behind when it was stopped.
+priv fn Keeper.clear_leftovers(mut k: Keeper, found: Vec<(str, venacava.sync_plan.Thing)>) needs { std.sys.Host } {
+    for (path, x) in found {
+        let name = venacava.sync_here.name_in(path)
+        if name.starts_with("${venacava.sync_here.OWN}gone-") {
+            // It was on its way to a trash on another disk.
+            let into = "${k.s.state}/trash/${venacava.sync_here.day(std.sys.Clock.wall())}"
+            std.sys.Fs.make_dir_all(into) ?? ()
+            let _ = venacava.sync_here.settle(k.at(path), into, "recovered", x.folder) ?? ""
+        } else if name.starts_with("${venacava.sync_here.OWN}part-") {
+            // The next download of the same version goes on from here, but not for ever.
+            if std.sys.Clock.wall().ns - x.look.touched > 86_400 * SECOND { std.sys.Fs.remove(k.at(path)) ?? () }
+        } else if path != venacava.sync_here.SIGN && name == venacava.sync_here.SIGN {
+            k.mention("There is another synchronised folder in this one: ${venacava.sync_here.folder_of(path)}")
+        }
+    }
+}
+
+// Folders, and what is deleted
+
+/// Does what a row needs, up to files that have to be sent or fetched.
+priv fn Keeper.arrange(mut k: Keeper, mut rows: Vec<venacava.sync_plan.Row>, mut steps: Vec<venacava.sync_plan.Step>, i: u64) needs { std.sys.Host } fails { Trouble } {
+    let step = steps[i]
+    let path = rows[i].path.clone()
+    if !(step is .Nothing | .Upload | .Download | .Compare) && k.is_held(path) {
+        let again = k.now.again
+        k.leave(rows, mut steps, i)
+        k.now.again = again
+        return
+    }
+    match step {
+        .Forget => k.forget(mut rows[i])
+        .Remember => k.remember(mut rows[i])
+        .RemoveHere => if !k.remove_here(mut rows, i)? { k.leave(rows, mut steps, i) } else { k.clear(mut rows, mut steps, i) }
+        .RemoveThere => if !k.remove_there(mut rows, i)? { k.leave(rows, mut steps, i) } else { k.clear(mut rows, mut steps, i) }
+        .SwapHere => {
+            if !k.remove_here(mut rows, i)? { return k.leave(rows, mut steps, i) }
+            let folder = if rows[i].there is .Some(t) { t.folder } else { false }
+            k.clear(mut rows, mut steps, i)
+            if !folder { steps[i] = .Download } else if !k.folder_here(mut rows[i])? { k.leave(rows, mut steps, i) }
+        }
+        .SwapThere => {
+            if !k.remove_there(mut rows, i)? { return k.leave(rows, mut steps, i) }
+            let folder = if rows[i].here is .Some(h) { h.folder } else { false }
+            k.clear(mut rows, mut steps, i)
+            if !folder { steps[i] = .Upload } else if !k.folder_there(mut rows[i])? { k.leave(rows, mut steps, i) }
+        }
+        .FolderHere => if !k.folder_here(mut rows[i])? { k.leave(rows, mut steps, i) }
+        .FolderThere => if !k.folder_there(mut rows[i])? { k.leave(rows, mut steps, i) }
+        .Aside => {
+            k.clear(mut rows, mut steps, i)
+            let _ = k.step_aside(rows[i])?
+            k.leave(rows, mut steps, i)
+        }
+        .Nothing | .Upload | .Download | .Compare => {}
+    }
+}
+
+/// Forgets what was in a folder that is gone.
+priv fn Keeper.clear(mut k: Keeper, mut rows: Vec<venacava.sync_plan.Row>, mut steps: Vec<venacava.sync_plan.Step>, i: u64) {
+    let folder = if rows[i].was is .Some(w) { w.folder } else { false }
+    k.forget(mut rows[i])
+    if !folder { return }
+    let j = i + 1
+    while j < rows.len() && venacava.sync_plan.is_below(rows[j].path, rows[i].path) {
+        // What is new under this name belongs to what comes instead.
+        if rows[j].was.is_some() {
+            k.forget(mut rows[j])
+            steps[j] = .Nothing
+        }
+        j += 1
+    }
+}
+
+priv fn Keeper.remember(mut k: Keeper, mut row: venacava.sync_plan.Row) {
+    let here = row.here ?? return
+    let there = row.there ?? return
+    k.keep(mut row, venacava.sync_plan.Saved { folder: true, here: here.look, there: there.look, hash: "" }, false)
+}
+
+/// Moves something to the trash here. Whether that was still right is the answer.
+priv fn Keeper.remove_here(mut k: Keeper, mut rows: Vec<venacava.sync_plan.Row>, i: u64) -> bool needs { std.sys.Host } fails { Trouble } {
+    let path = rows[i].path.clone()
+    let here = rows[i].here ?? return false
+    let now = venacava.sync_here.thing_at(k.at(path)) ?? return false
+    if now.folder != here.folder || (!here.folder && now.look != here.look) { return false }
+    if here.folder && !k.is_untouched(rows, i) { return false }
+    k.step()?
+    let put = try venacava.sync_here.discard(k.s.folder, path, "${k.s.state}/trash", here.folder)
+    if put is .Err(e) {
+        k.resent(path, "can't be moved to the trash: $e", is_passing(e))
+        return false
+    }
+    k.touched_here = true
+    k.step()?
+    rows[i].here = .None
+    k.worked(path, "Deleted on the server, now in the trash here: $path")
+    true
+}
+
+/// Whether a folder here still has in it what it had when the plan was made.
+priv fn Keeper.is_untouched(k: Keeper, rows: Vec<venacava.sync_plan.Row>, i: u64) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    let tree = venacava.sync_tree.read(k.at(rows[i].path), true) ?? return false
+    let now = venacava.sync_tree.parse(tree.text.view_of(), true) ?? return false
+    let j = i + 1
+    for (path, thing) in now.things {
+        while j < rows.len() && rows[j].here.is_none() { j += 1 }
+        if j == rows.len() || rows[j].path != "${rows[i].path}/$path" { return false }
+        if rows[j].here is .Some(h) && h != thing { return false }
+        j += 1
+    }
+    now.calm
+}
+
+/// Deletes something on the server, which has a trash of its own.
+priv fn Keeper.remove_there(mut k: Keeper, mut rows: Vec<venacava.sync_plan.Row>, i: u64) -> bool needs { std.sys.Host } fails { Trouble } {
+    let path = rows[i].path.clone()
+    let there = rows[i].there ?? return false
+    let only: Vec<(str, str)> = if there.folder { [] } else { [("If", "([${venacava.sync_tree.etag(there.look)}])")] }
+    k.step()?
+    let status = k.tell_server("DELETE", url(path), only)?
+    k.step()?
+    if status == 412 { return false }
+    if status >= 300 && status != 404 {
+        k.resent(path, "can't be deleted: ${meaning(status)}", status == 500)
+        return false
+    }
+    rows[i].there = .None
+    k.worked(path, "Deleted here, now in the trash on the server: $path")
+    true
+}
+
+priv fn Keeper.folder_here(mut k: Keeper, mut row: venacava.sync_plan.Row) -> bool needs { std.sys.Host } fails { Trouble } {
+    let place = k.at(row.path)
+    k.step()?
+    let made = try std.sys.Fs.create_dir(place)
+    if made is .Err(e) && !(e.kind is .Exists) {
+        k.resent(row.path, "can't make this folder: $e", is_passing(e))
+        return false
+    }
+    k.touched_here = true
+    k.step()?
+    let here = venacava.sync_here.thing_at(place) ?? return false
+    let there = row.there ?? return false
+    if !here.folder { return false }
+    k.keep(mut row, venacava.sync_plan.Saved { folder: true, here: here.look, there: there.look, hash: "" }, true)
+    k.worked(row.path, "New folder here: ${row.path}")
+    true
+}
+
+priv fn Keeper.folder_there(mut k: Keeper, mut row: venacava.sync_plan.Row) -> bool needs { std.sys.Host } fails { Trouble } {
+    let here = row.here ?? return false
+    k.step()?
+    let status = k.tell_server("MKCOL", url(row.path), [])?
+    k.step()?
+    // It may have been made in the meantime. If that is a file, the next round finds out.
+    if status == 409 { return false }
+    if status >= 300 && status != 405 {
+        k.resent(row.path, "can't make this folder: ${meaning(status)}", status == 500)
+        return false
+    }
+    k.keep(mut row, venacava.sync_plan.Saved { folder: true, here: here.look, there: venacava.sync_plan.Look { size: 0, modified: 0, id: 0, touched: 0 }, hash: "" }, false)
+    k.worked(row.path, "New folder on the server: ${row.path}")
+    true
+}
+
+/// Gives what is here another name, because the server has something else that is called so.
+/// It must be forgotten by then, or it would look as if somebody had moved it, and the one on
+/// the server would be moved after it.
+priv fn Keeper.step_aside(mut k: Keeper, row: venacava.sync_plan.Row) -> bool needs { std.sys.Host } fails { Trouble } {
+    let here = row.here ?? return false
+    let place = k.at(row.path)
+    let now = venacava.sync_here.thing_at(place) ?? return false
+    if now.folder != here.folder || (!here.folder && now.look != here.look) { return false }
+    let name = venacava.sync_here.name_in(row.path)
+    k.note(true)?
+    let wanted = venacava.sync_here.conflict_name(name, k.s.host, venacava.sync_here.day(std.sys.Clock.wall()), here.folder)
+    k.step()?
+    let moved = try venacava.sync_here.settle(place, venacava.sync_here.folder_of(place), wanted, here.folder)
+    let given = match moved {
+        .Ok(x) => x
+        .Err(e) => {
+            k.resent(row.path, "can't get another name: $e", is_passing(e))
+            return false
+        }
+    }
+    k.touched_here = true
+    k.step()?
+    k.worked(row.path, "Changed on both sides: ${row.path}. The one from here is now called $given")
+    true
+}
+
+// Files
+
+priv fn Keeper.is_resting(k: Keeper, look: venacava.sync_plan.Look) -> bool needs { std.sys.Clock } {
+    let age = std.sys.Clock.wall().ns - look.modified
+    age >= k.s.rest || age <= -k.s.rest
+}
+
+/// Sends a file, on condition that the server still has the version that this one follows.
+priv fn Keeper.upload(mut k: Keeper, mut row: venacava.sync_plan.Row) needs { std.sys.Host } fails { Trouble } {
+    let path = row.path.clone()
+    let look = (row.here ?? return).look
+    if !k.is_resting(look) {
+        k.now.again = true
+        return
+    }
+    let fd = std.sys.Fs.open(k.at(path), .ReadNonBlockNoFollow) catch {
+        e => {
+            k.resent(path, "can't be read: $e", is_passing(e))
+            return
+        }
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    if !venacava.sync_here.is_as(fd, look) {
+        k.now.again = true
+        return
+    }
+    let nanos = "${look.modified % SECOND}"
+    while nanos.len() < 9 { nanos = "0$nanos" }
+    let headers: Vec<(str, str)> = [("Content-Type", "application/octet-stream"), if row.there is .Some(t) { ("If-Match", venacava.sync_tree.etag(t.look)) } else { ("If-None-Match", "*") }]
+    if look.modified > 0 { headers.push(("X-OC-Mtime", "${look.modified / SECOND}.$nanos")) }
+    k.step()?
+    let sum = std.hash.Blake3.new()
+    let early = k.link.begin("PUT", url(path), headers, look.size) catch { t => fail of_link(t) }
+    let r = early ?? {
+        let piece = std.bytes.Bytes.with_capacity(venacava.sync_link.PIECE)
+        let at: u64 = 0
+        while at < look.size {
+            piece.clear()
+            let n = std.sys.Fs.read_at(fd, at, std.num.min(look.size - at, venacava.sync_link.PIECE), mut piece) ?? 0
+            if n == 0 {
+                // It became shorter. The server forgets about a file that isn't complete.
+                k.link.give_up()
+                k.now.again = true
+                return
+            }
+            sum.update(piece.view_of())
+            k.link.push(piece.view_of()) catch { t => return k.broke_off(path, t)? }
+            at += n
+        }
+        k.step()?
+        k.link.answer() catch { t => return k.broke_off(path, t)? }
+    }
+    if r.status >= 502 && r.status <= 504 { return k.broke_off(path, .Away { why: "what stands in front of the server answered with ${r.status}" })? }
+    sound(r)?
+    k.link.skip() catch { t => fail of_link(t) }
+    k.step()?
+    if r.status == 412 || r.status == 409 || r.status == 404 {
+        k.now.again = true
+        return
+    }
+    if r.status >= 300 {
+        k.resent(path, "can't be sent: ${meaning(r.status)}", r.status == 500 || r.status == 405)
+        return
+    }
+    k.touched_there = true
+    let there = venacava.sync_plan.Look { size: look.size, modified: 0, id: number(r.header("x-file-id")), touched: 0 }
+    let version = r.header("etag").replace("\"", "").split("-")
+    if version.len() == 2 { there.modified = number(version[1]).to_i64() }
+    // If somebody wrote to it meanwhile, it doesn't look like this any more, and goes once more.
+    k.keep(mut row, venacava.sync_plan.Saved { folder: false, here: lasting(look), there, hash: venacava.sync_here.text_of(sum) }, false)
+    k.worked(path, "Sent: $path (${size_of(look.size)})")
+}
+
+/// The connection ended in the middle of a file. If the server is away, the next request shows it.
+/// If it is only about this file, the others must not wait for it.
+priv fn Keeper.broke_off(mut k: Keeper, path: str, t: venacava.sync_link.Trouble) needs { std.sys.Host } fails { Trouble } {
+    let why = match t {
+        .Away { why } => why.clone()
+        .Unsafe { .. } => fail of_link(t)
+    }
+    let said = k.link.last_words()
+    if said is .Some(r) && r.status >= 400 { return k.resent(path, "can't be sent: ${meaning(r.status)}", r.status == 500) }
+    k.resent(path, "can't be sent: $why", true)
+}
+
+priv fn size_of(bytes: u64) -> str { venacava.lang.from_code("en").size(bytes) }
+
+/// Fetches a file under a hidden name, and puts it in place once it is complete.
+priv fn Keeper.download(mut k: Keeper, mut row: venacava.sync_plan.Row) needs { std.sys.Host } fails { Trouble } {
+    let path = row.path.clone()
+    let there = (row.there ?? return).look
+    let place = k.at(path)
+    let old: Option<venacava.sync_plan.Look> = if row.here is .Some(h) { .Some(h.look) } else { .None }
+    // The name tells which version it is, so that a download can go on where it was cut off.
+    let key = std.hash.blake3("$path\n${there.size} ${there.modified} ${there.id}")
+    let part = "${venacava.sync_here.folder_of(place)}/${venacava.sync_here.OWN}part-${std.enc.hex_str(key[0..8])}"
+    k.step()?
+    let sum = std.hash.Blake3.new()
+    // Who may read the file, or run it, stays as it is.
+    let rights: u32 = if (try std.sys.Fs.stat(place)).ok() is .Some(s) { s.mode.to_u32() & 0o777 } else { 0o666 }
+    match k.fetch(path, part, rights, there, mut sum)? {
+        .Whole => {}
+        .Outdated => {
+            std.sys.Fs.remove(part) ?? ()
+            k.now.again = true
+            return
+        }
+        .Refused { why, passing } => {
+            std.sys.Fs.remove(part) ?? ()
+            k.resent(path, "can't be fetched: $why", passing)
+            return
+        }
+    }
+    k.step()?
+    let put = try venacava.sync_here.put_in_place(part, place, old)
+    match put {
+        .Ok(done) => if !done {
+            k.now.again = true
+            return
+        }
+        .Err(e) => {
+            k.resent(path, "can't be put in place: $e", is_passing(e))
+            return
+        }
+    }
+    k.touched_here = true
+    k.step()?
+    let now = venacava.sync_here.thing_at(place) ?? {
+        k.now.again = true
+        return
+    }
+    if now.look.size != there.size || now.look.modified != there.modified {
+        // Not every disk keeps exact times. But if it was changed already, that must not be missed.
+        if (venacava.sync_here.hash_of(place, now.look) ?? "") != venacava.sync_here.text_of(sum) {
+            k.now.again = true
+            return
+        }
+    }
+    row.here = .Some(now)
+    k.keep(mut row, venacava.sync_plan.Saved { folder: false, here: lasting(now.look), there, hash: venacava.sync_here.text_of(sum) }, true)
+    k.worked(path, "Fetched: $path (${size_of(there.size)})")
+}
+
+/// What became of a file that was fetched.
+priv enum Fetched {
+    Whole
+    /// The server has another version by now.
+    Outdated
+    /// It can't be had, or can't be written here.
+    Refused { why: str, passing: bool }
+}
+
+/// Fetches the file `path` into `part`, or what is missing of it.
+priv fn Keeper.fetch(mut k: Keeper, path: str, part: str, rights: u32, there: venacava.sync_plan.Look, mut sum: std.hash.Blake3) -> Fetched needs { std.sys.Host } fails { Trouble } {
+    if (try std.sys.Fs.stat(part)).ok() is .Some(s) {
+        // It got its name already, and must not change any more.
+        if s.nlink > 1 || s.len > there.size { std.sys.Fs.remove(part) catch { e => return .Refused { why: "$e", passing: is_passing(e) } } }
+    }
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(part), .ReadWriteCreate, rights) catch { e => return .Refused { why: "$e", passing: is_passing(e) } }
+    defer std.sys.Fs.close_quiet(move fd)
+    let at = std.sys.Fs.size(fd) catch { e => return .Refused { why: "$e", passing: is_passing(e) } }
+    if at > 0 && !venacava.sync_here.hash_more(fd, 0, at, mut sum) { return .Refused { why: "what is there can't be read", passing: false } }
+    if at < there.size || at == 0 {
+        let etag = venacava.sync_tree.etag(there)
+        let headers: Vec<(str, str)> = if at > 0 { [("Range", "bytes=$at-"), ("If-Range", etag.clone())] } else { [] }
+        let r = k.ask("GET", url(path), headers, "")?
+        if r.status != 200 && r.status != 206 {
+            k.link.skip() catch { t => fail of_link(t) }
+            if r.status == 404 { return .Outdated }
+            return .Refused { why: meaning(r.status), passing: r.status == 500 }
+        }
+        if r.header("etag") != etag {
+            k.link.give_up()
+            return .Outdated
+        }
+        if r.status == 200 && at > 0 {
+            std.sys.Fs.truncate(fd, 0) catch { e => return .Refused { why: "$e", passing: is_passing(e) } }
+            sum = std.hash.Blake3.new()
+            at = 0
+        }
+        let piece = std.bytes.Bytes.with_capacity(venacava.sync_link.PIECE)
+        while true {
+            piece.clear()
+            let n = k.link.read(mut piece) catch { t => fail of_link(t) }
+            if n == 0 { break }
+            sum.update(piece.view_of())
+            let done: u64 = 0
+            while done < n {
+                done += std.sys.Fs.write_at(fd, at + done, piece.view_of()[done..n]) catch {
+                    e => {
+                        k.link.give_up()
+                        return .Refused { why: "$e", passing: is_passing(e) }
+                    }
+                }
+            }
+            at += n
+        }
+        if at != there.size { return .Outdated }
+    }
+    std.sys.Fs.set_times_fd(fd, .Omit, .At(std.time.Timestamp { ns: there.modified })) ?? ()
+    // Once it is noted that this file is here, a power cut must not take it away.
+    std.sys.Fs.sync(fd, .Ordered) catch { e => return .Refused { why: "$e", passing: is_passing(e) } }
+    .Whole
+}
+
+/// Both sides have a new file. If they differ, the one from here gets another name.
+priv fn Keeper.compare(mut k: Keeper, mut row: venacava.sync_plan.Row, hashes: Map<str, (str, venacava.sync_plan.Look)>) needs { std.sys.Host } fails { Trouble } {
+    let here = (row.here ?? return).look
+    let there = (row.there ?? return).look
+    if !k.is_resting(here) {
+        k.now.again = true
+        return
+    }
+    if here.size == there.size {
+        let found = (try hashes.get(row.path)).ok()
+        let mine = venacava.sync_here.hash_of(k.at(row.path), here)
+        if found is .Some(f) && mine is .Some(hash) && venacava.sync_here.is_same(f.1, there) {
+            if f.0 == hash { return k.keep(mut row, venacava.sync_plan.Saved { folder: false, here: lasting(here), there, hash }, false) }
+        } else {
+            k.now.again = true
+            return
+        }
+    }
+    k.now.again = true
+    k.forget(mut row)
+    if !k.step_aside(row)? { return }
+    row.here = .None
+    k.download(mut row)?
+}
+
+// Things that got another name
+
+/// Finds out what was only moved on one side, and moves it on the other one too.
+priv fn Keeper.follow_moves(mut k: Keeper, mut here: Vec<(str, venacava.sync_plan.Thing)>, mut there: Vec<(str, venacava.sync_plan.Thing)>) needs { std.sys.Host } fails { Trouble } {
+    let gone_here: Vec<(str, venacava.sync_plan.Thing)> = []
+    let gone_there: Vec<(str, venacava.sync_plan.Thing)> = []
+    let new_here: Vec<(str, venacava.sync_plan.Thing)> = []
+    let new_there: Vec<(str, venacava.sync_plan.Thing)> = []
+    for r in venacava.sync_plan.match_up(k.ledger.all, here, there) {
+        if r.was is .Some(w) {
+            if r.here.is_none() && r.there.is_some() { gone_here.push((r.path.clone(), venacava.sync_plan.Thing { folder: w.folder, look: w.here })) }
+            if r.there.is_none() && r.here.is_some() { gone_there.push((r.path.clone(), venacava.sync_plan.Thing { folder: w.folder, look: w.there })) }
+        } else {
+            if r.here is .Some(x) && r.there.is_none() { new_here.push((r.path.clone(), x)) }
+            if r.there is .Some(x) && r.here.is_none() { new_there.push((r.path.clone(), x)) }
+        }
+    }
+    for m in venacava.sync_plan.moves(gone_here, new_here) {
+        if is_in(m.from, k.alone_there) || is_in(m.to, k.alone_there) { continue }
+        if !k.move_there(m, here, mut there)? { continue }
+        k.ledger.moved(m.from, m.to)
+        rename_all(mut k.ledger.all, m)
+        rename_all(mut there, m)
+        k.worked(m.to, "Moved on the server too: ${m.from} is now ${m.to}")
+    }
+    for m in venacava.sync_plan.moves(gone_there, new_there) {
+        if !k.move_here(m, mut here, there)? { continue }
+        k.ledger.moved(m.from, m.to)
+        rename_all(mut k.ledger.all, m)
+        rename_all(mut here, m)
+        // Its new name shows in how it looks.
+        for i in 0..here.len() { if here[i].0 == m.to { here[i].1 = venacava.sync_here.thing_at(k.at(m.to)) ?? here[i].1 } }
+        k.worked(m.to, "Moved here too: ${m.from} is now ${m.to}")
+    }
+    k.note(true)?
+}
+
+priv fn rename_all<T: std.Clone>(mut list: Vec<(str, T)>, m: venacava.sync_plan.Move) {
+    for i in 0..list.len() {
+        if list[i].0 == m.from || venacava.sync_plan.is_below(list[i].0, m.from) { list[i].0 = "${m.to}${list[i].0[m.from.len()..]}" }
+    }
+    in_order(mut list)
+}
+
+priv fn in_order<T: std.Clone>(mut list: Vec<(str, T)>) { list.sort_by { a, b => venacava.sync_plan.by_path(a.0, b.0) } }
+
+/// The folders above `path` that `list` doesn't have, from the top down.
+priv fn missing_above(path: str, list: Vec<(str, venacava.sync_plan.Thing)>) -> Vec<str> {
+    let out: Vec<str> = []
+    let above = venacava.sync_here.folder_of(path)
+    if above.is_empty() { return out }
+    let at = ""
+    for name in above.split("/") {
+        at = if at.is_empty() { name.clone() } else { "$at/$name" }
+        let there = false
+        for (p, _) in list { there = there || p == at }
+        if !there { out.push(at.clone()) }
+    }
+    out
+}
+
+priv fn Keeper.move_there(mut k: Keeper, m: venacava.sync_plan.Move, here: Vec<(str, venacava.sync_plan.Thing)>, mut there: Vec<(str, venacava.sync_plan.Thing)>) -> bool needs { std.sys.Host } fails { Trouble } {
+    for folder in missing_above(m.to, there) {
+        k.step()?
+        let status = k.tell_server("MKCOL", url(folder), [])?
+        if status >= 300 && status != 405 { return false }
+        there.push((folder.clone(), venacava.sync_plan.Thing { folder: true, look: venacava.sync_plan.Look { size: 0, modified: 0, id: 0, touched: 0 } }))
+        in_order(mut there)
+    }
+    let headers: Vec<(str, str)> = [("Destination", url(m.to)), ("Overwrite", "F")]
+    for (path, x) in there { if path == m.from && !x.folder { headers.push(("If", "([${venacava.sync_tree.etag(x.look)}])")) } }
+    k.step()?
+    let status = k.tell_server("MOVE", url(m.from), headers)?
+    k.step()?
+    status < 300
+}
+
+priv fn Keeper.move_here(mut k: Keeper, m: venacava.sync_plan.Move, mut here: Vec<(str, venacava.sync_plan.Thing)>, there: Vec<(str, venacava.sync_plan.Thing)>) -> bool needs { std.sys.Host } fails { Trouble } {
+    for folder in missing_above(m.to, here) {
+        k.step()?
+        let made = try std.sys.Fs.create_dir(k.at(folder))
+        let now = venacava.sync_here.thing_at(k.at(folder)) ?? return false
+        if made is .Err(_) && !now.folder { return false }
+        here.push((folder.clone(), now))
+        in_order(mut here)
+    }
+    let was = false
+    let folder = false
+    for (path, x) in here {
+        if path != m.from { continue }
+        let now = venacava.sync_here.thing_at(k.at(path)) ?? return false
+        was = now.folder == x.folder && now.look == x.look
+        folder = x.folder
+    }
+    if !was || (std.sys.Fs.exists(k.at(m.to)) ?? true) { return false }
+    k.step()?
+    if (try venacava.files.put(k.at(m.from), k.at(m.to), folder)) is .Err(_) { return false }
+    k.touched_here = true
+    k.step()?
+    true
+}

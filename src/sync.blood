@@ -1,0 +1,290 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 anartz
+/// `venacava sync`: keeps a folder on this computer and the files on a server the same.
+namespace venacava.sync
+
+/// Something is wrong with how it was called, or it can't go on by itself.
+pub struct Wrong { pub text: str }
+
+priv struct Options {
+    address: venacava.sync_link.Address
+    folder: str
+    user: str
+    password_file: str
+    authority: str
+    state: str
+    every: u64
+    once: bool
+    careless: bool
+    allow: bool
+    quiet: bool
+}
+
+priv const SECOND: u64 = 1_000_000_000
+/// How often both sides are looked at, in seconds.
+priv const EVERY: u64 = 20
+
+pub fn help() -> str {
+    """
+    Keeps a folder on this computer and your files on a server the same.
+
+      venacava sync https://cloud.example.org ~/Cloud --user emma
+
+    The password is asked for once. Better than your own is one for this device alone, which
+    you get in the settings of the server and can take back there at any time.
+
+      --user NAME            your name on the server
+      --once                 one round, instead of going on until it is stopped
+      --every SECONDS        how often to look for changes (20)
+      --password-file FILE   read the password from there, or from VENACAVA_PASSWORD
+      --authority FILE       the certificate of the server's own authority, if it has one
+                             (--https home), from https/authority.pem in its folder
+      --insecure             allow a server on the internet without https
+      --allow-deletions      go on although most of the files are gone on one side
+      --state DIR            where to remember things (~/.local/state/venacava)
+      --quiet                only say what goes wrong
+
+    If a file was changed on both sides, both versions are kept, and the one from here gets a
+    longer name. What was deleted on the server stays here for 30 days, in the trash of the
+    folder for remembering things. What was deleted here goes to the trash of the server.
+    """
+}
+
+priv fn read_options() -> Option<Options> needs { std.sys.Env } fails { Wrong } {
+    let words: Vec<str> = []
+    let o = Options { address: venacava.sync_link.Address { secure: true, host: "", port: 443 }, folder: "", user: "", password_file: "", authority: "", state: "", every: EVERY, once: false, careless: false, allow: false, quiet: false }
+    // The first word is `sync`.
+    let i: u64 = 1
+    while std.sys.Env.arg(i) is .Some(word) {
+        i += 1
+        match word {
+            "--help" | "-h" => return .None
+            "--once" => o.once = true
+            "--insecure" => o.careless = true
+            "--allow-deletions" => o.allow = true
+            "--quiet" => o.quiet = true
+            "--user" | "--password-file" | "--authority" | "--state" | "--every" => {
+                let value = std.sys.Env.arg(i) ?? ""
+                if value.is_empty() { fail Wrong { text: "$word needs something behind it. Try venacava sync --help" } }
+                i += 1
+                match word {
+                    "--user" => o.user = std.text.ascii_lower_str(value).clone()
+                    "--password-file" => o.password_file = value
+                    "--authority" => o.authority = value
+                    "--state" => o.state = value
+                    _ => {
+                        o.every = std.num.parse_u64(value) ?? 0
+                        if o.every == 0 || o.every > 86_400 { fail Wrong { text: "--every needs a number of seconds, from 1 to 86400" } }
+                    }
+                }
+            }
+            _ => {
+                if word.starts_with("-") { fail Wrong { text: "unknown option $word. Try venacava sync --help" } }
+                words.push(word)
+            }
+        }
+    }
+    if words.is_empty() { return .None }
+    if words.len() != 2 { fail Wrong { text: "it takes the address of a server and a folder. Try venacava sync --help" } }
+    o.address = venacava.sync_link.Address.parse(words[0]) ?? fail Wrong { text: "“${words[0]}” isn't the address of a server. It looks like https://cloud.example.org" }
+    o.folder = words[1].clone()
+    if o.user.is_empty() { fail Wrong { text: "who are you on the server? Say it with --user NAME" } }
+    .Some(o)
+}
+
+/// Runs until it is stopped, or until somebody has to do something.
+pub fn run() needs { std.sys.Host } fails { Wrong } {
+    let o = read_options()? ?? {
+        std.sys.Stdio.write_out(help()) ?? ()
+        return
+    }
+    let folder = whole_path(o.folder)?
+    let state = open_state(o, folder)?
+    let password = find_password(o, state)?
+    let s = venacava.sync_round.Settings {
+        target: venacava.sync_link.Target { address: o.address.clone(), user: o.user.clone(), password: password.clone(), authority: o.authority.clone(), careless: o.careless }
+        folder: folder.clone()
+        state: state.clone()
+        host: own_name()
+        rest: 2 * SECOND.to_i64()
+        allow: o.allow
+        quiet: o.quiet
+    }
+    if !o.quiet { say("Vena Cava ${venacava.pages.VERSION}. ${folder} and ${o.address.text()}") }
+    let link = connect(o, s)?
+    let opened = try venacava.sync_round.Keeper.open(s, move link)
+    let k = match move opened {
+        .Ok(x) => x
+        .Err(t) => fail Wrong { text: words_for(t) }
+    }
+    defer venacava.sync_round.Keeper.close(move k)
+    go_on(o, mut k, state, password)?
+}
+
+priv fn say(line: str) needs { std.sys.Stdio } { std.sys.Stdio.write_out("$line\n") ?? () }
+
+priv fn pause(seconds: u64) needs { std.sys.Clock } { std.sys.Clock.sleep(std.time.Duration { ns: (seconds * SECOND).to_i64() }) }
+
+priv fn words_for(t: venacava.sync_round.Trouble) -> str {
+    match t {
+        .Away { why } => "can't reach the server: $why"
+        .Stop { why } => why.clone()
+        .Cut => "stopped"
+    }
+}
+
+/// Makes the first connection. A computer often starts before its network is there, so unless
+/// this is for one round, it waits.
+priv fn connect(o: Options, s: venacava.sync_round.Settings) -> venacava.sync_link.Link needs { std.sys.Host } fails { Wrong } {
+    let wait: u64 = 5
+    let first = true
+    while true {
+        let made = try venacava.sync_link.Link.open(s.target)
+        match move made {
+            .Ok(l) => return l
+            .Err(.Unsafe { why }) => fail Wrong { text: why.clone() }
+            .Err(.Away { why }) => {
+                if o.once { fail Wrong { text: "can't reach the server: $why" } }
+                if first { say("Can't reach the server: $why. Waiting for it") }
+            }
+        }
+        first = false
+        pause(wait)
+        wait = std.num.min(wait * 2, 300)
+    }
+    fail Wrong { text: "can't reach the server" }
+}
+
+/// One round after the other.
+priv fn go_on(o: Options, mut k: venacava.sync_round.Keeper, state: str, password: str) needs { std.sys.Host } fails { Wrong } {
+    let trash = "$state/trash"
+    let away: u64 = 0
+    let waits: u64 = 0
+    let tidied: u64 = 0
+    let accepted = false
+    while true {
+        let begun = std.sys.Clock.now()
+        if tidied == 0 || begun - tidied > 86_400 * SECOND {
+            venacava.sync_here.tidy(trash)
+            tidied = begun
+        }
+        let result = try k.round()
+        let took = std.sys.Clock.now() - begun
+        match result {
+            .Err(.Away { why }) => {
+                if o.once { fail Wrong { text: "can't reach the server: $why" } }
+                // The first time may only be a moment's trouble.
+                if away == 1 { say("Can't reach the server: $why. Trying again until it is back") }
+                pause(std.num.min(2 << std.num.min(away, 8), 300))
+                away += 1
+                continue
+            }
+            .Err(t) => fail Wrong { text: words_for(t) }
+            .Ok(outcome) => {
+                if away > 1 { say("The server is back") }
+                away = 0
+                if !accepted {
+                    // Only a password that works is kept.
+                    keep_password(state, password)?
+                    accepted = true
+                }
+                if outcome.again && outcome.done > 0 {
+                    waits = 0
+                    continue
+                }
+                if outcome.again && waits < 30 {
+                    // Somebody is writing to a file. It won't take long, most of the time.
+                    let wait = std.num.min(2 << std.num.min(waits, 6), o.every)
+                    waits += 1
+                    if !o.once || waits < 6 {
+                        pause(wait)
+                        continue
+                    }
+                }
+                if o.once {
+                    if outcome.again || outcome.stuck { fail Wrong { text: "not everything could be done. Another round may do it" } }
+                    return
+                }
+                waits = 0
+                // With very many files a look around takes a while, and must not take all day.
+                pause(std.num.max(o.every, took * 50 / SECOND))
+            }
+        }
+    }
+}
+
+// Where things are
+
+priv fn whole_path(folder: str) -> str needs { std.sys.Host } fails { Wrong } {
+    let path = folder.clone()
+    if path == "~" || path.starts_with("~/") { path = "${std.sys.Env.var("HOME") ?? ""}${path[1..]}" }
+    // A folder that isn't there yet is made later, if it wasn't known before.
+    if (try std.sys.Fs.resolve(path)).ok() is .Some(real) { return real }
+    if !path.starts_with("/") {
+        let here = std.sys.Fs.resolve(".") catch { e => fail Wrong { text: "can't find the folder $folder: $e" } }
+        path = "$here/$path"
+    }
+    while path.len() > 1 && path.ends_with("/") { path = path[0..path.len() - 1].clone() }
+    // The part of it that is there may lead through links.
+    let above = venacava.sync_here.folder_of(path)
+    if (try std.sys.Fs.resolve(if above.is_empty() { "/" } else { above })).ok() is .Some(real) {
+        return "${if real == "/" { "" } else { real }}/${venacava.sync_here.name_in(path)}"
+    }
+    path
+}
+
+/// The folder for what has to be remembered. Each pair of a server and a folder has its own.
+priv fn open_state(o: Options, folder: str) -> str needs { std.sys.Host } fails { Wrong } {
+    let home = std.sys.Env.var("HOME") ?? ""
+    let base = if !o.state.is_empty() { o.state.clone() } else { "${std.sys.Env.var_non_empty("XDG_STATE_HOME") ?? "$home/.local/state"}/venacava" }
+    let hash = std.hash.blake3("${o.address.text()}\n${o.user}\n$folder")
+    let state = "${whole_path(base)?}/${o.user}-${o.address.host}-${std.enc.hex_str(hash[0..6])}"
+    if state == folder || venacava.sync_plan.is_below(state, folder) { fail Wrong { text: "what has to be remembered can't be in the folder itself. Use another one with --state" } }
+    let text = "can't use the folder $state"
+    std.sys.Fs.make_dir_all(venacava.sync_here.folder_of(state)) catch { e => fail Wrong { text: "$text: $e" } }
+    std.sys.Fs.create_dir_mode(state, 0o700) catch {
+        std.sys.IoError { kind: .Exists, .. } => {},
+        e => fail Wrong { text: "$text: $e" },
+    }
+    state
+}
+
+/// What this computer is called, in a form that fits into the name of a file.
+priv fn own_name() -> str needs { std.sys.Env } {
+    let name = (std.sys.Env.hostname() ?? "").split(".")[0].clone()
+    let short = name[0..name.floor_char_boundary(std.num.min(name.len(), 40))].clone()
+    if short.is_empty() { "computer" } else { venacava.paths.tidy_name(short) }
+}
+
+// The password
+
+/// The one that was given now, or the one from the last time. If there is neither, it is asked for.
+priv fn find_password(o: Options, state: str) -> str needs { std.sys.Host } fails { Wrong } {
+    if !o.password_file.is_empty() {
+        let text = std.sys.Fs.read_text(o.password_file) catch { _ => fail Wrong { text: "can't read ${o.password_file}" } }
+        return first_line(text)
+    }
+    if std.sys.Env.var_non_empty("VENACAVA_PASSWORD") is .Some(x) { return x }
+    let kept = first_line(std.sys.Fs.read_text("$state/password") ?? "")
+    if !kept.is_empty() { return kept }
+    if !std.sys.Stdio.is_tty(0) { fail Wrong { text: "there is no password. Use --password-file FILE, or start this once in a terminal" } }
+    let typed = std.sys.Tty.prompt_no_echo("Password of ${o.user} on ${o.address.name()}: ", 1024) catch { e => fail Wrong { text: "can't ask for the password: $e" } }
+    let password = first_line(typed.into_str_lossy())
+    if password.is_empty() { fail Wrong { text: "without a password nothing can be done" } }
+    password
+}
+
+priv fn first_line(text: str) -> str {
+    let line = text.split("\n")[0].clone()
+    if line.ends_with("\r") { line[0..line.len() - 1].clone() } else { line }
+}
+
+/// Keeps the password for the next time, where only this user can read it.
+priv fn keep_password(state: str, password: str) needs { std.sys.Fs } fails { Wrong } {
+    let place = "$state/password"
+    if first_line(std.sys.Fs.read_text(place) ?? "") == password { return }
+    std.sys.Fs.remove(place) ?? ()
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(place), .CreateNew, 0o600) catch { e => fail Wrong { text: "can't write to $state: $e" } }
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, "$password\n") catch { e => fail Wrong { text: "can't write to $state: $e" } }
+}

@@ -127,6 +127,7 @@ pub const STYLE: str = """
     .head .when { margin-right: 10px; }
     .head .last { width: 44px; }
     .pic { width: 40px; height: 40px; border-radius: 10px; object-fit: cover; background: var(--tint); flex: none; display: grid; place-items: center; color: var(--red); }
+    .pic.round { color: var(--tint-ink); }
     .pic.video { background: #ece7fb; color: #5b3cc4; } .pic.audio { background: #e4f3f0; color: #0d7466; }
     .pic.words { background: #e8eef8; color: #2a5db0; } .pic.pack { background: #f8eeda; color: #8c5a06; }
     .pic.other { background: #eeeaea; color: #6b5b5d; }

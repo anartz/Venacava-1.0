@@ -185,15 +185,18 @@ pub fn Shelves.give(x: Shelves, move t: Taken) needs { std.sys.Fs, std.sys.Clock
     shelf.save()
     shelf.used = std.sys.Clock.now()
     let time = shelf.used
-    x.kept.with { mut kept =>
-        if !shelf.spoiled { kept.push(shelf.clone()) }
-        kept.retain { s => s.used + IDLE > time }
-        while kept.len() > KEPT_OPEN {
-            let oldest: u64 = 0
-            for i in 1..kept.len() { if kept[i].used < kept[oldest].used { oldest = i } }
-            let _ = kept.swap_remove(oldest) ?? break
-        }
+    // The list is taken out and put back, as a shelf can be moved into it only out here. A copy of
+    // one with thousands of entries would cost more than all the rest.
+    let kept: Vec<Shelf> = []
+    x.kept.with { mut k => std.mem.swap(mut k, mut kept) }
+    if !shelf.spoiled { kept.push(shelf) }
+    kept.retain { s => s.used + IDLE > time }
+    while kept.len() > KEPT_OPEN {
+        let oldest: u64 = 0
+        for i in 1..kept.len() { if kept[i].used < kept[oldest].used { oldest = i } }
+        let _ = kept.swap_remove(oldest) ?? break
     }
+    x.kept.with { mut k => std.mem.swap(mut k, mut kept) }
     x.turn.release(1)
 }
 

@@ -1,0 +1,56 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 anartz
+namespace venacava.sync_tree
+
+priv fn paths(text: str, closely: bool) -> str {
+    let list = parse(text, closely) ?? return "none"
+    let out = ""
+    for (path, x) in list.things { out.push("$path${if x.folder { "/" } else { "" }} ") }
+    for path in list.alone { out.push("!$path ") }
+    for (path, _) in list.leftovers { out.push("?$path ") }
+    "$out${if list.calm { "." } else { "~" }}"
+}
+
+test "what was written is read the same" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("venacava")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        for f in ["a", "a/deep/er", "a b", "a-b"] { std.sys.Fs.make_dir_all("$root/$f")? }
+        for f in ["a/x 1.txt", "a/deep/er/y", "a b/z", "a.txt", ".hidden", ".venacava-part-1", ".x.swp", "a/.DS_Store"] { std.sys.Fs.write("$root/$f", std.slice.to_vec(f))? }
+        std.sys.Fs.symlink("/etc", "$root/link")?
+        // From before 1970.
+        std.sys.Fs.set_times("$root/a.txt", .Omit, .At(std.time.Timestamp { ns: -5_000_000_001 }))?
+        for closely in [false, true] {
+            let tree = read(root, closely)?
+            let text = std.text.from_utf8_slice(tree.text.view_of())?
+            assert paths(text, closely) == ".hidden a/ a/deep/ a/deep/er/ a/deep/er/y a/x 1.txt a b/ a b/z a-b/ a.txt !link ?.venacava-part-1 ."
+            assert paths(text, !closely) == "none"
+            let list = parse(text, closely) ?? List { things: [], alone: [], leftovers: [], calm: false }
+            for (path, x) in list.things {
+                let s = std.sys.Fs.stat("$root/$path")?
+                assert x.look.id == s.inode && x.folder == (s.kind is .Dir)
+                if !x.folder { assert x.look.size == s.len && x.look.modified == s.modified.ns && x.look.touched == (if closely { s.changed.ns } else { 0 }) }
+            }
+            // The mark is another one as soon as anything is.
+            let same = read(root, closely)?
+            assert same.mark == tree.mark
+            std.sys.Fs.write("$root/a/deep/er/y", std.slice.to_vec("more than before $closely"))?
+            let other = read(root, closely)?
+            assert other.mark != tree.mark
+            // Nothing is taken for complete that was cut off.
+            for end in 0..text.len() { if text.is_char_boundary(end) { assert paths(text[0..end], closely) == "none" } }
+        }
+    }
+}
+
+test "lists that make no sense" {
+    let head = "vena-cava-tree 1\n"
+    assert paths("$head=\n", false) == "." && paths("$head~\n", false) == "~"
+    assert paths("${head}0 d 1 a\n1 f 1 2 3 b\n0 x c\n=\n", false) == "a/ a/b !c ."
+    for s in [
+        "", "=\n", "vena-cava-tree 2\n=\n", "$head=", "$head=\n=\n", "${head}1 d 1 a\n=\n", "${head}0 d 1 a\n2 d 1 b\n=\n",
+        "${head}0 f 1 2 3 a\n1 f 1 2 3 b\n=\n", "${head}0 d 1 b\n0 d 1 a\n=\n", "${head}0 d 1 a\n0 d 1 a\n=\n", "${head}0 d g a\n=\n",
+        "${head}0 d 1 ..\n=\n", "${head}0 d 1 a/b\n=\n", "${head}0 q 1 a\n=\n", "${head}0 f 1 2 a\n=\n", "${head}0 d 1 \n=\n"
+    ] { assert paths(s, false) == "none" }
+}

@@ -20,13 +20,18 @@ priv struct Lock {
     until: u64
 }
 
-pub struct Locks { priv all: Mutex<Vec<Lock>> }
+pub struct Locks {
+    priv all: Mutex<Vec<Lock>>
+    /// For what may only happen if nothing else happened before.
+    priv turn: Mutex<()>
+}
 
-pub fn Locks.new() -> Locks { Locks { all: Mutex.new([]) } }
+pub fn Locks.new() -> Locks { Locks { all: Mutex.new([]), turn: Mutex.new(()) } }
 
 pub fn Locks.close(move l: Locks) {
-    let Locks { all } = move l
+    let Locks { all, turn } = move l
     let _ = Mutex.into_inner(move all)
+    Mutex.into_inner(move turn)
 }
 
 priv const SECOND: u64 = 1_000_000_000
@@ -116,6 +121,7 @@ priv fn place_at(path: str) -> venacava.paths.Place fails { No } {
 
 priv fn handle(a: venacava.app.App, mut c: venacava.wire.Conn, r: venacava.wire.Request) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { venacava.wire.Hangup, No } {
     let user = enter(a, r)?
+    if r.path.starts_with("/sync/") { return venacava.sync_tree.answer(a, mut c, r, user)? }
     let call = Call { home: a.store.home(user), user, place: place_at(r.path)? }
     match r.method {
         "GET" | "HEAD" => {
@@ -169,7 +175,7 @@ priv fn has_parent(home: venacava.files.Home, place: venacava.paths.Place) needs
 }
 
 /// Files that systems and programs leave everywhere, and take away again all the time.
-priv fn is_litter(name: str) -> bool {
+pub fn is_litter(name: str) -> bool {
     name.starts_with("._") || name.starts_with("~$") || name.starts_with(".~lock.") || name == ".DS_Store" || name == "Thumbs.db" || name == "desktop.ini"
 }
 
@@ -187,11 +193,7 @@ priv fn put(a: venacava.app.App, mut c: venacava.wire.Conn, r: venacava.wire.Req
     let old = (try call.home.stat(call.place)).ok()
     if old is .Some(e) && e.folder { fail No { status: 405 } }
     may_change(a, call, r, call.place, false)?
-    if r.header("If-None-Match") is .Some(x) && x == "*" && old.is_some() { fail No { status: 412 } }
-    if r.header("If-Match") is .Some(x) {
-        let e = old ?? fail No { status: 412 }
-        if x != "*" && !x.contains(e.etag()) { fail No { status: 412 } }
-    }
+    if !fits(r, old) { fail No { status: 412 } }
     let file = call.home.receive() catch { x => fail of_files(x) }
     let filled = try fill(mut c, mut file)
     if filled is .Err(e) {
@@ -200,13 +202,51 @@ priv fn put(a: venacava.app.App, mut c: venacava.wire.Conn, r: venacava.wire.Req
         fail e
     }
     // Programs that keep folders in step say when the file was changed.
-    let seconds = std.num.parse_i64(r.header_or("X-OC-Mtime", "").split(".")[0]) ?? 0
-    let modified: Option<std.time.Timestamp> = if seconds > 0 && seconds < 9_000_000_000 { .Some(std.time.Timestamp { ns: seconds * 1_000_000_000 }) } else { .None }
-    let there = call.home.replace(move file, call.place, modified) catch { x => fail of_files(x) }
+    let modified = moment(r.header_or("X-OC-Mtime", ""))
+    // A long file takes a while. Whoever was faster in the meantime must not lose anything.
+    let now: Option<venacava.files.Entry> = .None
+    let there = if r.header("If-Match").is_none() && r.header("If-None-Match").is_none() {
+        let there = call.home.replace(move file, call.place, modified) catch { x => fail of_files(x) }
+        now = (try call.home.stat(call.place)).ok()
+        there
+    } else {
+        let done = call.home.replace_if(move file, call.place, modified, a.locks.turn) { now => fits(r, now) } catch { x => fail of_files(x) }
+        let (there, e) = done ?? fail No { status: 412 }
+        now = .Some(e.clone())
+        there
+    }
     let h = venacava.wire.Headers.new()
     if modified.is_some() { h.set("X-OC-Mtime", "accepted") }
-    if (try call.home.stat(call.place)).ok() is .Some(e) { h.set("ETag", e.etag()) }
+    if now is .Some(e) {
+        h.set("ETag", e.etag())
+        h.set("X-File-Id", hex(e.id))
+    }
     c.reply(if there { 204 } else { 201 }, h, "")?
+}
+
+priv fn hex(n: u64) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_hex(n, 1, .Lower)
+    out.into_str_lossy()
+}
+
+/// Whether the file that is there now is one that the program would replace.
+priv fn fits(r: venacava.wire.Request, now: Option<venacava.files.Entry>) -> bool {
+    if r.header_or("If-None-Match", "") == "*" && now.is_some() { return false }
+    let wanted = r.header("If-Match") ?? return true
+    let e = now ?? return false
+    wanted == "*" || wanted.contains(e.etag())
+}
+
+/// Reads seconds since 1970, with up to nine digits behind the point.
+priv fn moment(text: str) -> Option<std.time.Timestamp> {
+    let parts = text.split(".")
+    let seconds = std.num.parse_i64(parts[0]) ?? return .None
+    if seconds <= 0 || seconds >= 9_000_000_000 || parts.len() > 2 { return .None }
+    let rest = if parts.len() == 2 { parts[1].clone() } else { "0" }
+    if rest.is_empty() || rest.len() > 9 { return .None }
+    while rest.len() < 9 { rest.push("0") }
+    .Some(std.time.Timestamp { ns: seconds * 1_000_000_000 + (std.num.parse_u64(rest) ?? return .None).to_i64() })
 }
 
 /// Writes the body to a file. A status of 0 means that nobody is left to be told.

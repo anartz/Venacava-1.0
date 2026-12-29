@@ -80,8 +80,9 @@ priv const HEAD_TIME: u64 = 15 * SECOND
 priv const PIECE_TIME: u64 = 60 * SECOND
 /// How much one read asks for.
 pub const PIECE: u64 = 262_144
-/// An unread body up to this size is read to its end, so that the connection can go on.
-priv const DRAIN: u64 = 1_048_576
+/// An unread body up to this size is read to its end. The client can only be told why its file was
+/// not wanted if the connection stays open until it has sent all of it.
+priv const DRAIN: u64 = 33_554_432
 
 /// Takes a connection through the door. Nothing comes back if it was no visit.
 pub fn Conn.open(move fd: std.os.Fd, door: MitralS.Door) -> Option<Conn>

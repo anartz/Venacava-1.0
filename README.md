@@ -2,7 +2,7 @@
 
 **English** · [Castellano](README.es.md)
 
-Your own cloud at home: files, photos and links to share, on a computer of yours. One small program,
+Your own cloud at home: files, photos, calendar and contacts, on a computer of yours. One small program,
 written from end to end in the [Blood](https://github.com/anomalyco/blood) language. Its pages have no
 JavaScript, so they work in [Hemoglobin](https://github.com/G-man3207/Hemoglobin) as well as in the
 browsers that everybody has.
@@ -21,12 +21,18 @@ browsers that everybody has.
   keep theirs in step with it (CalDAV).
 - **Contacts:** with photos, birthdays and a search, also in step with your devices (CardDAV). Both take in
   what you have elsewhere, from .ics and .vcf files, and give all of it back the same way.
+- **A folder in step:** on a Linux computer, the same program keeps a folder and your files on the server
+  the same, both ways.
 - **People at home:** everybody has an account and files of their own.
 - **Trash:** what you delete stays there for 30 days.
 - In English, and in Spanish for those who choose it. Light and dark, on a phone or a computer.
 
-Your files are ordinary files in `venacava-data/users/NAME/files`. To make a backup, copy
-`venacava-data`.
+Your files are ordinary files in `venacava-data/users/NAME/files`. Each event is an .ics file and each contact
+a .vcf file, in the folders next to it. To make a backup, copy `venacava-data`.
+
+![A month in the calendar, with swimming, a dentist and the school holidays](docs/calendar.png)
+
+![The contacts, in alphabetical order](docs/contacts.png)
 
 ## How light it is
 
@@ -34,11 +40,14 @@ Measured on 64-bit Linux:
 
 | | |
 |---|---|
-| The program | One file of about 3 MB, with nothing to install and no database |
-| Memory when nobody uses it | 4.5 MB |
+| The program | One file of about 4.6 MB, with nothing to install and no database |
+| Memory when nobody uses it | 6 MB |
 | Memory in use | About 25 MB, and up to 50 MB for a moment while people sign in |
 | Processor when nobody uses it | None to speak of |
 | A page with 30 files | 3 kB on the way, half a millisecond of work |
+| A month, with 10,000 events kept | About 5 milliseconds |
+| The list of contacts, with 5,000 of them | About 6 milliseconds |
+| Keeping 10,000 files in step, when nothing changes | 14 MB of memory on that computer, 0.1 % of its processor |
 | A .zip of 9 GB | Made while it is downloaded, with 27 MB of memory |
 
 ## Where it works
@@ -67,6 +76,7 @@ and phones in your network use the second address that it prints.
 ```
 venacava                    start the server
 venacava password NAME      give NAME a new password, if it was forgotten
+venacava sync URL FOLDER    keep a folder in step with a server, see below
 
 --data DIR    where everything is kept (default: venacava-data)
 --port N      the port to listen on (default: 8400)
@@ -91,11 +101,64 @@ Restart=on-failure
 WantedBy=multi-user.target
 ```
 
+## Calendar and contacts on your devices
+
+Make a password for the device in the settings. The same page shows the address, which is the one that you
+open in the browser, and your user name. Then:
+
+- **iPhone and iPad:** Settings → Apps → Calendar → Calendar Accounts → Add Account → Add Other Account → Add
+  CalDAV Account. For the contacts, the same under Contacts, with Add CardDAV Account.
+- **Mac:** in Calendar, Add Account → Other CalDAV Account → Manual. In Contacts, the same with CardDAV.
+- **Android:** install [DAVx⁵](https://www.davx5.com) and add an account with the address and the user name.
+- **Thunderbird:** New Calendar → On the Network, and Add CardDAV Address Book.
+
+What a device sends is kept as it is, also the parts that Vena Cava doesn't show. Calendars can't be shared
+between people yet, and there are no invitations by e-mail. Tasks are kept and shown, but only the app that
+they come from can change them.
+
+## Keeping a folder in step
+
+`venacava sync` keeps a folder on a Linux computer and your files on the server the same, both ways, for as
+long as it runs:
+
+```sh
+venacava sync https://cloud.example.com ~/Cloud --user emma
+```
+
+It asks for the password once. Better than your own is one for this device alone, which you make in the
+settings and can take back there at any time. If the server uses `--https home`, copy its
+`https/authority.pem` and add `--authority authority.pem`.
+
+- If a file changed on both sides, both versions stay. The one from this computer becomes
+  `report (conflict, laptop, 2026-12-29).txt`.
+- What was deleted here goes to the trash on the server. What was deleted there stays here for 30 days, in
+  `~/.local/state/venacava`.
+- If the folder is missing, or most of the files are gone on one side, it stops and deletes nothing. More
+  often than not, a disk isn't connected. `--allow-deletions` says that it was meant.
+- It can be stopped at any moment and goes on where it was. When the server is away, it waits.
+- `--once` does one round and ends. `--every SECONDS` sets how often it looks for changes (20).
+  `venacava sync --help` shows the rest.
+- Files go one after the other, and one that was cut off starts again from the beginning. Links, devices and
+  names with a backslash are left alone.
+
+To have it run whenever you are logged in, start it once by hand for the password. Then save this as
+`~/.config/systemd/user/venacava-sync.service` and run `systemctl --user enable --now venacava-sync`:
+
+```ini
+[Service]
+ExecStart=%h/venacava sync https://cloud.example.com %h/Cloud --user emma
+Restart=on-failure
+
+[Install]
+WantedBy=default.target
+```
+
 ## HTTPS
 
 `--https home` encrypts the connections within your home, with certificates from an authority that belongs
 to your server alone. Install `venacava-data/https/authority.pem` once on each device, and browsers trust
-it. Open it by name or by the address that is printed. With a certificate that you already have:
+it. The file is also at the address `/authority.pem`, and in the settings of whoever manages the accounts. Open
+Vena Cava by name or by the address that is printed. With a certificate that you already have:
 
 ```sh
 ./venacava --https cloud.example.com --cert chain.pem --key key.pem
@@ -119,8 +182,9 @@ HTTPS, also at home.
 
 - This is version 0.1, and Blood itself is still a preview. Keep a copy of your files somewhere else.
 - Nobody has audited its security, nor the cryptography of Blood's library.
-- It has no office documents, as Nextcloud does. A program that syncs a folder is
-  being written.
+- It has no office documents, as Nextcloud does, and no apps of its own for phones.
+- The synchroniser is new. It was stopped by force hundreds of times while files were changing on both sides,
+  and lost nothing, but it was never used over a slow connection or for days on end. It runs on Linux only.
 - The calendar and the contacts were tried with vdirsyncer and the `caldav` library, but not yet with a
   real iPhone, a Mac, DAVx5 or Thunderbird.
 - iPhone photos in HEIC are kept and shown among the photos, but without a preview.

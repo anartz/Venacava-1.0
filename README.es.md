@@ -2,7 +2,7 @@
 
 [English](README.md) · **Castellano**
 
-Tu propia nube en casa: archivos, fotos y enlaces para compartir, en un ordenador tuyo. Es un solo
+Tu propia nube en casa: archivos, fotos, calendario y contactos, en un ordenador tuyo. Es un solo
 programa pequeño, escrito de principio a fin en el lenguaje [Blood](https://github.com/anomalyco/blood).
 Sus páginas no llevan JavaScript, así que funcionan en
 [Hemoglobin](https://github.com/G-man3207/Hemoglobin) y también en los navegadores de siempre.
@@ -23,12 +23,19 @@ Sus páginas no llevan JavaScript, así que funcionan en
   ordenadores mantienen el suyo al día con él (CalDAV).
 - **Contactos:** con fotos, cumpleaños y buscador, también al día con tus aparatos (CardDAV). Los dos
   aceptan lo que tengas en otro sitio, en archivos .ics y .vcf, y te lo devuelven todo igual.
+- **Una carpeta al día:** en un ordenador con Linux, el mismo programa mantiene iguales una carpeta y tus
+  archivos del servidor, en los dos sentidos.
 - **La gente de casa:** cada persona tiene su cuenta y sus archivos.
 - **Papelera:** lo que borras se queda ahí 30 días.
 - En inglés, y en castellano si lo eliges. Claro y oscuro, en el móvil o en el ordenador.
 
-Tus archivos son archivos normales y están en `venacava-data/users/NOMBRE/files`. Para hacer una copia de
-seguridad, copia `venacava-data`.
+Tus archivos son archivos normales y están en `venacava-data/users/NOMBRE/files`. Cada evento es un archivo
+.ics y cada contacto un archivo .vcf, en las carpetas de al lado. Para hacer una copia de seguridad, copia
+`venacava-data`.
+
+![Un mes en el calendario, con natación, dentista y las vacaciones del colegio](docs/calendar.png)
+
+![Los contactos, por orden alfabético](docs/contacts.png)
 
 ## Lo ligera que es
 
@@ -36,11 +43,14 @@ Medido en Linux de 64 bits:
 
 | | |
 |---|---|
-| El programa | Un archivo de unos 3 MB, sin nada que instalar y sin base de datos |
-| Memoria cuando nadie la usa | 4,5 MB |
+| El programa | Un archivo de unos 4,6 MB, sin nada que instalar y sin base de datos |
+| Memoria cuando nadie la usa | 6 MB |
 | Memoria en uso | Unos 25 MB, y hasta 50 MB un momento mientras alguien entra |
 | Procesador cuando nadie la usa | Prácticamente nada |
 | Una página con 30 archivos | 3 kB de datos y medio milisegundo de trabajo |
+| Un mes, con 10.000 eventos guardados | Unos 5 milisegundos |
+| La lista de contactos, con 5.000 | Unos 6 milisegundos |
+| Mantener al día 10.000 archivos, cuando nada cambia | 14 MB de memoria en ese ordenador y el 0,1 % de su procesador |
 | Un .zip de 9 GB | Se hace mientras se descarga, con 27 MB de memoria |
 
 ## Dónde funciona
@@ -70,6 +80,7 @@ ordenadores y los móviles de tu red usan la segunda dirección que aparece.
 ```
 venacava                    arranca el servidor
 venacava password NOMBRE    le da a NOMBRE una contraseña nueva, si la ha olvidado
+venacava sync DIR CARPETA   mantiene una carpeta al día con el servidor DIR (más abajo)
 
 --data CARPETA    dónde se guarda todo (si no, en venacava-data)
 --port N          el puerto (si no, el 8400)
@@ -94,11 +105,65 @@ Restart=on-failure
 WantedBy=multi-user.target
 ```
 
+## Calendario y contactos en tus dispositivos
+
+Crea en los ajustes una contraseña para el dispositivo. En esa misma página están la dirección, que es la que
+abres en el navegador, y tu usuario. Después:
+
+- **iPhone y iPad:** Ajustes → Apps → Calendario → Cuentas de calendario → Añadir cuenta → Añadir otra cuenta →
+  Añadir cuenta CalDAV. Para los contactos, lo mismo en Contactos, con Añadir cuenta CardDAV.
+- **Mac:** en Calendario, Añadir cuenta → Otra cuenta CalDAV → Manual. En Contactos, lo mismo con CardDAV.
+- **Android:** instala [DAVx⁵](https://www.davx5.com) y añade una cuenta con la dirección y el usuario.
+- **Thunderbird:** crea un calendario nuevo en la red, y añade una libreta de direcciones CardDAV.
+
+Lo que manda un dispositivo se guarda tal cual, también lo que Vena Cava no enseña. Los calendarios aún no se
+pueden compartir entre personas y no hay invitaciones por correo. Las tareas se guardan y se ven, pero solo las
+puede cambiar la aplicación de la que vienen.
+
+## Mantener una carpeta al día
+
+`venacava sync` mantiene iguales una carpeta de un ordenador con Linux y tus archivos del servidor, en los dos
+sentidos, mientras esté en marcha:
+
+```sh
+venacava sync https://cloud.example.com ~/Cloud --user emma
+```
+
+Pide la contraseña una sola vez. Mejor que la tuya es una solo para ese dispositivo: se crea en los ajustes y
+se puede retirar ahí cuando quieras. Si el servidor usa `--https home`, copia su `https/authority.pem` y añade
+`--authority authority.pem`.
+
+- Si un archivo cambió en los dos lados, se quedan las dos versiones. La de este ordenador pasa a llamarse
+  `report (conflict, laptop, 2026-12-29).txt`.
+- Lo que borras aquí va a la papelera del servidor. Lo que se borró allí se queda aquí 30 días, en
+  `~/.local/state/venacava`.
+- Si falta la carpeta, o ha desaparecido la mayoría de los archivos en un lado, se para y no borra nada. Casi
+  siempre es que un disco no está conectado. Con `--allow-deletions` le dices que era a propósito.
+- Se puede parar en cualquier momento y sigue donde estaba. Si el servidor no está, espera.
+- `--once` hace una sola pasada y termina. `--every SEGUNDOS` dice cada cuánto busca cambios (20).
+  `venacava sync --help` enseña lo demás.
+- Los archivos van de uno en uno, y el que se corta empieza otra vez desde el principio. No toca los enlaces,
+  los dispositivos ni los nombres con una barra invertida.
+
+Para que esté en marcha siempre que tengas la sesión abierta, arráncalo una vez a mano por la contraseña.
+Después guarda esto en `~/.config/systemd/user/venacava-sync.service` y ejecuta
+`systemctl --user enable --now venacava-sync`:
+
+```ini
+[Service]
+ExecStart=%h/venacava sync https://cloud.example.com %h/Cloud --user emma
+Restart=on-failure
+
+[Install]
+WantedBy=default.target
+```
+
 ## HTTPS
 
 `--https home` cifra las conexiones dentro de casa, con certificados de una autoridad que es solo de tu
 servidor. Instala `venacava-data/https/authority.pem` una vez en cada dispositivo y los navegadores se
-fiarán. Ábrelo por su nombre o por la dirección que sale al arrancar. Con un certificado que ya tengas:
+fiarán. El archivo también está en la dirección `/authority.pem` y en los ajustes de quien gestiona las cuentas.
+Abre Vena Cava por su nombre o por la dirección que sale al arrancar. Con un certificado que ya tengas:
 
 ```sh
 ./venacava --https cloud.example.com --cert chain.pem --key key.pem
@@ -124,8 +189,9 @@ con HTTPS, también en casa.
 - Es la versión 0.1, y el propio Blood está todavía en pruebas. Guarda otra copia de tus archivos en otro
   sitio.
 - Nadie ha auditado su seguridad, ni la criptografía de la biblioteca de Blood.
-- No tiene documentos de oficina, como sí tiene Nextcloud. Un programa que sincroniza
-  una carpeta se está escribiendo.
+- No tiene documentos de oficina, como sí tiene Nextcloud, ni aplicaciones propias para el móvil.
+- El sincronizador es nuevo. Se ha parado a la fuerza cientos de veces mientras cambiaban archivos en los dos
+  lados y no perdió nada, pero nunca se ha usado con una conexión lenta ni durante días. Solo va en Linux.
 - El calendario y los contactos se han probado con vdirsyncer y la biblioteca `caldav`, pero todavía no con
   un iPhone, un Mac, DAVx5 o Thunderbird de verdad.
 - Las fotos HEIC del iPhone se guardan y salen entre las fotos, pero sin vista previa.

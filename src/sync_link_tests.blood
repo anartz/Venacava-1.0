@@ -1,0 +1,21 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 anartz
+namespace venacava.sync_link
+
+priv fn text(s: str) -> str { if Address.parse(s) is .Some(a) { a.text() } else { "none" } }
+
+test "addresses of servers" {
+    assert text("https://Cloud.Example.org") == "https://cloud.example.org"
+    assert text("https://cloud.example.org:8443/") == "https://cloud.example.org:8443"
+    assert text("https://cloud.example.org:443") == "https://cloud.example.org"
+    assert text("http://192.168.1.5:8400") == "http://192.168.1.5:8400"
+    assert text("http://[::1]:8400") == "http://[::1]:8400"
+    for s in ["", "cloud.example.org", "ftp://cloud", "https://", "https://ana@cloud", "https://cloud/dav/", "https://cloud?x", "https://cloud#x"] { assert text(s) == "none" }
+}
+
+priv fn near(s: str) -> bool { is_near(std.sys.IpAddr.parse(s) ?? return false) }
+
+test "which addresses are at home" {
+    for s in ["127.0.0.1", "10.1.2.3", "172.16.0.1", "172.31.255.1", "192.168.0.9", "169.254.1.1", "::1", "fe80::1", "fd12::1"] { assert near(s) }
+    for s in ["8.8.8.8", "172.15.0.1", "172.32.0.1", "192.169.0.1", "100.64.0.1", "2001:db8::1", "::", "ff02::1"] { assert !near(s) }
+}

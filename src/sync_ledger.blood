@@ -1,0 +1,161 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 anartz
+/// What the folder and the server had in common the last time, kept in a file. Without it nobody
+/// could tell a file that is new on one side from one that was deleted on the other.
+///
+/// Changes are added at the end of the file, a line for each, so that being stopped at any moment
+/// costs no more than the last few of them. What isn't written down any more is found out again
+/// by comparing contents.
+namespace venacava.sync_ledger
+
+priv const TITLE: str = "vena-cava-sync 1"
+
+pub linear struct Ledger {
+    priv path: str
+    priv fd: std.os.Fd
+    /// In the order of `sync_plan.by_path`.
+    pub all: Vec<(str, venacava.sync_plan.Saved)>
+    /// How many lines the file has.
+    priv lines: u64
+    /// Lines that aren't in the file yet.
+    priv waiting: std.bytes.Bytes
+    priv since: u64
+    /// Folders in which files got their names, which have to reach the disk before the lines do.
+    priv folders: Set<str>
+}
+
+/// The file is there, but it isn't what it should be.
+@derive(Copy)
+pub struct Damaged {}
+
+pub fn Ledger.open(path: str) -> Ledger needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, Damaged } {
+    let all: Map<str, venacava.sync_plan.Saved> = Map.new()
+    let lines: u64 = 0
+    if std.sys.Fs.exists(path)? {
+        let raw = std.sys.Fs.read(path)?
+        let text: [u8] = raw
+        let at: u64 = 0
+        while at < text.len() {
+            let end = std.bytes.find_byte(text, at, text.len(), '\n')
+            // The last line may have been cut off in the middle.
+            if end == text.len() { break }
+            let line = std.text.from_utf8_slice(text[at..end]) ?? ""
+            at = end + 1
+            if lines == 0 && line != TITLE { fail Damaged {} }
+            lines += 1
+            read_line(mut all, line)
+        }
+    }
+    let list = all.entries()
+    list.sort_by { a, b => venacava.sync_plan.by_path(a.0, b.0) }
+    // The end of the file may be half a line, so it is written anew.
+    write_all(path, list)?
+    Ledger { path: path.clone(), fd: std.sys.Fs.open(path, .Append)?, lines: list.len() + 1, all: list, waiting: std.bytes.Bytes.new(), since: std.sys.Clock.now(), folders: Set.new() }
+}
+
+/// Closes it without another word, as a power cut would.
+pub fn Ledger.drop(move l: Ledger) needs { std.sys.Fs } {
+    let Ledger { fd, .. } = move l
+    std.sys.Fs.close_quiet(move fd)
+}
+
+priv fn write_all(path: str, list: Vec<(str, venacava.sync_plan.Saved)>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out = std.bytes.Bytes.new()
+    out.push_str("$TITLE\n")
+    for (path, saved) in list { push_saved(mut out, path, saved) }
+    std.sys.Fs.write_durable(path, out.view_of(), .Ordered)?
+}
+
+priv fn push_saved(mut out: std.bytes.Bytes, path: str, s: venacava.sync_plan.Saved) {
+    out.push_str(if s.folder { "d" } else { "f ${s.hash}" })
+    let numbers: Vec<u64> = if s.folder { [s.here.id, s.there.id] } else { [s.here.size, s.here.modified.to_u64(), s.here.id, s.here.touched.to_u64(), s.there.size, s.there.modified.to_u64(), s.there.id] }
+    for n in numbers {
+        out.push_byte(' ')
+        out.push_hex(n, 1, .Lower)
+    }
+    out.push_byte('\t')
+    out.push_str(path)
+    out.push_byte('\n')
+}
+
+/// Does what a line says. One that makes no sense is left out.
+priv fn read_line(mut all: Map<str, venacava.sync_plan.Saved>, line: str) {
+    let parts = line.split("\t")
+    if parts.len() == 3 && parts[0] == ">" {
+        rename(mut all, parts[1], parts[2])
+        return
+    }
+    if parts.len() != 2 { return }
+    let words = parts[0].split(" ")
+    if words[0] == "-" {
+        let _ = all.remove(parts[1])
+        return
+    }
+    let folder = words[0] == "d"
+    let from: u64 = if folder { 1 } else { 2 }
+    let n: Vec<u64> = []
+    for i in from..words.len() { n.push(std.num.parse_u64_radix(words[i], 16) ?? return) }
+    if folder && n.len() == 2 {
+        let here = venacava.sync_plan.Look { size: 0, modified: 0, id: n[0], touched: 0 }
+        all.insert(parts[1].clone(), venacava.sync_plan.Saved { folder: true, here, there: venacava.sync_plan.Look { size: 0, modified: 0, id: n[1], touched: 0 }, hash: "" })
+    } else if words[0] == "f" && n.len() == 7 && words[1].len() == 32 {
+        let here = venacava.sync_plan.Look { size: n[0], modified: n[1].to_i64(), id: n[2], touched: n[3].to_i64() }
+        all.insert(parts[1].clone(), venacava.sync_plan.Saved { folder: false, here, there: venacava.sync_plan.Look { size: n[4], modified: n[5].to_i64(), id: n[6], touched: 0 }, hash: words[1].clone() })
+    }
+}
+
+priv fn rename(mut all: Map<str, venacava.sync_plan.Saved>, from: str, to: str) {
+    let moved: Vec<str> = []
+    for path in all.keys() { if path == from || venacava.sync_plan.is_below(path, from) { moved.push(path.clone()) } }
+    for path in moved {
+        if all.remove(path) is .Some(s) { all.insert("$to${path[from.len()..]}", s) }
+    }
+}
+
+/// Writes down that both sides have something. `folder` is where a file got its name just now.
+pub fn Ledger.put(mut l: Ledger, path: str, s: venacava.sync_plan.Saved, folder: Option<str>) {
+    push_saved(mut l.waiting, path, s)
+    l.lines += 1
+    if folder is .Some(f) { let _ = l.folders.insert(f.clone()) }
+}
+
+/// Writes down that neither side has it any more.
+pub fn Ledger.forget(mut l: Ledger, path: str) {
+    l.waiting.push_str("-\t$path\n")
+    l.lines += 1
+}
+
+/// Writes down that something has another name on both sides, with all that is in it.
+pub fn Ledger.moved(mut l: Ledger, from: str, to: str) {
+    l.waiting.push_str(">\t$from\t$to\n")
+    l.lines += 1
+}
+
+/// Sees to it that what was put down is on the disk, now or in a moment.
+pub fn Ledger.settle(mut l: Ledger, now: bool) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let time = std.sys.Clock.now()
+    if l.waiting.is_empty() {
+        l.since = time
+        return
+    }
+    if !now && l.waiting.len() < 16_384 && time - l.since < 1_000_000_000 { return }
+    // If a file lost its name in a power cut, it would look as if somebody had deleted it.
+    for f in l.folders.items() { std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(f)) ?? () }
+    l.folders = Set.new()
+    std.sys.Fs.write_all(l.fd, l.waiting.view_of())?
+    std.sys.Fs.sync(l.fd, .Ordered)?
+    l.waiting.clear()
+    l.since = time
+}
+
+/// Ends a round, after which `all` is what both sides have. The file is written anew once most of
+/// it is history.
+pub fn Ledger.finish(mut l: Ledger, all: Vec<(str, venacava.sync_plan.Saved)>) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    l.settle(true)?
+    l.all = all.clone()
+    if l.lines < 2 * l.all.len() + 1000 { return }
+    write_all(l.path, l.all)?
+    let fresh = std.sys.Fs.open(l.path, .Append)?
+    std.sys.Fs.close_quiet(std.mem.replace(mut l.fd, move fresh))
+    l.lines = l.all.len() + 1
+}

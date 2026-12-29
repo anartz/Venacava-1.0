@@ -35,6 +35,8 @@ pub struct Entry {
     pub folder: bool
     pub size: u64
     pub modified: std.time.Timestamp
+    /// Which file it is, whatever its name. A replaced file has another one.
+    pub id: u64 = 0
 }
 
 pub fn why(e: std.sys.IoError) -> Trouble {
@@ -83,7 +85,7 @@ pub fn token(bytes: u64) -> str needs { std.sys.Random } fails { Trouble } {
 
 pub fn Home.stat(h: Home, place: venacava.paths.Place) -> Entry needs { std.sys.Fs } fails { Trouble } {
     let s = std.sys.Fs.stat(h.disk(place)) catch { e => fail why(e) }
-    Entry { name: place.name(), place: place.clone(), folder: s.kind is .Dir, size: s.len, modified: s.modified }
+    Entry { name: place.name(), place: place.clone(), folder: s.kind is .Dir, size: s.len, modified: s.modified, id: s.inode }
 }
 
 /// What changes whenever the file does. Its time is exact enough that a download which broke
@@ -111,7 +113,7 @@ pub fn Home.list(h: Home, folder: venacava.paths.Place) -> Vec<Entry> needs { st
         // It may have gone in the meantime.
         let s = std.sys.Fs.stat(h.disk(place)) catch { std.sys.IoError { .. } => continue }
         if !(s.kind is .Dir | .File) { continue }
-        out.push(Entry { name: item.name.clone(), place, folder: s.kind is .Dir, size: s.len, modified: s.modified })
+        out.push(Entry { name: item.name.clone(), place, folder: s.kind is .Dir, size: s.len, modified: s.modified, id: s.inode })
     }
     out
 }
@@ -186,7 +188,7 @@ pub fn Home.search(h: Home, query: str, most: u64) -> Vec<Entry> needs { std.sys
 // Changing
 
 /// Gives `from` the name `to`, unless there is something with that name.
-priv fn put(from: str, to: str, folder: bool) needs { std.sys.Fs } fails { std.sys.IoError } {
+pub fn put(from: str, to: str, folder: bool) needs { std.sys.Fs } fails { std.sys.IoError } {
     if folder {
         // This never replaces a file, nor a folder that has something in it.
         std.sys.Fs.rename(from, to)?
@@ -199,15 +201,24 @@ priv fn put(from: str, to: str, folder: bool) needs { std.sys.Fs } fails { std.s
         // Not every file system has links, and none has them to another disk.
         e => if e.kind is .Exists | .NotFound { fail e } else { false }
     }
-    if linked {
-        std.sys.Fs.remove(from)?
-        return
-    }
+    if linked { return let_go(from, to)? }
     if std.sys.Fs.exists(to)? { fail std.sys.IoError { kind: .Exists, path: to.clone() } }
     std.sys.Fs.rename(from, to)?
 }
 
-priv fn is_other_disk(e: std.sys.IoError) -> bool {
+/// Takes the name `from` away from a file that is called `to` as well by now. A program that saves
+/// a new version puts another file there, and if that happens just now, that one must stay.
+priv fn let_go(from: str, to: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let moved = std.sys.Fs.stat(to)?.inode
+    let cut = from.rfind("/") ?? { return std.sys.Fs.remove(from)? }
+    let aside = "${from[0..cut]}/.venacava-gone-$moved"
+    // First under a name that nobody else uses, where there is time to look at it.
+    std.sys.Fs.rename(from, aside) catch { e => if e.kind is .NotFound { return } else { fail e } }
+    if std.sys.Fs.stat(aside)?.inode != moved && (try put(aside, from, false)).is_ok() { return }
+    std.sys.Fs.remove(aside)?
+}
+
+pub fn is_other_disk(e: std.sys.IoError) -> bool {
     match e.kind {
         .Other { code } => code == std.os.EXDEV
         _ => false
@@ -226,7 +237,7 @@ priv fn Home.bring(h: Home, from: str, to: str, folder: bool) needs { std.sys.Fs
 }
 
 /// Copies a file, or a folder with all that is in it. The times stay as they were.
-priv fn copy_tree(from: str, to: str, folder: bool) needs { std.sys.Fs } fails { Trouble } {
+pub fn copy_tree(from: str, to: str, folder: bool) needs { std.sys.Fs } fails { Trouble } {
     let waiting: Vec<(str, str, bool)> = [(from.clone(), to.clone(), folder)]
     while (try waiting.pop()).ok() is .Some(job) {
         let (source, target, is_folder) = move job
@@ -394,6 +405,48 @@ pub fn Home.keep(h: Home, move f: Incoming, folder: venacava.paths.Place, name: 
 pub fn Home.replace(h: Home, move f: Incoming, place: venacava.paths.Place, modified: Option<std.time.Timestamp>) -> bool
     needs { std.sys.Fs } fails { Trouble } {
     let path = Incoming.seal(move f)?
+    h.replace_with(path, place, modified)?
+}
+
+/// `replace`, if `fits` says yes to what is there at the last moment: somebody else may have
+/// changed it while the new file was on its way. The answer is whether there was a file, and what
+/// the new one looked like when it got its place, or nothing if it didn't fit. What is there a
+/// moment later may already be somebody else's. `turn` lets only one file at a time through.
+pub fn Home.replace_if(h: Home, move f: Incoming, place: venacava.paths.Place, modified: Option<std.time.Timestamp>, turn: Mutex<()>, fits: Option<Entry> -> bool) -> Option<(bool, Entry)>
+    needs { std.sys.Fs } fails { Trouble } {
+    let path = Incoming.seal(move f)?
+    errdefer { std.sys.Fs.remove(path) ?? () }
+    if modified is .Some(t) { std.sys.Fs.set_times(path, .Omit, .At(t)) ?? () }
+    let s = std.sys.Fs.stat(path) catch { e => fail why(e) }
+    let to = h.disk(place)
+    let done = turn.with { _ =>
+        let old = (try h.stat(place)).ok()
+        if !fits(old) { return Option<bool>.None }
+        let e = old ?? {
+            put(path, to, false) catch { e => if e.kind is .Exists { return Option<bool>.None } else { fail why(e) } }
+            return Option<bool>.Some(false)
+        }
+        // Both change places at once. That way it shows if another program was faster still.
+        if (try std.sys.Fs.exchange(path, to)) is .Err(_) { return Option<bool>.Some(h.replace_with(path, place, .None)?) }
+        let was = (try std.sys.Fs.stat(path)).ok()
+        let right = if was is .Some(w) { w.inode == e.id && w.len == e.size && w.modified.ns == e.modified.ns } else { false }
+        if !right {
+            // Back again. If that place was cleared in the meantime, there is room for it.
+            if (try std.sys.Fs.exchange(path, to)) is .Err(_) { put(path, to, false) catch { e => fail why(e) } }
+            return Option<bool>.None
+        }
+        std.sys.Fs.remove(path) ?? ()
+        Option<bool>.Some(true)
+    }
+    let there = done ?? {
+        std.sys.Fs.remove(path) ?? ()
+        return .None
+    }
+    .Some((there, Entry { name: place.name(), place: place.clone(), folder: false, size: s.len, modified: s.modified, id: s.inode }))
+}
+
+/// Moves the complete file at `path` to `place`. If that can't be done, it is gone.
+priv fn Home.replace_with(h: Home, path: str, place: venacava.paths.Place, modified: Option<std.time.Timestamp>) -> bool needs { std.sys.Fs } fails { Trouble } {
     errdefer { std.sys.Fs.remove(path) ?? () }
     if place.is_top() { fail Trouble.NotAllowed }
     if modified is .Some(t) { std.sys.Fs.set_times(path, .Omit, .At(t)) ?? () }

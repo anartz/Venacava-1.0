@@ -1,0 +1,259 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 anartz
+/// What has to happen so that a folder here and the files on the server become the same. Nothing
+/// is touched in here: it only compares what is on each side with what both had the last time.
+namespace venacava.sync_plan
+
+/// What the disk says about a file. Whatever is written to it changes one of these.
+@derive(Copy, Eq, Show)
+pub struct Look {
+    pub size: u64
+    /// When it was changed, in nanoseconds since 1970.
+    pub modified: i64
+    /// Which file it is, whatever its name. A folder has only this.
+    pub id: u64
+    /// When its name, its rights or its content were changed. The server doesn't tell, so it is 0 there.
+    pub touched: i64
+}
+
+/// Something that both sides had. A folder has no `hash`.
+pub struct Saved {
+    pub folder: bool
+    pub here: Look
+    pub there: Look
+    /// The start of the BLAKE3 hash of the content, in hex.
+    pub hash: str
+}
+
+/// Something that is on one side now.
+@derive(Copy, Eq, Show)
+pub struct Thing { pub folder: bool, pub look: Look }
+
+/// Everything about one path.
+pub struct Row {
+    pub path: str
+    pub was: Option<Saved>
+    pub here: Option<Thing>
+    pub there: Option<Thing>
+}
+
+/// What one side has at a path.
+@derive(Copy, Eq, Show)
+pub enum Has {
+    Nothing
+    Folder
+    /// The file that both sides had.
+    Same
+    /// A new file, or a changed one.
+    Other
+}
+
+@derive(Copy, Eq, Show)
+pub enum Had { Nothing, Folder, File }
+
+/// What to do about a path. `Here` is the folder on this computer, `There` is the server.
+@derive(Copy, Eq, Show)
+pub enum Step {
+    /// Both sides are as they were.
+    Nothing
+    /// Both sides lost it.
+    Forget
+    /// Both sides have it, and that has to be written down.
+    Remember
+    Upload
+    Download
+    FolderHere
+    FolderThere
+    RemoveHere
+    RemoveThere
+    /// Both have a new file. If the contents differ, both are kept.
+    Compare
+    /// The thing here makes room for a thing of another kind from the server.
+    SwapHere
+    /// The same on the server.
+    SwapThere
+    /// The thing here gets another name, as the server has something else at this one.
+    Aside
+}
+
+/// The step for one path on its own.
+pub fn decide(had: Had, here: Has, there: Has) -> Step {
+    match (here, there) {
+        (.Nothing, .Nothing) => if had is .Nothing { .Nothing } else { .Forget }
+        (.Folder, .Folder) => if had is .Folder { .Nothing } else { .Remember }
+        (.Same, .Same) => .Nothing
+        // Changed files and new ones win over deletions.
+        (.Other, .Nothing) => .Upload
+        (.Nothing, .Other) => .Download
+        (.Same, .Nothing) => .RemoveHere
+        (.Nothing, .Same) => .RemoveThere
+        (.Folder, .Nothing) => if had is .Folder { .RemoveHere } else { .FolderThere }
+        (.Nothing, .Folder) => if had is .Folder { .RemoveThere } else { .FolderHere }
+        (.Other, .Same) => .Upload
+        (.Same, .Other) => .Download
+        (.Other, .Other) => .Compare
+        // One side turned a file into a folder, or a folder into a file.
+        (.Same, .Folder) => .SwapHere
+        (.Folder, .Same) => .SwapThere
+        (.Folder, .Other) => if had is .Folder { .SwapHere } else { .Aside }
+        (.Other, .Folder) => if had is .Folder { .SwapThere } else { .Aside }
+    }
+}
+
+/// Whether something is at the path afterwards.
+pub fn Step.leaves_something(s: Step) -> bool {
+    match s {
+        .Nothing | .Forget | .RemoveHere | .RemoveThere => false
+        _ => true
+    }
+}
+
+/// Orders paths so that a folder comes right before all that is in it.
+pub fn by_path(a: str, b: str) -> Ordering {
+    let n = std.num.min(a.len(), b.len())
+    for i in 0..n {
+        let x = a.byte(i)
+        let y = b.byte(i)
+        if x == y { continue }
+        // No name has a character below the space, so nothing else is as low as 0.
+        let left: u8 = if x == '/' { 0 } else { x }
+        let right: u8 = if y == '/' { 0 } else { y }
+        return left.cmp(right)
+    }
+    a.len().cmp(b.len())
+}
+
+/// Whether `path` is somewhere in `folder`, but not the folder itself.
+pub fn is_below(path: str, folder: str) -> bool {
+    path.len() > folder.len() + 1 && path.byte(folder.len()) == '/' && path.starts_with(folder)
+}
+
+/// Settles what happens to folders, for which it matters what is in them. `rows` are in the order
+/// of `by_path`, and `steps` belong to them.
+///
+/// A folder that one side deleted stays if the other side has something new in it.
+pub fn settle(rows: Vec<Row>, mut steps: Vec<Step>) {
+    // For each row, the row of the folder that it is in, which is always further up.
+    let above: Vec<Option<u64>> = []
+    let open: Vec<u64> = []
+    for i in 0..rows.len() {
+        while !open.is_empty() && !is_below(rows[i].path, rows[open[open.len() - 1]].path) { open.truncate(open.len() - 1) }
+        above.push(if open.is_empty() { .None } else { .Some(open[open.len() - 1]) })
+        open.push(i)
+    }
+    // From the bottom up, so that what is in a folder has been settled before it.
+    let needed: Vec<bool> = []
+    for _ in 0..rows.len() { needed.push(false) }
+    let i = rows.len()
+    while i > 0 {
+        i -= 1
+        if needed[i] {
+            match steps[i] {
+                .RemoveHere => steps[i] = .FolderThere
+                .RemoveThere => steps[i] = .FolderHere
+                .SwapHere => if rows[i].here is .Some(x) && x.folder { steps[i] = .Aside }
+                .SwapThere => if rows[i].there is .Some(x) && x.folder { steps[i] = .Aside }
+                _ => {}
+            }
+        }
+        // What is unchanged on both sides is nothing to do, but it is something.
+        let stays = needed[i] || steps[i].leaves_something() || (steps[i] is .Nothing && rows[i].here.is_some())
+        if stays && above[i] is .Some(up) { needed[up] = true }
+    }
+}
+
+/// What a plan would take away from one of the sides, in files.
+@derive(Copy, Eq, Show)
+pub struct Loss { pub here: u64, pub there: u64, pub of: u64 }
+
+pub fn loss(rows: Vec<Row>, steps: Vec<Step>) -> Loss {
+    let sum = Loss { here: 0, there: 0, of: 0 }
+    for i in 0..rows.len() {
+        let was = rows[i].was ?? continue
+        if was.folder { continue }
+        sum.of += 1
+        if steps[i] is .RemoveHere { sum.here += 1 }
+        if steps[i] is .RemoveThere { sum.there += 1 }
+    }
+    sum
+}
+
+/// Whether so much would go that it looks like an accident, such as a disk that isn't there.
+pub fn Loss.is_alarming(l: Loss) -> bool {
+    let most = std.num.max(l.here, l.there)
+    most > 10 && most * 2 > l.of
+}
+
+/// Puts together what is known about each path. All lists are in the order of `by_path`.
+pub fn match_up(saved: Vec<(str, Saved)>, here: Vec<(str, Thing)>, there: Vec<(str, Thing)>) -> Vec<Row> {
+    let rows: Vec<Row> = []
+    let i: u64 = 0
+    let j: u64 = 0
+    let k: u64 = 0
+    while i < saved.len() || j < here.len() || k < there.len() {
+        // Whether each list has the lowest path that is left.
+        let a = i < saved.len()
+        let b = j < here.len()
+        let c = k < there.len()
+        if a && b {
+            match by_path(saved[i].0, here[j].0) {
+                .Less => b = false
+                .Greater => a = false
+                .Equal => {}
+            }
+        }
+        if c && (a || b) {
+            match by_path(there[k].0, if a { saved[i].0 } else { here[j].0 }) {
+                .Less => {
+                    a = false
+                    b = false
+                }
+                .Greater => c = false
+                .Equal => {}
+            }
+        }
+        rows.push(Row {
+            path: if a { saved[i].0.clone() } else if b { here[j].0.clone() } else { there[k].0.clone() }
+            was: if a { .Some(saved[i].1.clone()) } else { .None }
+            here: if b { .Some(here[j].1) } else { .None }
+            there: if c { .Some(there[k].1) } else { .None }
+        })
+        if a { i += 1 }
+        if b { j += 1 }
+        if c { k += 1 }
+    }
+    rows
+}
+
+// Things that only got another name
+
+/// A new name for something, with all that is in it.
+@derive(Eq, Show)
+pub struct Move { pub from: str, pub to: str }
+
+/// Finds what was moved on one side. `gone` are saved things that aren't at their path any more,
+/// and `fresh` are things at paths that nothing was saved for, both in the order of `by_path`.
+/// What is in a moved folder isn't listed again.
+pub fn moves(gone: Vec<(str, Thing)>, fresh: Vec<(str, Thing)>) -> Vec<Move> {
+    let out: Vec<Move> = []
+    if gone.is_empty() || fresh.is_empty() { return out }
+    let by_id: Map<u64, u64> = Map.new()
+    for i in 0..fresh.len() {
+        let id = fresh[i].1.look.id
+        if id != 0 { by_id.insert(id, i) }
+    }
+    for (path, old) in gone {
+        if old.look.id == 0 { continue }
+        if !out.is_empty() && is_below(path, out[out.len() - 1].from) { continue }
+        let (to, new) = fresh[by_id.get(old.look.id) ?? continue]
+        if new.folder != old.folder { continue }
+        // Numbers of files are given again, so the rest has to fit as well.
+        if !old.folder && (new.look.size != old.look.size || new.look.modified != old.look.modified) { continue }
+        // Something that went into a folder which moved as well follows in the next round.
+        let nested = is_below(to, path)
+        for m in out { nested = nested || is_below(to, m.to) || is_below(m.to, to) || to == m.to || is_below(to, m.from) }
+        if nested { continue }
+        out.push(Move { from: path.clone(), to: to.clone() })
+    }
+    out
+}

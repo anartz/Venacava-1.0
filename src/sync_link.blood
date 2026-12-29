@@ -1,0 +1,464 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 anartz
+/// The connection from a computer to its server: HTTP/1.1, encrypted unless both are in the same
+/// house. One connection serves for all requests, and is made anew when the server closed it.
+namespace venacava.sync_link
+
+/// Why nothing can be asked at the moment.
+pub enum Trouble {
+    /// The server can't be reached, or stopped answering. That may pass.
+    Away { why: str }
+    /// It isn't safe to talk to it. That doesn't pass by itself.
+    Unsafe { why: str }
+}
+
+/// Where the server is.
+@derive(Eq, Show)
+pub struct Address { pub secure: bool, pub host: str, pub port: u16 }
+
+/// Reads `https://cloud.example.org:8443`. Nothing may stand behind the name but a `/`.
+pub fn Address.parse(text: str) -> Option<Address> {
+    let u = std.url.parse(text) ?? return .None
+    let secure = u.scheme == "https"
+    if !secure && u.scheme != "http" { return .None }
+    if u.host.is_empty() || !u.userinfo.is_empty() || u.query.is_some() || u.fragment.is_some() { return .None }
+    if u.path != "" && u.path != "/" { return .None }
+    let host = u.host.clone()
+    if host.starts_with("[") && host.ends_with("]") { host = host[1..host.len() - 1].clone() }
+    .Some(Address { secure, host: std.text.ascii_lower_str(host), port: u.port ?? (if secure { 443u16 } else { 80u16 }) })
+}
+
+/// The name as it stands in addresses, with the port unless it is the usual one.
+pub fn Address.name(a: Address) -> str {
+    let host = if a.host.contains(":") { "[${a.host}]" } else { a.host.clone() }
+    if a.port == (if a.secure { 443u16 } else { 80u16 }) { host } else { "$host:${a.port}" }
+}
+
+pub fn Address.text(a: Address) -> str { "${if a.secure { "https" } else { "http" }}://${a.name()}" }
+
+/// Whether an address of the internet protocol belongs to this computer or to the network at home.
+pub fn is_near(ip: std.sys.IpAddr) -> bool {
+    match ip {
+        .V4(v) => {
+            let o = std.sys.Ipv4Addr.octets(v)
+            o[0] == 127 || o[0] == 10 || (o[0] == 172 && o[1] >= 16 && o[1] < 32) || (o[0] == 192 && o[1] == 168) || (o[0] == 169 && o[1] == 254)
+        }
+        .V6(v) => {
+            let o = std.sys.Ipv6Addr.octets(v)
+            (v.hi == 0 && v.lo == 1) || (o[0] & 0xfe) == 0xfc || (o[0] == 0xfe && (o[1] & 0xc0) == 0x80)
+        }
+    }
+}
+
+/// What a connection needs to be made, as often as it takes.
+pub struct Target {
+    pub address: Address
+    pub user: str
+    pub password: str
+    /// A file with the certificate of the authority that vouches for the server, or nothing for
+    /// those that this computer trusts anyway.
+    pub authority: str
+    /// Whether the password may go unencrypted to a server that isn't at home.
+    pub careless: bool
+}
+
+/// What is left to read of an answer's body.
+@derive(Copy, Eq)
+priv enum Body {
+    None
+    Sized
+    Chunked
+}
+
+pub linear struct Link {
+    priv target: Target
+    priv client: tls.Client
+    priv socket: http.Socket
+    priv login: str
+    /// Whether the connection can't be used any more.
+    priv broken: bool
+    /// When the last answer ended.
+    priv used: u64
+    priv body: Body
+    priv left: u64
+    priv decoder: http.ChunkedDecoder
+    priv rx: std.bytes.Bytes
+    priv ends: bool
+}
+
+/// The start of an answer.
+pub struct Reply { pub status: u16, priv headers: Vec<(str, str)> }
+
+pub fn Reply.header(r: Reply, name: str) -> str {
+    for (key, value) in r.headers { if key == name { return value.clone() } }
+    ""
+}
+
+priv const SECOND: u64 = 1_000_000_000
+priv const TO_CONNECT: i64 = 15
+/// How long a piece of a body may take.
+priv const FOR_A_PIECE: u64 = 90 * SECOND
+/// How long the server may think. Before it answers it writes a long file to its disk.
+priv const TO_THINK: u64 = 300 * SECOND
+/// A server closes connections that nobody uses. One that was quiet for so long is made anew.
+priv const QUIET: u64 = 8 * SECOND
+/// How much is read at once.
+pub const PIECE: u64 = 262_144
+/// Bodies from this size on are only sent after the server said that it wants them.
+priv const WORTH_ASKING: u64 = 1_048_576
+
+/// What went wrong, in words.
+priv fn why(e: std.sys.IoError) -> Trouble {
+    .Away { why: match e.kind {
+        .TimedOut => "it doesn't answer in time"
+        .Other { code } if code == std.os.ECONNREFUSED => "nothing answers at that port"
+        .Other { code } if code == std.os.ENETUNREACH || code == std.os.EHOSTUNREACH => "there is no way to it"
+        .Other { code } if code == std.os.ECONNRESET => "it closed the connection"
+        .BrokenPipe | .UnexpectedEof => "it closed the connection"
+        _ => "$e"
+    } }
+}
+
+/// The same for encryption. A certificate that isn't right may mean that somebody else answers.
+priv fn why_not_safe(e: tls.Error) -> Trouble {
+    match e {
+        .Cert { fault, .. } => .Unsafe { why: match fault {
+            .UnknownIssuer => "nobody that this computer trusts vouches for its certificate. If it is a Vena Cava server with its own authority, use --authority FILE"
+            .NameMismatch => "its certificate is for another name"
+            .Expired => "its certificate has expired"
+            .NotYetValid => "its certificate isn't valid yet. Is the clock right?"
+            _ => "its certificate isn't good: $fault"
+        } }
+        .Io { fault } => why(fault)
+        .Truncated { .. } => .Away { why: "it closed the connection" }
+        x => .Away { why: "no agreement on how to encrypt: $x" }
+    }
+}
+
+pub fn Link.open(target: Target) -> Link needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { Trouble } {
+    let roots = if !target.address.secure {
+        tls.TrustStore.new()
+    } else if target.authority.is_empty() {
+        tls.TrustStore.system() catch { e => fail .Unsafe { why: "this computer has no list of authorities: $e" } }
+    } else {
+        let pem = std.sys.Fs.read(target.authority) catch { e => fail .Unsafe { why: "can't read ${target.authority}: $e" } }
+        tls.TrustStore.from_pem(pem) catch { _ => fail .Unsafe { why: "${target.authority} isn't a certificate" } }
+    }
+    let name = tls.ServerName.parse(target.address.host) catch { tls.BadServerName {} => fail .Unsafe { why: "“${target.address.host}” can't be the name of a server" } }
+    let client = tls.Client.from_config(tls.ClientConfig { server_name: name, roots, alpn: ["http/1.1"] })
+    let made = try dial(target, client)
+    match move made {
+        .Ok(socket) => Link {
+            target: target.clone()
+            client
+            socket
+            login: "Basic ${std.enc.base64_str("${target.user}:${target.password}", .Standard)}"
+            broken: false
+            used: std.sys.Clock.now()
+            body: .None
+            left: 0
+            decoder: http.ChunkedDecoder.new()
+            rx: std.bytes.Bytes.new()
+            ends: false
+        }
+        .Err(e) => {
+            tls.Client.close(move client)
+            fail e
+        }
+    }
+}
+
+pub fn Link.close(move l: Link) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let Link { client, socket, .. } = move l
+    tls.Client.close(move client)
+    socket.close()
+}
+
+/// Makes a connection, to the first address of the server that answers.
+priv fn dial(target: Target, client: tls.Client) -> http.Socket needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Trouble } {
+    let host = target.address.host
+    let ips: Vec<std.sys.IpAddr> = []
+    if (try std.sys.IpAddr.parse(host)).ok() is .Some(ip) { ips.push(ip) } else {
+        for text in (std.sys.Dns.resolve(host) catch { _ => fail .Away { why: "its address isn't known" } }) {
+            ips.push(std.sys.IpAddr.parse(text) ?? continue)
+        }
+    }
+    let last: Trouble = .Away { why: "its address isn't known" }
+    for ip in ips {
+        if !target.address.secure && !target.careless && !is_near(ip) {
+            fail .Unsafe { why: "the password and all files would travel unencrypted over the internet. Use https, or --insecure if you know better" }
+        }
+        let fd = std.sys.Net.connect(std.sys.SocketAddr.from_ip(ip, target.address.port), .Some(std.os.Timespec { sec: TO_CONNECT, nsec: 0 })) catch {
+            e => {
+                last = why(e)
+                continue
+            }
+        }
+        if !target.address.secure { return http.Socket.from_fd(move fd) catch { e => fail why(e) } }
+        let seed = std.sys.Random.bytes(32) catch {
+            _ => {
+                std.sys.Net.close_quiet(move fd)
+                fail .Away { why: "this computer has no random numbers" }
+            }
+        }
+        let hello = tls.io.Handshake.from_client_manual(client, move fd, tls.array32(seed), std.sys.Clock.wall())
+        return http.Socket.handshake(move hello, std.sys.Clock.now() + TO_CONNECT.to_u64() * SECOND) catch {
+            std.sys.IoError { kind, path } => fail why(std.sys.IoError { kind, path }),
+            e => fail why_not_safe(e),
+        }
+    }
+    fail last
+}
+
+/// Makes sure that there is a connection which can be used.
+priv fn Link.ready(mut l: Link) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Trouble } {
+    if !l.broken && l.body is .None && std.sys.Clock.now() - l.used < QUIET { return }
+    l.broken = true
+    let fresh = dial(l.target, l.client)?
+    let old = std.mem.replace(mut l.socket, move fresh)
+    old.close()
+    l.broken = false
+    l.body = .None
+    l.rx.clear()
+}
+
+priv fn Link.write(mut l: Link, data: [u8]) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Trouble } {
+    l.socket.write_all(data, std.sys.Clock.now() + FOR_A_PIECE) catch {
+        std.sys.IoError { kind, path } => {
+            l.broken = true
+            fail why(std.sys.IoError { kind, path })
+        },
+        e => {
+            l.broken = true
+            fail why_not_safe(e)
+        },
+    }
+}
+
+/// Reads a line of an answer's head. Nothing comes back if that takes longer than `patience`.
+priv fn Link.line(mut l: Link, patience: u64) -> Option<str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Trouble } {
+    let line = l.socket.read_line_str(16_384, std.sys.Clock.now() + patience) catch {
+        std.sys.IoError { kind: .TimedOut, .. } => return .None,
+        std.sys.IoError { kind, path } => {
+            l.broken = true
+            fail why(std.sys.IoError { kind, path })
+        },
+        std.io.TooLong { .. } => {
+            l.broken = true
+            fail .Away { why: "it doesn't answer as a web server" }
+        },
+        std.Malformed { .. } => {
+            l.broken = true
+            fail .Away { why: "it doesn't answer as a web server" }
+        },
+        e => {
+            l.broken = true
+            fail why_not_safe(e)
+        },
+    }
+    if line is .None {
+        l.broken = true
+        fail .Away { why: "it closed the connection" }
+    }
+    line
+}
+
+priv fn Link.send_head(mut l: Link, method: str, path: str, headers: Vec<(str, str)>, length: Option<u64>, with: [u8]) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Trouble } {
+    let out = std.bytes.Bytes.with_capacity(1024 + with.len())
+    out.push_str("$method $path HTTP/1.1\r\nHost: ${l.target.address.name()}\r\nAuthorization: ${l.login}\r\nUser-Agent: venacava-sync/${venacava.pages.VERSION}\r\n")
+    for (name, value) in headers { out.push_str("$name: $value\r\n") }
+    if length is .Some(n) { out.push_str("Content-Length: $n\r\n") }
+    out.push_str("\r\n")
+    out.push_bytes(with)
+    l.write(out.view_of())?
+}
+
+/// Sends a request that is complete in itself, and reads the start of the answer.
+pub fn Link.ask(mut l: Link, method: str, path: str, headers: Vec<(str, str)>, body: [u8]) -> Reply
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Trouble } {
+    let length: Option<u64> = if method == "GET" || method == "HEAD" { .None } else { .Some(body.len()) }
+    l.ready()?
+    let first = try {
+        l.send_head(method, path, headers, length, body)?
+        l.answer()?
+    }
+    if first is .Ok(r) { return r }
+    // The server may have closed the connection just before. All requests of this kind can be
+    // made twice without harm.
+    l.ready()?
+    l.send_head(method, path, headers, length, body)?
+    l.answer()?
+}
+
+/// Begins to send a body of `length` bytes, which then go through `push`. The answer is there
+/// already if the server doesn't want it.
+pub fn Link.begin(mut l: Link, method: str, path: str, headers: Vec<(str, str)>, length: u64) -> Option<Reply>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Trouble } {
+    l.ready()?
+    if length < WORTH_ASKING {
+        l.send_head(method, path, headers, .Some(length), "")?
+        return .None
+    }
+    let all = headers.clone()
+    all.push(("Expect", "100-continue"))
+    l.send_head(method, path, all, .Some(length), "")?
+    // Not every server or proxy knows this question, so silence is taken for a yes.
+    let first = l.line(5 * SECOND)? ?? return .None
+    if first.starts_with("HTTP/1.1 100") {
+        while (l.line(FOR_A_PIECE)? ?? "") != "" {}
+        return .None
+    }
+    .Some(l.head(first)?)
+}
+
+pub fn Link.push(mut l: Link, data: [u8]) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Trouble } { l.write(data)? }
+
+/// What the server said before it closed the connection in the middle of a body, if anything.
+pub fn Link.last_words(mut l: Link) -> Option<Reply> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    l.broken = true
+    let said = try {
+        let first = l.line(2 * SECOND)?
+        if first is .Some(x) { Option.Some(l.head(x)?) } else { Option<Reply>.None }
+    }
+    l.broken = true
+    l.body = .None
+    said.ok() ?? .None
+}
+
+/// Gives up a request in the middle.
+pub fn Link.give_up(mut l: Link) { l.broken = true }
+
+/// Reads the start of the answer to what was sent.
+pub fn Link.answer(mut l: Link) -> Reply needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Trouble } {
+    while true {
+        let first = l.line(TO_THINK)? ?? {
+            l.broken = true
+            fail .Away { why: "it doesn't answer in time" }
+        }
+        let r = l.head(first)?
+        if r.status >= 200 { return r }
+    }
+    fail .Away { why: "it doesn't answer" }
+}
+
+/// Reads what is behind the first line of an answer, up to its body.
+priv fn Link.head(mut l: Link, first: str) -> Reply needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Trouble } {
+    let status = if first.starts_with("HTTP/1.") && first.len() >= 12 { std.num.parse_u64(first[9..12]) ?? 0 } else { 0 }
+    let r = Reply { status: status.to_u16(), headers: [] }
+    while true {
+        let line = l.line(FOR_A_PIECE)? ?? {
+            l.broken = true
+            fail .Away { why: "it doesn't answer in time" }
+        }
+        if line.is_empty() { break }
+        let colon = line.find(":") ?? continue
+        let name = line[0..colon].clone()
+        let value = line[colon + 1..].trim().clone()
+        r.headers.push((std.text.ascii_lower_str(name).clone(), value))
+        if r.headers.len() > 200 { break }
+    }
+    if status == 0 || r.headers.len() > 200 {
+        l.broken = true
+        fail .Away { why: "it doesn't answer as a web server" }
+    }
+    if status < 200 { return r }
+    l.ends = std.text.ascii_lower_str(r.header("connection")) == "close"
+    l.left = std.num.parse_u64(r.header("content-length")) ?? 0
+    l.body = if status == 204 || status == 304 { .None } else if std.text.ascii_lower_str(r.header("transfer-encoding")) == "chunked" {
+        l.decoder = http.ChunkedDecoder.new()
+        l.rx.clear()
+        .Chunked
+    } else if l.left > 0 { .Sized } else { .None }
+    if l.body is .None { l.over() }
+    r
+}
+
+/// The answer has been read to its end.
+priv fn Link.over(mut l: Link) needs { std.sys.Clock } {
+    l.body = .None
+    l.used = std.sys.Clock.now()
+    if l.ends { l.broken = true }
+}
+
+/// Puts the next piece of the body at the end of `into`. The answer is how long it is, and 0
+/// stands for the end. A body that breaks off is an error.
+pub fn Link.read(mut l: Link, mut into: std.bytes.Bytes) -> u64 needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Trouble } {
+    match l.body {
+        .None => 0
+        .Sized => {
+            let n = l.receive(mut into, std.num.min(l.left, PIECE))?
+            l.left -= n
+            if l.left == 0 { l.over() }
+            n
+        }
+        .Chunked => {
+            let before = into.len()
+            while true {
+                let used = l.decoder.feed(l.rx.view_of(), mut into) catch {
+                    _ => {
+                        l.broken = true
+                        fail .Away { why: "it doesn't answer as a web server" }
+                    }
+                }
+                l.rx.consume(used)
+                if l.decoder.is_done() {
+                    l.over()
+                    break
+                }
+                if into.len() > before { break }
+                let piece = std.bytes.Bytes.new()
+                let _ = l.receive(mut piece, PIECE)?
+                l.rx.push_bytes(piece.view_of())
+            }
+            into.len() - before
+        }
+    }
+}
+
+priv fn Link.receive(mut l: Link, mut into: std.bytes.Bytes, most: u64) -> u64 needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Trouble } {
+    let n = l.socket.read(mut into, most, std.sys.Clock.now() + FOR_A_PIECE) catch {
+        std.sys.IoError { kind, path } => {
+            l.broken = true
+            fail why(std.sys.IoError { kind, path })
+        },
+        e => {
+            l.broken = true
+            fail why_not_safe(e)
+        },
+    }
+    if n == 0 {
+        l.broken = true
+        fail .Away { why: "it closed the connection" }
+    }
+    n
+}
+
+/// The most that a list from the server may take.
+priv const MOST: u64 = 512 * 1024 * 1024
+
+/// The whole body, unpacked.
+pub fn Link.text(mut l: Link, r: Reply) -> std.bytes.Bytes needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Trouble } {
+    let all = std.bytes.Bytes.new()
+    while l.read(mut all)? > 0 {
+        if all.len() > MOST {
+            l.broken = true
+            fail .Away { why: "its answer is too long" }
+        }
+    }
+    if r.header("content-encoding") != "gzip" { return all }
+    let raw = std.compress.gzip.decompress(all.view_of(), MOST) catch { _ => fail .Away { why: "its answer is damaged" } }
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    out.push_bytes(raw)
+    out
+}
+
+/// Reads the rest of a short body, so that the next request can follow.
+pub fn Link.skip(mut l: Link) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Trouble } {
+    let waste = std.bytes.Bytes.new()
+    while l.read(mut waste)? > 0 {
+        if waste.len() > WORTH_ASKING {
+            l.broken = true
+            return
+        }
+    }
+}

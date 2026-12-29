@@ -16,6 +16,8 @@ priv fn help() -> str {
 
       venacava                    start the server
       venacava password NAME      give NAME a new password, if it was forgotten
+      venacava sync ...           keep a folder on this computer in step with a server;
+                                  see venacava sync --help
 
       --data DIR    where everything is kept (default: venacava-data)
       --port N      the port to listen on (default: $PORT)
@@ -182,6 +184,8 @@ pub fn main() -> u8 needs { std.sys.Host } {
 }
 
 priv fn run() needs { std.sys.Host, std.tasks.Tasks } fails { Wrong } {
+    // This one has options of its own.
+    if (std.sys.Env.arg(0) ?? "") == "sync" { return venacava.sync.run() catch { venacava.sync.Wrong { text } => fail Wrong { text } } }
     let o = read_options()?
     if !o.words.is_empty() && o.words[0] == "help" {
         say(help())
@@ -329,7 +333,7 @@ priv fn next_guest(a: venacava.app.App, line: std.sync.Channel<std.os.Fd>) needs
 }
 
 /// Answers all requests of a connection until the client leaves.
-priv fn converse(a: venacava.app.App, move fd: std.os.Fd) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { venacava.wire.Hangup } {
+pub fn converse(a: venacava.app.App, move fd: std.os.Fd) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { venacava.wire.Hangup } {
     let c = venacava.wire.Conn.open(move fd, a.door)? ?? return
     defer venacava.wire.Conn.close(move c)
     a.guests.fetch_add(1, .Relaxed)

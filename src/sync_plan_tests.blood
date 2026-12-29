@@ -1,0 +1,109 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 anartz
+namespace venacava.sync_plan
+
+priv fn look(n: u64) -> Look { Look { size: n, modified: n.to_i64(), id: n, touched: 0 } }
+priv fn file(n: u64) -> Option<Thing> { .Some(Thing { folder: false, look: look(n) }) }
+priv fn folder() -> Option<Thing> { .Some(Thing { folder: true, look: look(1) }) }
+priv fn saved(folder: bool) -> Option<Saved> { .Some(Saved { folder, here: look(1), there: look(1), hash: "" }) }
+
+priv fn row(path: str, was: Option<Saved>, here: Option<Thing>, there: Option<Thing>) -> Row { Row { path: path.clone(), was: was.clone(), here, there } }
+
+test "every case for one path" {
+    // What was there; what is here; and the steps if the server has nothing, a folder, the same file, another file.
+    let table: Vec<(Had, Has, Vec<Step>)> = [
+        (.Nothing, .Nothing, [.Nothing, .FolderHere, .RemoveThere, .Download])
+        (.Nothing, .Folder, [.FolderThere, .Remember, .SwapThere, .Aside])
+        (.Nothing, .Other, [.Upload, .Aside, .Upload, .Compare])
+        (.Folder, .Nothing, [.Forget, .RemoveThere, .RemoveThere, .Download])
+        (.Folder, .Folder, [.RemoveHere, .Nothing, .SwapThere, .SwapHere])
+        (.Folder, .Other, [.Upload, .SwapThere, .Upload, .Compare])
+        (.File, .Nothing, [.Forget, .FolderHere, .RemoveThere, .Download])
+        (.File, .Folder, [.FolderThere, .Remember, .SwapThere, .Aside])
+        (.File, .Same, [.RemoveHere, .SwapHere, .Nothing, .Download])
+        (.File, .Other, [.Upload, .Aside, .Upload, .Compare])
+    ]
+    let sides: Vec<Has> = [.Nothing, .Folder, .Same, .Other]
+    for (had, here, steps) in table {
+        for i in 0..4 { assert decide(had, here, sides[i]) == steps[i] }
+    }
+}
+
+test "no step takes away what only one side has" {
+    for had in [Had.Nothing, .Folder, .File] {
+        for here in [Has.Nothing, .Folder, .Same, .Other] {
+            for there in [Has.Nothing, .Folder, .Same, .Other] {
+                let s = decide(had, here, there)
+                if here is .Other { assert !(s is .RemoveHere | .SwapHere | .Download | .Forget | .Nothing) }
+                if there is .Other { assert !(s is .RemoveThere | .SwapThere | .Upload | .Forget | .Nothing) }
+            }
+        }
+    }
+}
+
+test "folders come right before what is in them" {
+    let paths: Vec<str> = ["b", "a/b c", "a b", "a", "a.txt", "a/b/c", "a/b", "a-b", "á"]
+    paths.sort_by { a, b => by_path(a, b) }
+    assert paths == ["a", "a/b", "a/b/c", "a/b c", "a b", "a-b", "a.txt", "b", "á"]
+    assert is_below("a/b", "a") && !is_below("ab", "a") && !is_below("a", "a") && !is_below("a/", "a")
+}
+
+priv fn settled(rows: Vec<Row>, first: Vec<Step>) -> Vec<Step> {
+    let steps = first.clone()
+    settle(rows, mut steps)
+    steps
+}
+
+test "a deleted folder stays as long as something in it is new" {
+    // The server deleted the folder. In one half of it there is a file with changes.
+    let rows: Vec<Row> = [
+        row("a", saved(true), folder(), .None)
+        row("a/new", saved(true), folder(), .None)
+        row("a/new/x", saved(false), file(2), .None)
+        row("a/old", saved(true), folder(), .None)
+        row("a/old/y", saved(false), file(1), .None)
+        row("b", saved(true), .None, folder())
+        row("b/z", saved(false), .None, file(1))
+    ]
+    let steps = settled(rows, [.RemoveHere, .RemoveHere, .Upload, .RemoveHere, .RemoveHere, .RemoveThere, .RemoveThere])
+    assert steps == [Step.FolderThere, .FolderThere, .Upload, .RemoveHere, .RemoveHere, .RemoveThere, .RemoveThere]
+    assert loss(rows, steps) == Loss { here: 1, there: 1, of: 3 }
+}
+
+test "a folder with something new in it doesn't make room for a file" {
+    let rows: Vec<Row> = [
+        row("a", saved(true), folder(), file(3))
+        row("a/x", .None, file(2), .None)
+        row("b", saved(true), folder(), file(3))
+        row("b/x", saved(false), file(1), .None)
+    ]
+    assert settled(rows, [.SwapHere, .Upload, .SwapHere, .RemoveHere]) == [Step.Aside, .Upload, .SwapHere, .RemoveHere]
+}
+
+test "large losses are alarming" {
+    assert Loss { here: 11, there: 0, of: 20 }.is_alarming() && Loss { here: 0, there: 50, of: 50 }.is_alarming()
+    assert !Loss { here: 10, there: 0, of: 10 }.is_alarming() && !Loss { here: 11, there: 11, of: 22 }.is_alarming()
+}
+
+priv fn thing(folder: bool, n: u64) -> Thing { Thing { folder, look: look(n) } }
+
+test "what was moved is found by its number" {
+    let gone: Vec<(str, Thing)> = [("a", thing(true, 1)), ("a/x", thing(false, 2)), ("old.txt", thing(false, 3)), ("z", thing(false, 4))]
+    let fresh: Vec<(str, Thing)> = [("b", thing(true, 1)), ("b/x", thing(false, 2)), ("new.txt", thing(false, 3)), ("other", thing(false, 9))]
+    assert moves(gone, fresh) == [Move { from: "a", to: "b" }, Move { from: "old.txt", to: "new.txt" }]
+    // The number was given to another file.
+    let reused: Vec<(str, Thing)> = [("y", Thing { folder: false, look: Look { size: 9, modified: 9, id: 4, touched: 0 } })]
+    assert moves(gone, reused).is_empty()
+}
+
+priv fn was_there(folder: bool) -> Saved { Saved { folder, here: look(1), there: look(1), hash: "" } }
+
+test "three lists become one" {
+    let was: Vec<(str, Saved)> = [("a", was_there(true)), ("a/x", was_there(false)), ("c", was_there(false))]
+    let here: Vec<(str, Thing)> = [("a", thing(true, 1)), ("a b", thing(false, 2)), ("c", thing(false, 3))]
+    let there: Vec<(str, Thing)> = [("a", thing(true, 1)), ("a/x", thing(false, 1)), ("a/y", thing(false, 2)), ("d", thing(false, 3))]
+    let text = ""
+    for r in match_up(was, here, there) { text.push("${r.path}${if r.was.is_some() { "=" } else { "" }}${if r.here.is_some() { "<" } else { "" }}${if r.there.is_some() { ">" } else { "" }} ") }
+    assert text == "a=<> a/x=> a/y> a b< c=< d> "
+    assert match_up([], [], []).is_empty()
+}
