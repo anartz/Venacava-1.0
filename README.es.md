@@ -59,8 +59,14 @@ Medido en Linux de 64 bits:
 
 ![Funciona en todos los navegadores: primero Hemoglobin, y luego Chrome, Edge, Firefox y Safari](docs/browsers.webp)
 
-El servidor va en Linux de 64 bits con glibc 2.34 o posterior (Ubuntu 22.04, Debian 12 o más nuevos), en
-un PC o en un ordenador ARM, como una Raspberry Pi con un sistema de 64 bits.
+El servidor va en:
+
+- **Windows** 10 y 11, de 64 bits. Se ha probado en Windows Server 2022 y 2025, que están hechos con las mismas
+  piezas, y ahí ocupa menos de 10 MB de memoria. Lo que cambia está [más abajo](#en-windows).
+- **Linux** de 64 bits con glibc 2.34 o posterior (Ubuntu 22.04, Debian 12 o más nuevos), en un PC o en un
+  ordenador ARM, como una Raspberry Pi con un sistema de 64 bits.
+
+Para Mac todavía no hay. Sus navegadores y su Finder pueden usar uno que esté en otro ordenador.
 
 | Navegador | Probado con |
 |---|---|
@@ -74,15 +80,16 @@ verdad.
 
 ## Descargarla
 
-Hay un programa listo para usar, para Linux. No hace falta tener Blood.
+Hay un programa listo para usar. No hace falta tener Blood.
 
 | Ordenador | Archivo |
 |---|---|
-| PC, de 2013 en adelante | [venacava-linux-x64.tar.gz](https://github.com/anartz/Venacava-1.0/raw/main/downloads/venacava-linux-x64.tar.gz) |
-| PC más antiguo | [venacava-linux-x64-old.tar.gz](https://github.com/anartz/Venacava-1.0/raw/main/downloads/venacava-linux-x64-old.tar.gz) |
+| Windows 10 u 11 | [venacava-windows-x64.zip](https://github.com/anartz/Venacava-1.0/raw/main/downloads/venacava-windows-x64.zip) |
+| PC con Linux, de 2013 en adelante | [venacava-linux-x64.tar.gz](https://github.com/anartz/Venacava-1.0/raw/main/downloads/venacava-linux-x64.tar.gz) |
+| PC más antiguo con Linux | [venacava-linux-x64-old.tar.gz](https://github.com/anartz/Venacava-1.0/raw/main/downloads/venacava-linux-x64-old.tar.gz) |
 | ARM, como una Raspberry Pi con un sistema de 64 bits | [venacava-linux-arm64.tar.gz](https://github.com/anartz/Venacava-1.0/raw/main/downloads/venacava-linux-arm64.tar.gz) |
 
-En un PC, por ejemplo:
+En un PC con Linux, por ejemplo:
 
 ```sh
 curl -L https://github.com/anartz/Venacava-1.0/raw/main/downloads/venacava-linux-x64.tar.gz | tar xz
@@ -92,6 +99,28 @@ cd venacava
 
 Si se para con «Illegal instruction», usa la de PC más antiguos. Para actualizar, párala, descomprime la
 versión nueva encima de la anterior y vuelve a arrancarla. Tus archivos se quedan.
+
+### En Windows
+
+1. Descomprime el .zip donde quieras tener tus archivos, por ejemplo en `C:\Users\tu-usuario\venacava`. No es buen
+   sitio una carpeta que sincronice OneDrive. Todo estará en `venacava-data`, junto al programa.
+2. Abre `venacava.exe`. Windows no sabe quién lo ha hecho y avisa: elige *Más información* y *Ejecutar de todas
+   formas*.
+3. Cuando pregunte el firewall, permítelo en las redes privadas. Si no, los móviles y los demás ordenadores no
+   podrán entrar.
+4. Una ventana muestra una dirección con un código. Ábrela en un navegador y crea la primera cuenta.
+
+Funciona mientras esa ventana esté abierta y el ordenador, despierto. Para que arranque con Windows, pulsa Win+R,
+escribe `shell:startup` y pon un acceso directo a `venacava.exe` en la carpeta que se abre.
+
+Lo que cambia ahí:
+
+- Los nombres que Windows no admite, como `a:b.txt` o `con`, se rechazan, y dos que solo se distingan en las
+  mayúsculas no pueden estar juntos.
+- Mientras otro programa tenga abierto un archivo, puede que no se pueda cambiar ni borrar. Vena Cava lo dice y
+  lo deja como está.
+- `venacava sync` todavía no va en Windows. Un ordenador con Linux sí puede mantener una carpeta al día con un
+  servidor en Windows.
 
 ## Ponerla en marcha
 
@@ -233,6 +262,8 @@ con HTTPS, también en casa.
 - No tiene documentos de oficina, como sí tiene Nextcloud, ni aplicaciones propias para el móvil.
 - El sincronizador es nuevo. Se ha parado a la fuerza cientos de veces mientras cambiaban archivos en los dos
   lados y no perdió nada, pero nunca se ha usado con una conexión lenta ni durante días. Solo va en Linux.
+- Para Blood, Windows todavía está en pruebas. El servidor ha pasado ahí todas sus comprobaciones, pero aún no
+  lo ha usado nadie durante días.
 - El calendario y los contactos se han probado con vdirsyncer y la biblioteca `caldav`, pero todavía no con
   un iPhone, un Mac, DAVx5 o Thunderbird de verdad.
 - Las fotos HEIC del iPhone se guardan y salen entre las fotos, pero sin vista previa.
@@ -248,7 +279,8 @@ blood test
 blood build venacava.main --opt s -o venacava
 ```
 
-Para un PC anterior a 2013, pon `BLOOD_CPU=x86-64` delante de la segunda línea.
+Para un PC anterior a 2013, pon `BLOOD_CPU=x86-64` delante de la segunda línea. En Windows, Blood necesita además LLVM
+y las Build Tools de Visual Studio, y el programa se llama `venacava.exe`.
 
 ## Licencia
 
