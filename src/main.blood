@@ -50,7 +50,7 @@ priv fn say(line: str) needs { std.sys.Host } { std.sys.Stdio.write_out("$line\n
 /// Something is wrong with how the program was called or with its folder.
 priv struct Wrong { text: str }
 
-priv fn read_options() -> Options needs { std.sys.Host } fails { Wrong } {
+priv fn read_options() -> Options needs { std.sys.Host, venacava.machine.Machine } fails { Wrong } {
     let o = Options { data: "venacava-data", port: PORT, local: false, names: [], email: "", cert: "", key: "", words: [] }
     let i: u64 = 0
     while std.sys.Env.arg(i) is .Some(word) {
@@ -106,23 +106,34 @@ priv fn read_options() -> Options needs { std.sys.Host } fails { Wrong } {
 /// What other devices at home may call this computer, or what it calls itself if nobody else can
 /// come in. Addresses go first, as browsers don't say which one they want and then get the
 /// certificate of the first name.
-priv fn names_at_home(alone: bool) -> Vec<str> needs { std.sys.Host } {
+priv fn names_at_home(alone: bool) -> Vec<str> needs { std.sys.Host, venacava.machine.Machine } {
     let names: Vec<str> = []
     if !alone {
-        for ip in (std.sys.Net.local_addrs() ?? []) {
-            let text = "$ip"
-            if !text.starts_with("127.") { names.push(text) }
-        }
-        names = by_route(names, std.sys.Fs.read_text("/proc/net/route") ?? "")
+        names = addresses()
     }
     if names.is_empty() { names.push("127.0.0.1") }
     names.push("localhost")
-    let own = std.text.ascii_lower_str((std.sys.Fs.read_text("/proc/sys/kernel/hostname") ?? "").trim())
+    let own = std.text.ascii_lower_str((std.sys.Env.hostname() ?? "").trim())
     if !own.is_empty() && own != "localhost" {
         if !own.contains(".") { names.push("$own.local") }
         names.push(own)
     }
     names
+}
+
+/// The addresses of this computer in networks, the one that other devices most likely know first.
+priv fn addresses() -> Vec<str> needs { std.sys.Host, venacava.machine.Machine } {
+    let all: Vec<str> = []
+    for ip in (std.sys.Net.local_addrs() ?? []) {
+        let text = "$ip"
+        if !text.starts_with("127.") { all.push(text) }
+    }
+    if venacava.machine.Machine.main_address() is .Some(main) && all.contains(main) {
+        let sorted: Vec<str> = [main.clone()]
+        for a in all { if a != main { sorted.push(a.clone()) } }
+        return sorted
+    }
+    by_route(all, std.sys.Fs.read_text("/proc/net/route") ?? "")
 }
 
 /// An address such as `192.168.1.20` as a number.
@@ -174,11 +185,15 @@ priv fn told(names: Vec<str>) -> Vec<str> {
     out
 }
 
-pub fn main() -> u8 needs { std.sys.Host, std.os.Libc } {
-    provide { std.tasks.PoolTasks } {
+pub fn main() -> u8 needs { std.sys.Host } {
+    provide { venacava.machine.Own, std.tasks.PoolTasks } {
         run() catch {
             Wrong { text } => {
                 std.sys.Stdio.eprintln("venacava: $text")
+                if venacava.machine.Machine.has_own_window() {
+                    std.sys.Stdio.eprintln("Press Enter to close this window")
+                    let _ = std.sys.Stdio.read_in(mut std.bytes.Bytes.new()) ?? 0
+                }
                 return 1
             },
         }
@@ -186,9 +201,13 @@ pub fn main() -> u8 needs { std.sys.Host, std.os.Libc } {
     }
 }
 
-priv fn run() needs { std.sys.Host, std.os.Libc, std.tasks.Tasks } fails { Wrong } {
+priv fn run() needs { std.sys.Host, venacava.machine.Machine, std.tasks.Tasks } fails { Wrong } {
     // This one has options of its own.
-    if (std.sys.Env.arg(0) ?? "") == "sync" { return venacava.sync.run() catch { venacava.sync.Wrong { text } => fail Wrong { text } } }
+    if (std.sys.Env.arg(0) ?? "") == "sync" {
+        // It has not been tried enough there, and it handles files that nobody has a copy of.
+        if std.os.target() is .Windows { fail Wrong { text: "keeping a folder in step works only on Linux for now. On Windows this can be the server" } }
+        return venacava.sync.run() catch { venacava.sync.Wrong { text } => fail Wrong { text } }
+    }
     let o = read_options()?
     if !o.words.is_empty() && o.words[0] == "help" {
         say(help())
@@ -200,10 +219,10 @@ priv fn run() needs { std.sys.Host, std.os.Libc, std.tasks.Tasks } fails { Wrong
 }
 
 /// Opens what is kept in the folder, or makes it.
-priv fn open(o: Options, door: MitralS.Settings) -> venacava.app.App needs { std.sys.Host } fails { Wrong } {
+priv fn open(o: Options, door: MitralS.Settings) -> venacava.app.App needs { std.sys.Host, venacava.machine.Machine } fails { Wrong } {
     let wrong = "can't use the folder ${o.data}"
     for dir in [o.data.clone(), "${o.data}/users"] {
-        std.sys.Fs.create_dir_mode(dir, 0o700) catch {
+        venacava.machine.Machine.make_private(dir) catch {
             std.sys.IoError { kind: .Exists, .. } => {},
             e => fail Wrong { text: "$wrong: $e" },
         }
@@ -219,7 +238,7 @@ priv fn open(o: Options, door: MitralS.Settings) -> venacava.app.App needs { std
 }
 
 /// For somebody who can't sign in any more. Whoever may write to the folder may do that.
-priv fn new_password(o: Options, name: str) needs { std.sys.Host } fails { Wrong } {
+priv fn new_password(o: Options, name: str) needs { std.sys.Host, venacava.machine.Machine } fails { Wrong } {
     if !(std.sys.Fs.exists("${o.data}/venacava.json") ?? false) { fail Wrong { text: "there are no accounts in ${o.data}" } }
     let a = open(o, MitralS.Settings { source: .Plain, names: [], dir: "" })?
     defer venacava.app.App.close(move a)
@@ -229,7 +248,7 @@ priv fn new_password(o: Options, name: str) needs { std.sys.Host } fails { Wrong
     say("Change it in the settings. If the server is running, start it again.")
 }
 
-priv fn start(o: Options) needs { std.sys.Host, std.os.Libc, std.tasks.Tasks } fails { Wrong } {
+priv fn start(o: Options) needs { std.sys.Host, venacava.machine.Machine, std.tasks.Tasks } fails { Wrong } {
     let a = open(o, door_of(o))?
     defer venacava.app.App.close(move a)
     let listener = http.listen_on(if o.local { http.LOOPBACK } else { http.ANY_ADDR }, o.port) catch { e => fail Wrong { text: "can't listen on port ${o.port}: $e" } }
@@ -253,7 +272,7 @@ priv fn door_of(o: Options) -> MitralS.Settings {
 }
 
 /// Says where to go.
-priv fn greet(a: venacava.app.App, o: Options) needs { std.sys.Host } {
+priv fn greet(a: venacava.app.App, o: Options) needs { std.sys.Host, venacava.machine.Machine } {
     say("Vena Cava ${venacava.pages.VERSION}. Your files are in ${o.data}")
     say("")
     let end = if a.store.is_new() { "/setup?code=${a.code}" } else { "/" }
@@ -274,10 +293,7 @@ priv fn greet(a: venacava.app.App, o: Options) needs { std.sys.Host } {
         say("  On this computer:   http://localhost:${o.port}$end")
     }
     if !o.local && o.names.is_empty() {
-        for ip in (std.sys.Net.local_addrs() ?? []) {
-            let text = "$ip"
-            if !text.starts_with("127.") { say("  On your network:    http://$text:${o.port}$end") }
-        }
+        for address in addresses() { say("  On your network:    http://$address:${o.port}$end") }
     }
     say("")
     if a.store.is_new() {
@@ -286,7 +302,7 @@ priv fn greet(a: venacava.app.App, o: Options) needs { std.sys.Host } {
 }
 
 /// Waits for connections and starts a task for each.
-priv fn welcome(a: venacava.app.App, listener: std.os.Fd) needs { std.sys.Host, std.os.Libc, std.tasks.Tasks } {
+priv fn welcome(a: venacava.app.App, listener: std.os.Fd) needs { std.sys.Host, venacava.machine.Machine, std.tasks.Tasks } {
     // A task can't take the connection with it, so it is handed over here.
     let line: std.sync.Channel<std.os.Fd> = std.sync.Channel.new(GUESTS)
     defer std.sync.Channel.close_drain(move line) { move fd => std.sys.Net.close_quiet(move fd) }
@@ -335,13 +351,13 @@ priv fn welcome(a: venacava.app.App, listener: std.os.Fd) needs { std.sys.Host, 
     }
 }
 
-priv fn next_guest(a: venacava.app.App, line: std.sync.Channel<std.os.Fd>) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.os.Libc } {
+priv fn next_guest(a: venacava.app.App, line: std.sync.Channel<std.os.Fd>) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, venacava.machine.Machine } {
     let fd = line.recv() catch { _ => return }
     converse(a, move fd) ?? ()
 }
 
 /// Answers all requests of a connection until the client leaves.
-pub fn converse(a: venacava.app.App, move fd: std.os.Fd) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.os.Libc } fails { venacava.wire.Hangup } {
+pub fn converse(a: venacava.app.App, move fd: std.os.Fd) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, venacava.machine.Machine } fails { venacava.wire.Hangup } {
     let c = venacava.wire.Conn.open(move fd, a.door)? ?? return
     defer venacava.wire.Conn.close(move c)
     a.guests.fetch_add(1, .Relaxed)

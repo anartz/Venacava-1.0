@@ -11,15 +11,67 @@ pub struct Place { priv text: str }
 /// The longest name that common file systems take, in bytes.
 pub const MAX_NAME: u64 = 255
 
-/// Whether a file may be called that. `\` is a separator on Windows, and nobody can type
-/// control characters or tell them apart.
-pub fn is_name(name: str) -> bool {
+/// Whether a file may be called that.
+pub fn is_name(name: str) -> bool { is_name_on(name, std.os.target() is .Windows) }
+
+/// The same for Windows or for another system. Windows has more rules, and breaking one isn't
+/// always an error there: `a.txt:b` is a hidden part of `a.txt`, `a.txt.` is `a.txt` itself, and
+/// `con` is no file at all.
+priv fn is_name_on(name: str, windows: bool) -> bool {
     if name.is_empty() || name.len() > MAX_NAME || name == "." || name == ".." { return false }
     for i in 0..name.len() {
-        let b = name.byte(i)
-        if b < 32 || b == 127 || b == '/' || b == '\\' { return false }
+        if !is_letter(name.byte(i), windows) { return false }
     }
-    true
+    !(windows && (name.ends_with(".") || name.ends_with(" ") || is_device(name)))
+}
+
+/// Whether a name can have that byte in it. `\` is a separator on Windows, and nobody can type
+/// control characters or tell them apart.
+priv fn is_letter(b: u8, windows: bool) -> bool {
+    if b < 32 || b == 127 || b == '/' || b == '\\' { return false }
+    !(windows && (b == ':' || b == '*' || b == '?' || b == '"' || b == '<' || b == '>' || b == '|'))
+}
+
+/// The same for what programs name, such as events. They don't know where they are kept, so all
+/// systems take the same names, and `file_of` turns them into some that the disk takes.
+pub fn is_made_up_name(name: str) -> bool { is_name_on(name, false) }
+
+/// What a file is called that has something with such a name in it. That is the name itself, but
+/// on Windows what can't be in names is written as `%3A` there.
+pub fn file_of(name: str) -> str { file_on(name, std.os.target() is .Windows) }
+
+priv fn file_on(name: str, windows: bool) -> str {
+    if !windows { return name.clone() }
+    let out = std.bytes.Bytes.new()
+    let device = is_device(name)
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        let ends = i + 1 == name.len() && (b == '.' || b == ' ')
+        if b == '%' || !is_letter(b, true) || ends || (device && i == 0) {
+            out.push_byte('%')
+            out.push_hex(b.to_u64(), 2, .Upper)
+        } else { out.push_byte(b) }
+    }
+    out.into_str_lossy()
+}
+
+/// The name of what is in a file, if `file_of` can have given it that one.
+pub fn name_in(file: str) -> Option<str> { name_on(file, std.os.target() is .Windows) }
+
+priv fn name_on(file: str, windows: bool) -> Option<str> {
+    if !windows { return .Some(file.clone()) }
+    let name = ""
+    std.enc.push_percent_decode(mut name, file) catch { std.Malformed { .. } => return .None }
+    if file_on(name, true) == file { .Some(name) } else { .None }
+}
+
+/// The names that belong to devices on Windows, with any ending and in any case.
+priv fn is_device(name: str) -> bool {
+    let stem = std.text.ascii_lower_str(name.split(".")[0].trim())
+    if stem == "con" || stem == "prn" || stem == "aux" || stem == "nul" || stem == "conin$$" || stem == "conout$$" { return true }
+    if !(stem.starts_with("com") || stem.starts_with("lpt")) { return false }
+    let number = stem[3..].clone()
+    (number.len() == 1 && std.text.is_ascii_digit(number.byte(0))) || number == "¹" || number == "²" || number == "³"
 }
 
 pub fn Place.top() -> Place { Place { text: "" } }
@@ -153,19 +205,25 @@ pub fn numbered(name: str, n: u64) -> str {
 }
 
 /// Makes a name out of what a browser or a person gave, changing what can't be in one.
-pub fn tidy_name(raw: str) -> str {
+pub fn tidy_name(raw: str) -> str { tidy_name_on(raw, std.os.target() is .Windows) }
+
+priv fn tidy_name_on(raw: str, windows: bool) -> str {
     let out = std.bytes.Bytes.new()
     for i in 0..raw.len() {
         let b = raw.byte(i)
-        out.push_byte(if b < 32 || b == 127 || b == '/' || b == '\\' { '_' } else { b })
+        out.push_byte(if is_letter(b, windows) { b } else { '_' })
     }
-    let name = out.into_str_lossy().trim()
+    let name = out.into_str_lossy().trim().clone()
+    if windows {
+        while name.ends_with(".") || name.ends_with(" ") { name = name[0..name.len() - 1].clone() }
+        if is_device(name) { name = "_$name" }
+    }
     if name.len() > MAX_NAME {
         let split = split_name(name)
         let room = MAX_NAME - split.ending.len()
         name = "${split.stem[0..split.stem.floor_char_boundary(room)]}${split.ending}"
     }
-    if is_name(name) { name } else { "file" }
+    if is_name_on(name, windows) { name } else { "file" }
 }
 
 /// The place that an uploaded file gets in the folder it goes to. When a whole folder is

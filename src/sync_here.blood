@@ -67,7 +67,7 @@ pub fn hash_more(fd: std.os.Fd, from: u64, to: u64, mut sum: std.hash.Blake3) ->
 
 /// Gives a complete file the name `path`, if what is there is still `old`, whose hash is `hash`.
 /// Whether it was is the answer.
-pub fn put_in_place(part: str, path: str, old: Option<venacava.sync_plan.Look>, hash: str) -> bool needs { std.sys.Fs, std.sys.Clock, std.os.Libc } fails { std.sys.IoError } {
+pub fn put_in_place(part: str, path: str, old: Option<venacava.sync_plan.Look>, hash: str) -> bool needs { std.sys.Fs, std.sys.Clock, venacava.machine.Machine } fails { std.sys.IoError } {
     let was = old ?? {
         venacava.files.put(part, path, false) catch { e => if e.kind is .Exists { return false } else { fail e } }
         return true
@@ -88,12 +88,12 @@ pub fn put_in_place(part: str, path: str, old: Option<venacava.sync_plan.Look>, 
     }
     std.sys.Fs.exchange(aside, path)?
     // If somebody opened it in that moment, it stays, and goes to the trash in the next round.
-    if venacava.files.writers(aside) is .Nobody { std.sys.Fs.rename(aside, part)? }
+    if venacava.machine.Machine.writers(aside) is .Nobody { std.sys.Fs.rename(aside, part)? }
     false
 }
 
 /// Not every disk lets two files change places. The old one makes room first then.
-priv fn put_without_exchange(part: str, path: str, was: venacava.sync_plan.Look, hash: str) -> bool needs { std.sys.Fs, std.sys.Clock, std.os.Libc } fails { std.sys.IoError } {
+priv fn put_without_exchange(part: str, path: str, was: venacava.sync_plan.Look, hash: str) -> bool needs { std.sys.Fs, std.sys.Clock, venacava.machine.Machine } fails { std.sys.IoError } {
     let late = late_name(path, was, hash)
     std.sys.Fs.make_dir_all(folder_of(late))?
     std.sys.Fs.rename(path, late)?
@@ -131,8 +131,8 @@ priv fn late_name(path: str, was: venacava.sync_plan.Look, hash: str) -> str {
 
 /// Lets go of the version of `path` that was replaced, which is called `aside` now. A program may
 /// still have it open and write more to it, and that must not vanish with it.
-priv fn retire(aside: str, path: str, was: venacava.sync_plan.Look, hash: str) needs { std.sys.Fs, std.os.Libc } {
-    if venacava.files.writers(aside) is .Nobody && thing_at(aside) is .Some(x) && is_same(x.look, was) { return std.sys.Fs.remove(aside) ?? () }
+priv fn retire(aside: str, path: str, was: venacava.sync_plan.Look, hash: str) needs { std.sys.Fs, venacava.machine.Machine } {
+    if venacava.machine.Machine.writers(aside) is .Nobody && thing_at(aside) is .Some(x) && is_same(x.look, was) { return std.sys.Fs.remove(aside) ?? () }
     let late = late_name(path, was, hash)
     // If that can't be done, it goes to the trash in the next round.
     std.sys.Fs.make_dir_all(folder_of(late)) ?? return
@@ -153,7 +153,7 @@ pub enum Late {
 priv const PATIENCE: i64 = 3_600_000_000_000
 
 /// Looks at a version that was replaced, in the folder `dir`, and deletes it if it isn't needed.
-pub fn clear_late(dir: str) -> Late needs { std.sys.Fs, std.sys.Clock, std.os.Libc } {
+pub fn clear_late(dir: str) -> Late needs { std.sys.Fs, std.sys.Clock, venacava.machine.Machine } {
     let label = name_in(dir).replace(LATE, "").split("-")
     for item in (std.sys.Fs.list(dir) ?? return .Over) {
         let path = "$dir/${item.name}"
@@ -161,7 +161,7 @@ pub fn clear_late(dir: str) -> Late needs { std.sys.Fs, std.sys.Clock, std.os.Li
         if x.folder || label.len() != 4 { return .Changed { path } }
         let same = (std.num.parse_u64_radix(label[0], 16) ?? 0) == x.look.size && (std.num.parse_u64_radix(label[1], 16) ?? 0) == x.look.modified.to_u64()
         if !same { return .Changed { path } }
-        match venacava.files.writers(path) {
+        match venacava.machine.Machine.writers(path) {
             .Somebody => return .Waiting
             .Unknown => if std.sys.Clock.wall().ns - x.look.touched < PATIENCE { return .Waiting }
             .Nobody => {}
@@ -189,7 +189,7 @@ pub fn name_in(path: str) -> str { path[(path.rfind("/") ?? return path.clone())
 pub fn folder_of(path: str) -> str { path[0..path.rfind("/") ?? return ""].clone() }
 
 /// Moves something into the folder `into`, under a name that isn't taken. The answer is that name.
-pub fn settle(from: str, into: str, name: str, folder: bool) -> str needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError } {
+pub fn settle(from: str, into: str, name: str, folder: bool) -> str needs { std.sys.Fs, venacava.machine.Machine } fails { std.sys.IoError } {
     for n in 1..10_000 {
         let free = venacava.paths.numbered(name, n)
         let to = "$into/$free"
@@ -204,7 +204,7 @@ pub fn settle(from: str, into: str, name: str, folder: bool) -> str needs { std.
 }
 
 /// Moves something, also to another disk.
-priv fn carry(from: str, to: str, folder: bool) needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError } {
+priv fn carry(from: str, to: str, folder: bool) needs { std.sys.Fs, venacava.machine.Machine } fails { std.sys.IoError } {
     let moved = try venacava.files.put(from, to, folder)
     let .Err(e) = moved else { return }
     if !venacava.files.is_other_disk(e) { fail e }
@@ -230,7 +230,7 @@ pub fn day(t: std.time.Timestamp) -> str needs { std.sys.Clock } {
 /// Puts something from the synchronised folder into the trash, where it keeps its path below the
 /// date: `trash/2026-12-29/Photos/cat.jpg`. If a file is there where a folder is needed, it goes
 /// to `2026-12-29 (2)`.
-pub fn discard(root: str, path: str, trash: str, folder: bool) needs { std.sys.Fs, std.sys.Clock, std.os.Libc } fails { std.sys.IoError } {
+pub fn discard(root: str, path: str, trash: str, folder: bool) needs { std.sys.Fs, std.sys.Clock, venacava.machine.Machine } fails { std.sys.IoError } {
     let above = folder_of(path)
     let today = day(std.sys.Clock.wall())
     for n in 1..1000 {

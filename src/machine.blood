@@ -1,0 +1,200 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 anartz
+/// What Linux and Windows do each in their own way, so that the rest of the program doesn't have
+/// to know where it runs.
+namespace venacava.machine
+
+/// Whether a program has a file open to write to it.
+@derive(Copy, Eq, Show)
+pub enum Writers { Nobody, Somebody, Unknown }
+
+/// What came of asking that nobody writes to a file for a moment.
+@derive(Copy)
+pub enum Held {
+    /// Nobody can, until `release` gets this back.
+    Got { handle: u64 }
+    /// A program is writing to it, or lets nobody else in.
+    Taken
+    /// The system or the disk has no such thing.
+    Unknown
+}
+
+/// Ends what `hold` began.
+pub fn Held.release(h: Held) needs { Machine } { if h is .Got { handle } { Machine.release(handle) } }
+
+pub service Machine {
+    fn writers(path: str) -> Writers
+    /// Keeps programs from opening a file to write to it. Reading it and giving it another name go
+    /// on as before.
+    fn hold(path: str) -> Held
+    /// See `Held.release`.
+    fn release(handle: u64)
+    /// Makes a folder that nobody else on the computer may look into.
+    fn make_private(path: str) fails { std.sys.IoError }
+    /// The address of this computer in the network with the router, if the system can tell. Others
+    /// can belong to virtual networks, which no other device is in.
+    fn main_address() -> Option<str>
+    /// Whether the window with the text closes as soon as this program ends, as it does after a
+    /// double click. Nobody could read then why it ended.
+    fn has_own_window() -> bool
+}
+
+/// All that this needs from the system, for `main` and tests.
+pub bundle Own = { std.os.Libc, Kernel, Here }
+
+pub layer Here: Machine needs { std.sys.Fs, std.os.Libc, Kernel } {
+    fn writers(path: str) -> Writers {
+        if std.os.target() is .Linux { return leased(path) }
+        if std.os.target() is .Windows {
+            match hold_file(path) {
+                .Got { handle } => {
+                    let _ = Kernel.close_handle(handle)
+                    return .Nobody
+                }
+                .Taken => return .Somebody
+                .Unknown => {}
+            }
+        }
+        .Unknown
+    }
+    fn hold(path: str) -> Held { if std.os.target() is .Windows { hold_file(path) } else { .Unknown } }
+    fn release(handle: u64) { if std.os.target() is .Windows { let _ = Kernel.close_handle(handle) } }
+    fn make_private(path: str) fails { std.sys.IoError } {
+        if std.os.target() is .Windows { make_own(path)? } else { std.sys.Fs.create_dir_mode(path, 0o700)? }
+    }
+    fn main_address() -> Option<str> { if std.os.target() is .Windows { address_outwards() } else { .None } }
+    fn has_own_window() -> bool {
+        if !(std.os.target() is .Windows) { return false }
+        let list: Vec<u32> = [0, 0]
+        Kernel.console_processes(mut list, 2) == 1
+    }
+}
+
+// Linux
+
+/// The numbers that Linux has for what `leased` asks for.
+priv const F_SETSIG: i32 = 10
+priv const F_SETLEASE: i32 = 1024
+priv const F_RDLCK: i32 = 0
+priv const F_UNLCK: i32 = 2
+priv const SIGURG: i32 = 23
+
+/// Asks Linux for a lease on the file. There is none as long as somebody can write to it, even if
+/// that program closed it and only has it in its memory. Disks in the network often don't know.
+priv fn leased(path: str) -> Writers needs { std.sys.Fs, std.os.Libc } {
+    let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow) ?? return .Unknown
+    defer std.sys.Fs.close_quiet(move fd)
+    let raw = fd.borrow().raw_fd()
+    // Whoever opens it at this very moment causes a signal. This one is ignored, the usual one
+    // would end the program.
+    let _ = std.os.Libc.fcntl(raw, F_SETSIG, SIGURG) ?? return .Unknown
+    let _ = std.os.Libc.fcntl(raw, F_SETLEASE, F_RDLCK) catch { e => return if e.code == std.os.EAGAIN { .Somebody } else { .Unknown } }
+    let _ = std.os.Libc.fcntl(raw, F_SETLEASE, F_UNLCK) ?? 0
+    .Nobody
+}
+
+// Windows
+
+@target(os: "windows")
+pub shareable extern service Kernel {
+    priv fn create_file(@ptr path: [u16], access: u32, share: u32, security: u64, how: u32, flags: u32, template: u64) -> u64 = "CreateFileW"
+    priv fn close_handle(handle: u64) -> i32 = "CloseHandle"
+    priv fn last_error() -> u32 = "GetLastError"
+    priv fn console_processes(@ptr mut list: [u32], room: u32) -> u32 = "GetConsoleProcessList"
+    priv fn create_directory(@ptr path: [u16], security: Security) -> i32 = "CreateDirectoryW"
+    priv fn local_free(memory: u64) -> u64 = "LocalFree"
+    priv fn current_process() -> u64 = "GetCurrentProcess"
+    priv fn open_token(process: u64, access: u32, mut token: u64) -> i32 = "OpenProcessToken"
+    priv fn token_information(token: u64, what: i32, @ptr mut into: [u8], room: u32, mut needed: u32) -> i32 = "GetTokenInformation"
+    priv fn read_rules(@ptr text: [u16], revision: u32, mut descriptor: u64, size: u64) -> i32 = "ConvertStringSecurityDescriptorToSecurityDescriptorW"
+    priv fn best_interface(address: u32, mut index: u32) -> u32 = "GetBestInterface"
+    priv fn address_table(@ptr mut into: [u8], mut size: u32, sorted: i32) -> u32 = "GetIpAddrTable"
+}
+
+/// What `CreateDirectoryW` takes to know who may do what in a new folder.
+@repr(C)
+priv struct Security { length: u32, descriptor: u64, inherit: i32 }
+
+/// The numbers that Windows has for what `hold_file` asks for.
+priv const GENERIC_READ: u32 = 0x8000_0000
+priv const SHARE_READ: u32 = 1
+priv const SHARE_DELETE: u32 = 4
+priv const OPEN_EXISTING: u32 = 3
+priv const OPEN_REPARSE_POINT: u32 = 0x0020_0000
+priv const SHARING_VIOLATION: u32 = 32
+priv const NO_HANDLE: u64 = 0xFFFF_FFFF_FFFF_FFFF
+
+/// Opens a file without letting others write to it, which Windows refuses while somebody does.
+priv fn hold_file(path: str) -> Held needs { Kernel } {
+    let handle = Kernel.create_file(std.sys.to_win32_wide_path(path), GENERIC_READ, SHARE_READ | SHARE_DELETE, 0, OPEN_EXISTING, OPEN_REPARSE_POINT, 0)
+    if handle != NO_HANDLE { return .Got { handle } }
+    if Kernel.last_error() == SHARING_VIOLATION { .Taken } else { .Unknown }
+}
+
+/// Makes a folder for whoever runs this program, the system and the administrators. All that is
+/// made in it later is theirs alone as well. Without that, everybody on the computer could read
+/// what is on a disk of its own, such as `D:`.
+priv fn make_own(path: str) needs { Kernel } fails { std.sys.IoError } {
+    let who = own_number() ?? fail std.sys.io_of(std.os.EACCES, path)
+    let rules = std.utf16.utf8_to_utf16("D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;$who)")
+    rules.push(0)
+    let descriptor: u64 = 0
+    if Kernel.read_rules(rules, 1, mut descriptor, 0) == 0 { fail std.sys.io_of(std.sys.win32_error_to_errno(Kernel.last_error()), path) }
+    let made = Kernel.create_directory(std.sys.to_win32_wide_path(path), Security { length: 24, descriptor, inherit: 0 })
+    let error = if made == 0 { Kernel.last_error() } else { 0 }
+    let _ = Kernel.local_free(descriptor)
+    if made == 0 { fail std.sys.io_of(std.sys.win32_error_to_errno(error), path) }
+}
+
+/// The number that Windows has for whoever runs this program, such as `S-1-5-21-...`.
+priv fn own_number() -> Option<str> needs { Kernel } {
+    let token: u64 = 0
+    // 8 stands for asking about it, and 1 below for the user.
+    if Kernel.open_token(Kernel.current_process(), 8, mut token) == 0 { return .None }
+    let room: Vec<u8> = Vec.filled(256, 0)
+    let needed: u32 = 0
+    let told = Kernel.token_information(token, 1, mut room, 256, mut needed)
+    let _ = Kernel.close_handle(token)
+    if told == 0 { return .None }
+    // First there is where the number is and what else holds for it, and then the number itself.
+    number_text(room[16..])
+}
+
+/// Writes such a number the way people and `read_rules` do.
+priv fn number_text(raw: [u8]) -> Option<str> {
+    if raw.len() < 8 || raw[0] != 1 || raw.len() < 8 + raw[1].to_u64() * 4 { return .None }
+    let first: u64 = 0
+    for i in 2..8 { first = first << 8 | raw[i].to_u64() }
+    let out = "S-1-$first"
+    for i in 0..raw[1].to_u64() { out.push("-${word_at(raw, 8 + i * 4)}") }
+    .Some(out)
+}
+
+priv fn word_at(raw: [u8], at: u64) -> u32 {
+    raw[at].to_u32() | raw[at + 1].to_u32() << 8 | raw[at + 2].to_u32() << 16 | raw[at + 3].to_u32() << 24
+}
+
+/// The address of the card through which Windows would reach a server on the internet. Nothing is
+/// sent there.
+priv fn address_outwards() -> Option<str> needs { Kernel } {
+    let index: u32 = 0
+    // That is 8.8.8.8, whichever way round its bytes are.
+    if Kernel.best_interface(0x0808_0808, mut index) != 0 { return .None }
+    let size: u32 = 16_384
+    let table: Vec<u8> = Vec.filled(size.to_u64(), 0)
+    if Kernel.address_table(mut table, mut size, 0) != 0 { return .None }
+    address_of(table, index)
+}
+
+/// Looks up the address of a card in what `GetIpAddrTable` tells: how many rows there are, and in
+/// each of 24 bytes the address, the card and what isn't needed here.
+priv fn address_of(table: [u8], index: u32) -> Option<str> {
+    if table.len() < 4 { return .None }
+    for i in 0..word_at(table, 0).to_u64() {
+        let at = 4 + i * 24
+        if at + 24 > table.len() { break }
+        if word_at(table, at + 4) != index || word_at(table, at) == 0 { continue }
+        return .Some("${table[at]}.${table[at + 1]}.${table[at + 2]}.${table[at + 3]}")
+    }
+    .None
+}

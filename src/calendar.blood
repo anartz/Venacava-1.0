@@ -129,7 +129,7 @@ priv fn look(a: venacava.app.App, here: venacava.app.Here, wanted: venacava.shel
 
 /// Reads a file while others may change it. That is fine, as files are only ever swapped whole.
 priv fn sheet_of(here: venacava.app.Here, id: str, name: str) -> Option<venacava.lines.Sheet> needs { std.sys.Fs } {
-    let data = (try std.sys.Fs.read("${here.home.folder("calendars")}/$id/items/$name")).ok()?
+    let data = (try std.sys.Fs.read("${here.home.folder("calendars")}/$id/items/${venacava.paths.file_of(name)}")).ok()?
     (try venacava.lines.Sheet.read(data.view_of())).ok()
 }
 

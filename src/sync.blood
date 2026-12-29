@@ -93,7 +93,7 @@ priv fn read_options() -> Option<Options> needs { std.sys.Env } fails { Wrong } 
 }
 
 /// Runs until it is stopped, or until somebody has to do something.
-pub fn run() needs { std.sys.Host, std.os.Libc } fails { Wrong } {
+pub fn run() needs { std.sys.Host, venacava.machine.Machine } fails { Wrong } {
     let o = read_options()? ?? {
         std.sys.Stdio.write_out(help()) ?? ()
         return
@@ -156,7 +156,7 @@ priv fn connect(o: Options, s: venacava.sync_round.Settings) -> venacava.sync_li
 }
 
 /// One round after the other.
-priv fn go_on(o: Options, mut k: venacava.sync_round.Keeper, state: str, password: str) needs { std.sys.Host, std.os.Libc } fails { Wrong } {
+priv fn go_on(o: Options, mut k: venacava.sync_round.Keeper, state: str, password: str) needs { std.sys.Host, venacava.machine.Machine } fails { Wrong } {
     let trash = "$state/trash"
     let away: u64 = 0
     let waits: u64 = 0

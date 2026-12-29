@@ -141,7 +141,10 @@ priv fn why(e: std.sys.IoError) -> Trouble {
 }
 
 /// Whether something here can be called that. Programs make up these names, not people.
-pub fn is_name(name: str) -> bool { venacava.paths.is_name(name) && name.len() <= 200 && !name.starts_with(".") }
+pub fn is_name(name: str) -> bool { venacava.paths.is_made_up_name(name) && name.len() <= 200 && !name.starts_with(".") }
+
+/// The same for a shelf, whose name is also that of its folder.
+priv fn is_shelf_name(id: str) -> bool { is_name(id) && venacava.paths.is_name(id) }
 
 // All shelves
 
@@ -167,7 +170,7 @@ pub linear struct Taken { pub shelf: Shelf }
 
 pub fn Shelves.take(x: Shelves, h: venacava.files.Home, sort: Sort, id: str) -> Taken
     needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Trouble } {
-    if !is_name(id) { fail Trouble.Missing }
+    if !is_shelf_name(id) { fail Trouble.Missing }
     x.turn.acquire(1)
     errdefer x.turn.release(1)
     let dir = "${h.folder(sort.folder())}/$id"
@@ -212,7 +215,7 @@ pub fn Shelves.all(x: Shelves, h: venacava.files.Home, sort: Sort) -> Vec<str> n
     let out: Vec<str> = []
     let found = try std.sys.Fs.list_lossless(top)
     if found is .Ok(list) {
-        for item in list.entries { if item.kind is .Dir && is_name(item.name) { out.push(item.name.clone()) } }
+        for item in list.entries { if item.kind is .Dir && is_shelf_name(item.name) { out.push(item.name.clone()) } }
     }
     if out.is_empty() {
         x.make(h, sort, "personal", first(sort)) catch {
@@ -231,7 +234,7 @@ priv fn first(sort: Sort) -> About {
 
 /// Makes a new shelf.
 pub fn Shelves.make(x: Shelves, h: venacava.files.Home, sort: Sort, id: str, about: About) needs { std.sys.Fs, std.sys.Random } fails { Trouble } {
-    if !is_name(id) { fail Trouble.BadName }
+    if !is_shelf_name(id) { fail Trouble.BadName }
     let top = h.folder(sort.folder())
     std.sys.Fs.create_dir_mode(top, 0o700) catch {
         std.sys.IoError { kind: .Exists, .. } => {},
@@ -272,7 +275,8 @@ pub fn slug(name: str) -> str {
     }
     let text = out.into_str_lossy()
     let clean = if text.ends_with("-") { text[0..text.len() - 1].clone() } else { text }
-    if clean.is_empty() { "other" } else { clean }
+    // Some words are no names on Windows.
+    if clean.is_empty() { "other" } else if venacava.paths.is_name(clean) { clean } else { "$clean-1" }
 }
 
 /// Puts a whole shelf into the trash. The answer is what brings it back.
@@ -494,22 +498,23 @@ priv fn Shelf.look(mut s: Shelf) needs { std.sys.Fs } fails { Trouble } {
     }
     let there = std.BTreeSet<str>.new()
     for e in list.entries {
-        if !(e.kind is .File) || !is_name(e.name) || s.items.len() >= MOST_ITEMS { continue }
+        let name = venacava.paths.name_in(e.name) ?? continue
+        if !(e.kind is .File) || !is_name(name) || s.items.len() >= MOST_ITEMS { continue }
         let path = "$dir/${e.name}"
         let st = std.sys.Fs.stat(path) catch { std.sys.IoError { .. } => continue }
         if st.len > MOST_BYTES { continue }
-        let old = s.find(e.name)
+        let old = s.find(name)
         if old is .Some(x) && x.size == st.len && x.stamp == st.modified.ns {
-            let _ = there.insert(e.name.clone())
+            let _ = there.insert(name)
             continue
         }
         let data = std.sys.Fs.read(path) catch { std.sys.IoError { .. } => continue }
         let facts = s.facts_of(data.view_of()) ?? continue
-        let _ = there.insert(e.name.clone())
+        let _ = there.insert(name.clone())
         let etag = etag_of(data.view_of())
         let same = old is .Some(x) && x.etag == etag
         if !same { s.number += 1 }
-        let item = Item { name: e.name.clone(), etag, size: st.len, stamp: st.modified.ns, number: if old is .Some(x) && same { x.number } else { s.number }, facts }
+        let item = Item { name, etag, size: st.len, stamp: st.modified.ns, number: if old is .Some(x) && same { x.number } else { s.number }, facts }
         s.set(item)
         s.note(item)
     }
@@ -558,7 +563,7 @@ pub fn Shelf.since(s: Shelf, mark: str) -> Option<(u64, u64)> {
 /// A mark for the part up to a certain number.
 pub fn Shelf.mark_at(s: Shelf, number: u64, known: u64) -> str { "${s.epoch}-$number-$known" }
 
-pub fn Shelf.path(s: Shelf, name: str) -> str { "${s.dir}/items/$name" }
+pub fn Shelf.path(s: Shelf, name: str) -> str { "${s.dir}/items/${venacava.paths.file_of(name)}" }
 
 pub fn Shelf.read(s: Shelf, name: str) -> Vec<u8> needs { std.sys.Fs } fails { Trouble } {
     if s.places.get_cloned(name).is_none() { fail Trouble.Missing }
@@ -610,6 +615,8 @@ pub fn Shelf.put(mut s: Shelf, name: str, data: [u8], safe: bool) -> str needs {
     let is_new = old.is_none()
     if is_new && s.items.len() >= MOST_ITEMS { fail Trouble.TooMany }
     if s.with_uid(facts.uid) is .Some(other) && other != name { fail Trouble.SameUid }
+    // Windows would take `a.ics` for `A.ics` and replace something else.
+    if is_new && std.os.target() is .Windows && (std.sys.Fs.exists(s.path(name)) ?? false) { fail Trouble.Exists }
     s.write(name, data, facts, safe)?
 }
 
