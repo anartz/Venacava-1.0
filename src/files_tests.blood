@@ -153,6 +153,7 @@ test "search ignores case and accents and leaves hidden files out" {
     }
 }
 
+@target(os: "linux")
 test "links don't lead the walk astray" {
     provide { std.sys.Host, venacava.machine.Own } {
         let dir = std.r#test.TempDir.with_prefix("venacava")?

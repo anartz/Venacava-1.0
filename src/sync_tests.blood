@@ -162,10 +162,10 @@ priv fn say(mut l: venacava.sync_link.Link, method: str, path: str, headers: Vec
 priv fn talk(p: Pair) needs { std.sys.Host } fails { Unlike } {
     let l = venacava.sync_link.Link.open(p.settings(false).target) catch { _ => fail Unlike { text: "no connection" } }
     defer venacava.sync_link.Link.close(move l)
-    let put = say(mut l, "PUT", "/dav/a.txt", [("If-None-Match", "*"), ("X-OC-Mtime", "1234567890.123456789")], "one")?.0
+    let put = say(mut l, "PUT", "/dav/a.txt", [("If-None-Match", "*"), ("X-OC-Mtime", "1234567890.123456700")], "one")?.0
     let first = put.header("etag")
     right(put.status == 201 && !first.is_empty(), "the first PUT: ${put.status}")?
-    right(time_of(p.there("a.txt")) == 1_234_567_890_123_456_789, "the time that was sent")?
+    right(time_of(p.there("a.txt")) == 1_234_567_890_123_456_700, "the time that was sent")?
     right(say(mut l, "GET", "/dav/a.txt", [], "")?.0.header("etag") == first, "PUT and GET say different versions")?
     // Only who knows the version may replace it.
     same("${say(mut l, "PUT", "/dav/a.txt", [("If-None-Match", "*")], "two")?.0.status}", "412")?
@@ -213,7 +213,7 @@ priv fn first(p: Pair) needs { std.sys.Host, venacava.machine.Own } fails { Unli
     folder(p.there("empty"))?
     write(p.here("same"), "the same")?
     write(p.there("same"), "the same")?
-    set_time(p.here("a.txt"), 1_234_567_890_123_456_789)?
+    set_time(p.here("a.txt"), 1_234_567_890_123_456_700)?
     set_time(p.there("z/y.txt"), 1_034_567_890_123_456_789)?
     // What isn't a file or a folder is left alone, and so is what programs leave for a moment.
     std.sys.Fs.symlink("/etc", p.here("link")) catch { e => fail of_disk(e) }
@@ -222,7 +222,7 @@ priv fn first(p: Pair) needs { std.sys.Host, venacava.machine.Own } fails { Unli
     delete(p.here(".note.swp"))?
     std.sys.Fs.remove(p.here("link")) ?? ()
     p.both_have("Photos/\nPhotos/ñandú/\nPhotos/ñandú/b c.txt: deep\na.txt: from here\nempty/\nsame: the same\nz/\nz/y.txt: from there\n")?
-    right(time_of(p.there("a.txt")) == 1_234_567_890_123_456_789 && time_of(p.here("z/y.txt")) == 1_034_567_890_123_456_789, "other times")?
+    right(time_of(p.there("a.txt")) == 1_234_567_890_123_456_700 && time_of(p.here("z/y.txt")) == 1_034_567_890_123_456_789, "other times")?
 }
 
 priv fn changes(p: Pair) needs { std.sys.Host, venacava.machine.Own } fails { Unlike } {
@@ -539,21 +539,33 @@ priv fn Pair.all_well(p: Pair, t: Texts, when: str) needs { std.sys.Host, venaca
 priv fn Dice.new(seed: u64) -> Dice { Dice { state: 88_172_645_463_325_252 ^ (seed * 1_000_003) } }
 
 test "what the server answers to synchronisers" { provide { std.sys.Host, venacava.machine.Own, std.tasks.PoolTasks } { assert stage(.Talk, false)? == "" } }
+// Synchronisers work only on Linux for now. The server they talk to is on Windows as well.
+
+@target(os: "linux")
 test "both sides get what the other has" { provide { std.sys.Host, venacava.machine.Own, std.tasks.PoolTasks } { assert stage(.First, false)? == "" } }
+@target(os: "linux")
 test "the same over https" { provide { std.sys.Host, venacava.machine.Own, std.tasks.PoolTasks } { assert stage(.First, true)? == "" } }
+@target(os: "linux")
 test "changes and deletions go both ways" { provide { std.sys.Host, venacava.machine.Own, std.tasks.PoolTasks } { assert stage(.Changes, false)? == "" } }
+@target(os: "linux")
 test "what was changed on both sides is kept twice" { provide { std.sys.Host, venacava.machine.Own, std.tasks.PoolTasks } { assert stage(.Clashes, false)? == "" } }
+@target(os: "linux")
 test "what a program writes into a version that was replaced is kept too" { provide { std.sys.Host, venacava.machine.Own, std.tasks.PoolTasks } { assert stage(.Held, false)? == "" } }
+@target(os: "linux")
 test "files become folders and folders files" { provide { std.sys.Host, venacava.machine.Own, std.tasks.PoolTasks } { assert stage(.Kinds, false)? == "" } }
+@target(os: "linux")
 test "what was moved is moved, not sent again" { provide { std.sys.Host, venacava.machine.Own, std.tasks.PoolTasks } { assert stage(.Moves, false)? == "" } }
+@target(os: "linux")
 test "accidents don't spread" { provide { std.sys.Host, venacava.machine.Own, std.tasks.PoolTasks } { assert stage(.Guards, false)? == "" } }
 
+@target(os: "linux")
 test "nothing gets lost, whatever happens and wherever it stops" {
     provide { std.sys.Host, venacava.machine.Own, std.tasks.PoolTasks } {
         for seed in 1..9 { assert stage(.Chance(seed), false)? == "" }
     }
 }
 
+@target(os: "linux")
 test "nothing gets lost while somebody works with the files" {
     provide { std.sys.Host, venacava.machine.Own, std.tasks.PoolTasks } {
         for seed in 1..4 { assert stage(.Crowd(seed), false)? == "" }

@@ -11,6 +11,7 @@ priv fn paths(text: str, closely: bool) -> str {
     "$out${if list.calm { "." } else { "~" }}"
 }
 
+@target(os: "linux")
 test "what was written is read the same" {
     provide { std.sys.Host } {
         let dir = std.r#test.TempDir.with_prefix("venacava")?

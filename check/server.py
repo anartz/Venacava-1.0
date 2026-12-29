@@ -98,6 +98,24 @@ ask("PUT","/dav/busy.bin",b"a"*300_000)
 t=[threading.Thread(target=writer,args=(k,)) for k in (60,120)]+[threading.Thread(target=reader) for _ in range(4)]
 [x.start() for x in t]; [x.join() for x in t]; ok("readers and writers at once",not wrong,(len(wrong),wrong[:6])); print("at once:",count)
 left=os.listdir(os.path.join(top,"data","users","emma","tmp")); ok("nothing left behind",not left,left[:5])
+# names that are the same to Windows
+r=ask("PUT","/dav/busy.bin",b"x",If_None_Match="*"); ok("it is there",r.status==412,r.status)
+r=ask("PUT","/dav/BUSY.bin",b"x",If_None_Match="*"); ok("only its letters are different",r.status==(400 if real else r.status),r.status)
+r=ask("MKCOL","/dav/TRIPS"); ok("the same with folders",r.status==(400 if real else r.status),r.status); ok("one folder",[x.lower() for x in there()].count("trips")==1)
+# pictures, zips, links, search, editing, renaming
+raw=b"".join(b"\0"+bytes((x*7+y)%256 for x in range(3*900)) for y in range(700)); piece=lambda n,d: struct.pack(">I",len(d))+n+d+struct.pack(">I",zlib.crc32(n+d))
+upload("Sea.png",b"\x89PNG\r\n\x1a\n"+piece(b"IHDR",struct.pack(">IIBBBBB",900,700,8,2,0,0,0))+piece(b"IDAT",zlib.compress(raw))+piece(b"IEND",b""))
+for _ in range(2): x=o.open(u+"/files/Sea.png?thumb=1",timeout=60); d=x.read(); ok("small picture",x.headers["Content-Type"]=="image/jpeg" and d[:2]==b"\xff\xd8" and len(d)>500,(x.headers["Content-Type"],len(d)))
+ok("photos page",b"Sea.png" in o.open(u+"/photos",timeout=60).read())
+import io,zipfile
+z=zipfile.ZipFile(io.BytesIO(o.open(u+"/files/Trips?zip=1",timeout=60).read())); ok("a folder as zip",z.testzip() is None and any(n.endswith("readme.md") for n in z.namelist()),z.namelist())
+s,page=do("share",at="Sea.png",days="7"); token=re.search(r"/s/([\w-]+)",page); ok("a link",token,s)
+if token: x=urllib.request.build_opener(urllib.request.ProxyHandler({})).open(u+"/s/"+token.group(1)+"?raw=1",timeout=60); ok("for strangers",x.read()==read(F+"/Sea.png"),x.status)
+ok("search",b"Sea.png" in o.open(u+"/search?q=sea",timeout=60).read())
+do("note",**{"in":"","name":"List.txt"}); made=[x for x in there() if x.startswith("List")]; ok("a new note",made,there())
+if made:
+    page=o.open(u+"/edit/"+q(made[0]),timeout=60).read().decode(); s,_=do("save",at=made[0],etag=re.search(r"name='etag' value='([^']+)'",page).group(1).replace("&quot;",'"'),text="milk\r\nbread"); ok("save",read(F+"/"+made[0]) in (b"milk\nbread",b"milk\r\nbread"),(s,read(F+"/"+made[0])))
+    s,_=do("rename",at=made[0],name="LIST.txt"); ok("rename to other letters",s==200 and ("LIST.txt" in there() or not real),(s,there()))
 # calendar and contacts
 ev="BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:x\r\nBEGIN:VEVENT\r\nUID:u1@x\r\nDTSTAMP:20260101T000000Z\r\nDTSTART:20260105T100000Z\r\nDTEND:20260105T110000Z\r\nSUMMARY:Dentist ñ\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n".encode()
 home="/my/emma/calendars/"

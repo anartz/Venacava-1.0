@@ -23,8 +23,8 @@ test "slashes at the ends do no harm" {
 }
 
 test "addresses and places translate both ways" {
-    let p = at("Fotos de Ana/día 1 #2?.jpg")
-    assert p.url() == "Fotos%20de%20Ana/d%C3%ADa%201%20%232%3F.jpg"
+    let p = at("Fotos de Ana/día 1 #2%.jpg")
+    assert p.url() == "Fotos%20de%20Ana/d%C3%ADa%201%20%232%25.jpg"
     assert (Place.from_url("/${p.url()}") ?? Place.top()) == p
     assert (Place.from_url("/a+b") ?? Place.top()).text() == "a+b"
 }
@@ -59,7 +59,7 @@ test "uploaded names are made safe" {
     assert from_upload("photo.jpg").text() == "photo.jpg"
     assert from_upload("../../etc/passwd").text() == "etc/passwd"
     assert from_upload("trip/day 1/a.jpg").text() == "trip/day 1/a.jpg"
-    assert from_upload("C:\\x\\a.txt").text() == "C:_x_a.txt"
+    assert tidy_name_on("C:\\x\\a.txt", false) == "C:_x_a.txt"
     assert from_upload("").text() == "file"
     assert from_upload("..").text() == "file"
     assert is_name(tidy_name("é".repeat(400)))

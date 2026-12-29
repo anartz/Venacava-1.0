@@ -142,6 +142,7 @@ priv fn handle(a: venacava.app.App, mut c: venacava.wire.Conn, r: venacava.wire.
         "MKCOL" => {
             if (c.body_size() ?? 1) > 0 { fail No { status: 415 } }
             may_change(a, call, r, call.place, false)?
+            if call.home.is_spelt_otherwise(call.place) { fail No { status: 400 } }
             if exists(call.home, call.place) { fail No { status: 405 } }
             has_parent(call.home, call.place)?
             call.home.make_folder(call.place) catch { x => fail of_files(x) }
@@ -193,7 +194,7 @@ priv fn put(a: venacava.app.App, mut c: venacava.wire.Conn, r: venacava.wire.Req
     let old = (try call.home.stat(call.place)).ok()
     if old is .Some(e) && e.folder { fail No { status: 405 } }
     may_change(a, call, r, call.place, false)?
-    if !fits(r, old) { fail No { status: 412 } }
+    if !fits(r, old) { fail No { status: unfit(call, r) } }
     let file = call.home.receive() catch { x => fail of_files(x) }
     let filled = try fill(mut c, mut file)
     if filled is .Err(e) {
@@ -211,7 +212,7 @@ priv fn put(a: venacava.app.App, mut c: venacava.wire.Conn, r: venacava.wire.Req
         there
     } else {
         let done = call.home.replace_if(move file, call.place, modified, a.locks.turn) { now => fits(r, now) } catch { x => fail of_files(x) }
-        let (there, e) = done ?? fail No { status: 412 }
+        let (there, e) = done ?? fail No { status: unfit(call, r) }
         now = .Some(e.clone())
         there
     }
@@ -236,6 +237,11 @@ priv fn fits(r: venacava.wire.Request, now: Option<venacava.files.Entry>) -> boo
     let wanted = r.header("If-Match") ?? return true
     let e = now ?? return false
     wanted == "*" || wanted.contains(e.etag())
+}
+
+/// Why something doesn't fit. If only the letters are in the way, trying again is no use.
+priv fn unfit(call: Call, r: venacava.wire.Request) -> u16 needs { std.sys.Fs } {
+    if r.header_or("If-None-Match", "") == "*" && call.home.is_spelt_otherwise(call.place) { 400 } else { 412 }
 }
 
 /// Reads seconds since 1970, with up to nine digits behind the point.

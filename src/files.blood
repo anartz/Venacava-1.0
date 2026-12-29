@@ -335,6 +335,16 @@ pub fn Home.is_same(h: Home, a: venacava.paths.Place, b: venacava.paths.Place) -
     } catch { std.sys.IoError { .. } => false }
 }
 
+/// Whether what is at a place is written differently in its folder, such as `Notes.txt` when asked
+/// for `notes.txt`. Some disks only have room for one of the two.
+pub fn Home.is_spelt_otherwise(h: Home, place: venacava.paths.Place) -> bool needs { std.sys.Fs } {
+    if place.is_top() || !(std.sys.Fs.exists(h.disk(place)) ?? false) { return false }
+    let name = place.name()
+    for item in (std.sys.Fs.list(h.disk(place.parent())) ?? return false) { if item.name == name { return false } }
+    // It may just have gone.
+    std.sys.Fs.exists(h.disk(place)) ?? false
+}
+
 /// Whether a place is `folder` or somewhere in it, however they are written.
 pub fn Home.is_inside(h: Home, place: venacava.paths.Place, folder: venacava.paths.Place) -> bool needs { std.sys.Fs } {
     if place.is_within(folder) { return true }
