@@ -4,7 +4,7 @@
 namespace venacava.sync_tests
 
 /// Answers one connection after the other until `over` is set.
-priv fn host(a: venacava.app.App, listener: std.os.Fd, over: std.sync.Atomic<u32>) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+priv fn host(a: venacava.app.App, listener: std.os.Fd, over: std.sync.Atomic<u32>) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.os.Libc } {
     while over.load(.Acquire) == 0 {
         let fd = std.sys.Net.accept(listener) ?? continue
         venacava.converse(a, move fd) ?? ()
@@ -33,7 +33,7 @@ priv fn Pair.settings(p: Pair, allow: bool) -> venacava.sync_round.Settings {
 
 /// One round after the other until nothing is left to do. The answer is what stopped it, or
 /// nothing. With `fuse`, the first round ends after so many steps.
-priv fn Pair.sync(p: Pair, allow: bool, fuse: u64) -> str needs { std.sys.Host } {
+priv fn Pair.sync(p: Pair, allow: bool, fuse: u64) -> str needs { std.sys.Host, std.os.Libc } {
     let s = p.settings(allow)
     let link = venacava.sync_link.Link.open(s.target) catch {
         venacava.sync_link.Trouble.Away { why } => return "away: $why",
@@ -99,10 +99,10 @@ priv fn Pair.both_have(p: Pair, wanted: str) needs { std.sys.Fs, std.sys.Clock }
 }
 
 /// What is played on the stage.
-priv enum Play { Talk, First, Changes, Clashes, Kinds, Moves, Guards, Chance(u64), Crowd(u64) }
+priv enum Play { Talk, First, Changes, Clashes, Held, Kinds, Moves, Guards, Chance(u64), Crowd(u64) }
 
 /// Has something played with a server beside it. The answer is what went wrong.
-priv fn stage(play: Play, secure: bool) -> str needs { std.sys.Host, std.tasks.Tasks } fails { std.sys.IoError, venacava.files.Trouble, venacava.store.Trouble, std.Malformed, std.json.Bad, venacava.app.NoHttps } {
+priv fn stage(play: Play, secure: bool) -> str needs { std.sys.Host, std.os.Libc, std.tasks.Tasks } fails { std.sys.IoError, venacava.files.Trouble, venacava.store.Trouble, std.Malformed, std.json.Bad, venacava.app.NoHttps } {
     let dir = std.r#test.TempDir.with_prefix("venacava")?
     defer std.r#test.TempDir.close_quiet(move dir)
     let root = dir.path()
@@ -134,12 +134,13 @@ priv fn stage(play: Play, secure: bool) -> str needs { std.sys.Host, std.tasks.T
     }
 }
 
-priv fn act(play: Play, p: Pair) needs { std.sys.Host } fails { Unlike } {
+priv fn act(play: Play, p: Pair) needs { std.sys.Host, std.os.Libc } fails { Unlike } {
     match play {
         .Talk => talk(p)?
         .First => first(p)?
         .Changes => changes(p)?
         .Clashes => clashes(p)?
+        .Held => held(p)?
         .Kinds => kinds(p)?
         .Moves => moves(p)?
         .Guards => guards(p)?
@@ -205,7 +206,7 @@ priv fn talk(p: Pair) needs { std.sys.Host } fails { Unlike } {
     same("${say(mut l, "GET", "/sync/tree/x", [], "")?.0.status}", "404")?
 }
 
-priv fn first(p: Pair) needs { std.sys.Host } fails { Unlike } {
+priv fn first(p: Pair) needs { std.sys.Host, std.os.Libc } fails { Unlike } {
     write(p.here("a.txt"), "from here")?
     write(p.here("Photos/ñandú/b c.txt"), "deep")?
     write(p.there("z/y.txt"), "from there")?
@@ -224,7 +225,7 @@ priv fn first(p: Pair) needs { std.sys.Host } fails { Unlike } {
     right(time_of(p.there("a.txt")) == 1_234_567_890_123_456_789 && time_of(p.here("z/y.txt")) == 1_034_567_890_123_456_789, "other times")?
 }
 
-priv fn changes(p: Pair) needs { std.sys.Host } fails { Unlike } {
+priv fn changes(p: Pair) needs { std.sys.Host, std.os.Libc } fails { Unlike } {
     for n in 0..4 { write(p.here("d/$n"), "old $n")? }
     write(p.here("gone/x"), "x")?
     write(p.there("lost/y"), "y")?
@@ -248,7 +249,7 @@ priv fn changes(p: Pair) needs { std.sys.Host } fails { Unlike } {
     right(names == ["d/3", "gone"], "other things in the trash of the server: $names")?
 }
 
-priv fn clashes(p: Pair) needs { std.sys.Host } fails { Unlike } {
+priv fn clashes(p: Pair) needs { std.sys.Host, std.os.Libc } fails { Unlike } {
     write(p.here("report.txt"), "one")?
     write(p.here("kept"), "one")?
     write(p.here("dir/a"), "one")?
@@ -272,7 +273,57 @@ priv fn clashes(p: Pair) needs { std.sys.Host } fails { Unlike } {
     same(read(p.here("kept")), "changed")?
 }
 
-priv fn kinds(p: Pair) needs { std.sys.Host } fails { Unlike } {
+/// Programs that keep a file open while a newer version takes its place.
+priv fn held(p: Pair) needs { std.sys.Host, std.os.Libc } fails { Unlike } {
+    for name in ["closed", "log.txt", "dir/table"] { write(p.here(name), "old $name")? }
+    write(p.there("shared"), "old shared")?
+    same(p.sync(false, ALWAYS), "")?
+    hold(p)?
+    // A program that wrote nothing more leaves nothing behind.
+    same(p.sync(false, ALWAYS), "")?
+    let left = std.sys.Fs.list(p.here("")) catch { e => fail of_disk(e) }
+    for x in left { right(!x.name.starts_with(venacava.sync_here.LATE), "${x.name} was left behind")? }
+}
+
+priv fn hold(p: Pair) needs { std.sys.Host, std.os.Libc } fails { Unlike } {
+    let closed = std.sys.Fs.open(p.here("closed"), .ReadWrite) catch { e => fail of_disk(e) }
+    defer std.sys.Fs.close_quiet(move closed)
+    let log = std.sys.Fs.open(p.here("log.txt"), .ReadWrite) catch { e => fail of_disk(e) }
+    defer std.sys.Fs.close_quiet(move log)
+    let table = std.sys.Fs.open(p.here("dir/table"), .ReadWrite) catch { e => fail of_disk(e) }
+    defer std.sys.Fs.close_quiet(move table)
+    let shared = std.sys.Fs.open(p.there("shared"), .ReadWrite) catch { e => fail of_disk(e) }
+    defer std.sys.Fs.close_quiet(move shared)
+    for name in ["closed", "log.txt", "dir/table"] { write(p.there(name), "new $name")? }
+    write(p.here("shared"), "new shared")?
+    same(p.sync(false, ALWAYS), "")?
+    // As long as nothing was written, nobody sees anything of it.
+    let all = "closed: new closed\ndir/\ndir/table: new dir/table\n"
+    p.both_have("${all}log.txt: new log.txt\nshared: new shared\n")?
+    // Something else that got into the place where a version waits stays as well.
+    let waiting = std.sys.Fs.list(p.here("")) catch { e => fail of_disk(e) }
+    for x in waiting {
+        if x.name.starts_with(venacava.sync_here.LATE) && (std.sys.Fs.exists(p.here("${x.name}/log.txt")) ?? false) { write(p.here("${x.name}/extra"), "extra")? }
+    }
+    let _ = std.sys.Fs.write_at(log, 0, "one more line") catch { e => fail of_disk(e) }
+    // Without a new size, which is harder to see.
+    let _ = std.sys.Fs.write_at(table, 0, "old dir/tablX") catch { e => fail of_disk(e) }
+    let _ = std.sys.Fs.write_at(shared, 0, "from the server's own computer") catch { e => fail of_disk(e) }
+    same(p.sync(false, ALWAYS), "")?
+    let day = venacava.sync_here.day(std.sys.Clock.wall())
+    p.both_have("closed: new closed\ndir/\ndir/table: new dir/table\ndir/table (conflict, laptop, $day): old dir/tablX\nextra (conflict, laptop, $day): extra\nlog (conflict, laptop, $day).txt: one more line\nlog.txt: new log.txt\nshared: new shared\n")?
+    // From now on it is a file like any other.
+    let _ = std.sys.Fs.write_at(log, 13, ", and another") catch { e => fail of_disk(e) }
+    same(p.sync(false, ALWAYS), "")?
+    same(read(p.there("log (conflict, laptop, $day).txt")), "one more line, and another")?
+    // On the server it is in the trash.
+    let h = venacava.files.Home.of("${p.root}/data", "ana")
+    let thrown = h.discarded() ?? []
+    right(thrown.len() == 1 && thrown[0].from.text() == "shared", "${thrown.len()} things in the trash of the server")?
+    same(read(h.set_aside_path(thrown[0].id) ?? ""), "from the server's own computer")?
+}
+
+priv fn kinds(p: Pair) needs { std.sys.Host, std.os.Libc } fails { Unlike } {
     write(p.here("a"), "file a")?
     write(p.here("b/x"), "x")?
     write(p.here("c"), "file c")?
@@ -296,7 +347,7 @@ priv fn kinds(p: Pair) needs { std.sys.Host } fails { Unlike } {
     p.both_have("a/\na/in: a is a folder\nb: b is a file\nc/\nc/in: c is a folder\nd: d is a file\ne: changed e\ne (conflict, laptop, $day)/\ne (conflict, laptop, $day)/in: e is a folder\n")?
 }
 
-priv fn moves(p: Pair) needs { std.sys.Host } fails { Unlike } {
+priv fn moves(p: Pair) needs { std.sys.Host, std.os.Libc } fails { Unlike } {
     for n in 0..20 { write(p.here("Photos/2025/$n"), "photo $n")? }
     write(p.here("note.txt"), "note")?
     write(p.there("list.txt"), "list")?
@@ -319,7 +370,7 @@ priv fn moves(p: Pair) needs { std.sys.Host } fails { Unlike } {
     same(contents(p.here(""))?, contents(p.there(""))?)?
 }
 
-priv fn guards(p: Pair) needs { std.sys.Host } fails { Unlike } {
+priv fn guards(p: Pair) needs { std.sys.Host, std.os.Libc } fails { Unlike } {
     for n in 0..20 { write(p.here("$n"), "file $n")? }
     same(p.sync(false, ALWAYS), "")?
     // Most of the files are gone.
@@ -399,9 +450,6 @@ priv fn meddle(root: str, out: str, mut d: Dice, mut t: Texts) needs { std.sys.F
             let text = t.new(d.roll(3) == 0)
             let n = std.sys.Fs.write_at(fd, 0, text) catch { e => fail of_disk(e) }
             std.sys.Fs.truncate(fd, n) catch { e => fail of_disk(e) }
-            // A program that keeps a file open writes to the version that it opened, even if
-            // that one was replaced in the meantime.
-            if (std.sys.Fs.stat_fd(fd) catch { e => fail of_disk(e) }).nlink == 0 { let _ = t.alive.remove(text) }
             std.sys.Fs.set_times_fd(fd, .Omit, .At(std.time.Timestamp { ns: 1_700_000_000_000_000_000 + t.count.to_i64() })) catch { e => fail of_disk(e) }
         }
         6 => if !there { std.sys.Fs.create_dir(target) ?? () }
@@ -437,7 +485,7 @@ priv fn gather(root: str, mut found: Set<str>) needs { std.sys.Fs } {
     }
 }
 
-priv fn by_chance(p: Pair, seed: u64) needs { std.sys.Host } fails { Unlike } {
+priv fn by_chance(p: Pair, seed: u64) needs { std.sys.Host, std.os.Libc } fails { Unlike } {
     let d = Dice.new(seed)
     let t = Texts { count: 0, alive: Set.new() }
     let out = "${p.root}/out"
@@ -466,7 +514,7 @@ priv fn bother(play: Play, p: Pair) -> Texts needs { std.sys.Fs, std.sys.Clock }
 }
 
 /// Synchronises while somebody works with the files, with power cuts on the way.
-priv fn in_a_crowd(p: Pair, seed: u64) needs { std.sys.Host } fails { Unlike } {
+priv fn in_a_crowd(p: Pair, seed: u64) needs { std.sys.Host, std.os.Libc } fails { Unlike } {
     let d = Dice.new(seed + 1)
     for turn in 0..40 {
         let end = p.sync(true, if d.roll(2) == 0 { ALWAYS } else { d.roll(60) })
@@ -478,7 +526,7 @@ priv fn in_a_crowd(p: Pair, seed: u64) needs { std.sys.Host } fails { Unlike } {
 }
 
 /// Both sides are the same in the end, and nothing got lost on the way.
-priv fn Pair.all_well(p: Pair, t: Texts, when: str) needs { std.sys.Host } fails { Unlike } {
+priv fn Pair.all_well(p: Pair, t: Texts, when: str) needs { std.sys.Host, std.os.Libc } fails { Unlike } {
     same("$when: ${p.sync(true, ALWAYS)}", "$when: ")?
     same("$when: ${contents(p.here(""))?}", "$when: ${contents(p.there(""))?}")?
     let found: Set<str> = Set.new()
@@ -490,23 +538,24 @@ priv fn Pair.all_well(p: Pair, t: Texts, when: str) needs { std.sys.Host } fails
 
 priv fn Dice.new(seed: u64) -> Dice { Dice { state: 88_172_645_463_325_252 ^ (seed * 1_000_003) } }
 
-test "what the server answers to synchronisers" { provide { std.sys.Host, std.tasks.PoolTasks } { assert stage(.Talk, false)? == "" } }
-test "both sides get what the other has" { provide { std.sys.Host, std.tasks.PoolTasks } { assert stage(.First, false)? == "" } }
-test "the same over https" { provide { std.sys.Host, std.tasks.PoolTasks } { assert stage(.First, true)? == "" } }
-test "changes and deletions go both ways" { provide { std.sys.Host, std.tasks.PoolTasks } { assert stage(.Changes, false)? == "" } }
-test "what was changed on both sides is kept twice" { provide { std.sys.Host, std.tasks.PoolTasks } { assert stage(.Clashes, false)? == "" } }
-test "files become folders and folders files" { provide { std.sys.Host, std.tasks.PoolTasks } { assert stage(.Kinds, false)? == "" } }
-test "what was moved is moved, not sent again" { provide { std.sys.Host, std.tasks.PoolTasks } { assert stage(.Moves, false)? == "" } }
-test "accidents don't spread" { provide { std.sys.Host, std.tasks.PoolTasks } { assert stage(.Guards, false)? == "" } }
+test "what the server answers to synchronisers" { provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } { assert stage(.Talk, false)? == "" } }
+test "both sides get what the other has" { provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } { assert stage(.First, false)? == "" } }
+test "the same over https" { provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } { assert stage(.First, true)? == "" } }
+test "changes and deletions go both ways" { provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } { assert stage(.Changes, false)? == "" } }
+test "what was changed on both sides is kept twice" { provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } { assert stage(.Clashes, false)? == "" } }
+test "what a program writes into a version that was replaced is kept too" { provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } { assert stage(.Held, false)? == "" } }
+test "files become folders and folders files" { provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } { assert stage(.Kinds, false)? == "" } }
+test "what was moved is moved, not sent again" { provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } { assert stage(.Moves, false)? == "" } }
+test "accidents don't spread" { provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } { assert stage(.Guards, false)? == "" } }
 
 test "nothing gets lost, whatever happens and wherever it stops" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
         for seed in 1..9 { assert stage(.Chance(seed), false)? == "" }
     }
 }
 
 test "nothing gets lost while somebody works with the files" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
         for seed in 1..4 { assert stage(.Crowd(seed), false)? == "" }
     }
 }

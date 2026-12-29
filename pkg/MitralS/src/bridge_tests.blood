@@ -1,0 +1,56 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 anartz
+namespace MitralS
+
+test "a session inside the program carries bytes both ways" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("MitralS")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let door = Door.open(Settings { source: .Local { title: "Try" }, names: ["localhost"], dir: "${dir.path()}/https" })?
+        defer Door.close(move door)
+        let c = carrier_open(door)?
+        let got = try talk_inside(door)
+        carrier_close(door, move c)
+        assert !has_bridge(door)
+        got?
+    }
+}
+
+priv fn talk_inside(door: Door) needs { std.sys.Net, std.sys.Clock, std.sys.Random } fails { Trouble } {
+    let Ends { ours, program } = agree_inside(door, std.sys.Clock.now() + SECOND)?
+    let a = line_newer(move ours)
+    let b = line_newer(move program)
+    let heard = ""
+    for text in ["one", "two"] {
+        heard = "$heard ${say_and_hear(mut a, mut b, text)} ${say_and_hear(mut b, mut a, text)}"
+    }
+    a.close()
+    b.close()
+    if heard != " one one two two" { fail Trouble.Refused { text: heard } }
+}
+
+priv fn say_and_hear(mut from: Line, mut to: Line, text: str) -> str needs { std.sys.Net } {
+    let said = from.write(text)
+    let got = std.bytes.Bytes.new()
+    while said is .Moved && got.is_empty() { if to.read(mut got) is .Failed { return "broken" } }
+    got.into_str_lossy()
+}
+
+test "the way inside doesn't end after some months" {
+    provide { std.sys.Host } {
+        provide { std.sys.Clock.Test } {
+            std.sys.Clock.Test.advance(std.time.Duration { ns: EARLIEST + DAY })
+            let dir = std.r#test.TempDir.with_prefix("MitralS")?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            let door = Door.open(Settings { source: .Local { title: "Try" }, names: ["localhost"], dir: "${dir.path()}/https" })?
+            defer Door.close(move door)
+            let c = carrier_open(door)?
+            let first = try talk_inside(door)
+            std.sys.Clock.Test.advance(std.time.Duration { ns: 1000 * DAY })
+            let later = try talk_inside(door)
+            carrier_close(door, move c)
+            first?
+            later?
+        }
+    }
+}

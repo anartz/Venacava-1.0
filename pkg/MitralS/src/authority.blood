@@ -13,6 +13,8 @@ pub enum Trouble {
     Damaged { path: str }
     /// That can't be the name of a server.
     BadName { name: str }
+    /// No public authority vouches for that name, as it isn't one of the internet.
+    NotPublic { name: str }
     /// The system gives no random numbers.
     NoRandom
     /// The library for certificates refused, for the reason in `text`.
@@ -25,6 +27,7 @@ pub fn Trouble.text(t: Trouble) -> str {
         .Disk { error } => "$error"
         .Damaged { path } => "$path is damaged"
         .BadName { name } => "“$name” can't be the name of a server"
+        .NotPublic { name } => "no public authority can vouch for “$name”"
         .NoRandom => "the system gives no random numbers"
         .Refused { text } => text.clone()
     }
@@ -35,6 +38,19 @@ priv const DAY: i64 = 86_400_000_000_000
 priv const AUTHORITY_DAYS: i64 = 3650
 /// Certificates of the authority are made anew at each start, so they don't have to last.
 priv const LEAF_DAYS: i64 = 90
+/// An authority gets new dates when it has less than this left.
+priv const SPARE_DAYS: i64 = 365
+
+/// 29 December 2026. No clock that goes right shows an earlier time to this version.
+priv const EARLIEST: i64 = 1_798_502_400_000_000_000
+
+/// Small computers often have no clock of their own, and begin in 1970 until the network tells them
+/// better. A certificate from that time is of no use, and an authority would have ended in 1979, for
+/// good.
+priv fn check_clock() needs { std.sys.Clock } fails { Trouble } {
+    let now = std.sys.Clock.wall().ns
+    if now < EARLIEST { fail Trouble.Refused { text: "the clock of this computer says ${time_text(now)}, which can't be right" } }
+}
 
 /// A secret number for a P-256 key.
 priv fn new_scalar() -> [u8; 32] needs { std.sys.Random } fails { Trouble } {
@@ -65,25 +81,94 @@ pub struct Authority {
     priv key: [u8; 32]
 }
 
-/// Takes the authority from `dir`, or makes one and keeps it there. `dir` is made for its owner
-/// alone, as whoever has the key can pretend to be any website towards these devices.
-pub fn Authority.open(dir: str, title: str) -> Authority
-    needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Trouble } {
+/// Makes the folder of the library, for its owner alone.
+priv fn make_place(dir: str) needs { std.sys.Fs } fails { Trouble } {
     std.sys.Fs.create_dir_mode(dir, 0o700) catch {
         std.sys.IoError { kind: .Exists, .. } => {},
         e => fail Trouble.Disk { error: e },
     }
+}
+
+/// Writes a file that only its owner can read, so that it is there as a whole or not at all, even
+/// if the power goes off.
+priv fn write_secret(path: str, text: str) needs { std.sys.Fs } fails { Trouble } {
+    try { put_secret(path, text)? } catch { e => fail Trouble.Disk { error: e } }
+}
+
+priv fn put_secret(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let draft = "$path.new"
+    // What an attempt before left there may be readable for others.
+    std.sys.Fs.remove(draft) ?? ()
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(draft), .CreateNew, 0o600)?
+    let written = try std.sys.Fs.write_all(fd, text)
+    let kept = try std.sys.Fs.sync(fd, .Ordered)
+    std.sys.Fs.close(move fd) ?? ()
+    written?
+    kept?
+    std.sys.Fs.rename(draft, path)?
+    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(std.path.parent(path) ?? "."))?
+}
+
+/// Takes the authority from `dir`, or makes one and keeps it there. `dir` is made for its owner
+/// alone, as whoever has the key can pretend to be any website towards these devices.
+pub fn Authority.open(dir: str, title: str) -> Authority
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Trouble } {
+    make_place(dir)?
+    if kept_authority(dir)? is .Some(a) { return (prolonged(dir, a) ?? .None) ?? a }
+    let a = new_authority(title)?
+    // The key goes last: once it is there, the certificate is too.
+    std.sys.Fs.write_durable("$dir/authority.pem", a.pem, .Ordered) catch { e => fail Trouble.Disk { error: e } }
+    write_secret("$dir/authority.key", std.enc.hex_str(a.key))?
+    a
+}
+
+/// The authority that is kept in `dir`, if there is one.
+priv fn kept_authority(dir: str) -> Option<Authority> needs { std.sys.Fs } fails { Trouble } {
     let key_path = "$dir/authority.key"
     let pem_path = "$dir/authority.pem"
-    if std.sys.Fs.exists(key_path) catch { e => fail Trouble.Disk { error: e } } {
-        let hex = std.sys.Fs.read_text(key_path) catch { std.sys.IoError { path, kind } => fail Trouble.Disk { error: std.sys.IoError { path, kind } }, _ => fail Trouble.Damaged { path: key_path } }
-        let raw = std.enc.hex_decode_vec(hex.trim()) catch { _ => fail Trouble.Damaged { path: key_path } }
-        let pem = std.sys.Fs.read_text(pem_path) catch { std.sys.IoError { path, kind } => fail Trouble.Disk { error: std.sys.IoError { path, kind } }, _ => fail Trouble.Damaged { path: pem_path } }
-        let chain = tls.cfg_chain_pem(pem) catch { _ => fail Trouble.Damaged { path: pem_path } }
-        if raw.len() != 32 || chain.len() != 1 { fail Trouble.Damaged { path: key_path } }
-        return Authority { pem, der: chain[0].clone(), key: tls.array32(raw) }
-    }
-    let key = new_scalar()?
+    if !(std.sys.Fs.exists(key_path) catch { e => fail Trouble.Disk { error: e } }) { return .None }
+    let hex = std.sys.Fs.read_text(key_path) catch { std.sys.IoError { path, kind } => fail Trouble.Disk { error: std.sys.IoError { path, kind } }, _ => fail Trouble.Damaged { path: key_path } }
+    let raw = std.enc.hex_decode_vec(hex.trim()) catch { _ => fail Trouble.Damaged { path: key_path } }
+    let pem = std.sys.Fs.read_text(pem_path) catch { std.sys.IoError { path, kind } => fail Trouble.Disk { error: std.sys.IoError { path, kind } }, _ => fail Trouble.Damaged { path: pem_path } }
+    let chain = tls.cfg_chain_pem(pem) catch { _ => fail Trouble.Damaged { path: pem_path } }
+    if raw.len() != 32 || chain.len() != 1 { fail Trouble.Damaged { path: key_path } }
+    keep_private(key_path, hex)
+    .Some(Authority { pem, der: chain[0].clone(), key: tls.array32(raw) })
+}
+
+/// Early versions left the key readable for others, and only the folder protected it. If that can't
+/// be put right, the authority is still good.
+priv fn keep_private(path: str, text: str) needs { std.sys.Fs } {
+    let now = std.sys.Fs.stat(path) catch { _ => return }
+    if now.kind != .File || now.mode & 0o077 == 0 { return }
+    let _ = try write_secret(path, text)
+}
+
+/// The authority with ten more years, if it ends within one. The name and the key stay, so devices
+/// with the certificate from before trust this server until that one ends. That leaves a year to
+/// install the new one.
+priv fn prolonged(dir: str, a: Authority) -> Option<Authority> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Trouble } {
+    let old = tls.Cert.parse(a.der) catch { _ => return .None }
+    let time = std.sys.Clock.wall().ns
+    // It may also come from a time when the clock was ahead.
+    if old.not_before * 1_000_000_000 <= time && time < old.not_after * 1_000_000_000 - SPARE_DAYS * DAY { return .None }
+    let subject = span_of(a.der, old.subject)
+    if subject.len <= NAME_HEAD { return .None }
+    let title = std.text.from_utf8(std.slice.to_vec(subject[NAME_HEAD..])) catch { _ => return .None }
+    let next = write_authority(title, a.key)?
+    let after = tls.Cert.parse(next.der) catch { _ => return .None }
+    if !std.bytes.eq(span_of(next.der, after.subject), subject) { return .None }
+    std.sys.Fs.write_durable("$dir/authority.pem", next.pem, .Ordered) catch { e => fail Trouble.Disk { error: e } }
+    .Some(next)
+}
+
+/// What comes before the text of a common name, if there is nothing else in the subject.
+priv const NAME_HEAD: u64 = 13
+
+/// A new authority, which is in memory only.
+priv fn new_authority(title: str) -> Authority needs { std.sys.Clock, std.sys.Random } fails { Trouble } { write_authority(title, new_scalar()?)? }
+
+priv fn write_authority(title: str, key: [u8; 32]) -> Authority needs { std.sys.Clock, std.sys.Random } fails { Trouble } {
     let now = std.sys.Clock.wall().ns
     let serial = new_serial()?
     let der = tls.cert_ca_p256(tls.CertAuthority {
@@ -92,10 +177,7 @@ pub fn Authority.open(dir: str, title: str) -> Authority
         serial
         validity: tls.CertValidity { not_before: std.time.Timestamp { ns: now - DAY }, not_after: std.time.Timestamp { ns: now + AUTHORITY_DAYS * DAY } }
     }) catch { e => fail refused(e) }
-    let pem = std.text.from_utf8(tls.cert_pem(der)) catch { _ => fail Trouble.Damaged { path: pem_path } }
-    // The key goes last: once it is there, the certificate is too.
-    std.sys.Fs.write_durable(pem_path, pem, .Ordered) catch { e => fail Trouble.Disk { error: e } }
-    std.sys.Fs.write_durable(key_path, std.enc.hex_str(key), .Ordered) catch { e => fail Trouble.Disk { error: e } }
+    let pem = std.text.from_utf8(tls.cert_pem(der)) catch { _ => fail Trouble.Refused { text: "a certificate can't be written" } }
     Authority { pem, der, key }
 }
 
@@ -104,25 +186,28 @@ priv fn leaf_end() -> std.time.Timestamp needs { std.sys.Clock } {
     std.time.Timestamp { ns: std.sys.Clock.wall().ns + LEAF_DAYS * DAY }
 }
 
-/// A certificate for one name or address, with its key.
-pub fn Authority.issue(a: Authority, name: str) -> tls.ServerIdentity needs { std.sys.Clock, std.sys.Random } fails { Trouble } {
+/// One certificate for all names and addresses, with its key.
+pub fn Authority.issue(a: Authority, names: Vec<str>) -> tls.ServerIdentity needs { std.sys.Clock, std.sys.Random } fails { Trouble } {
+    if names.is_empty() { fail Trouble.BadName { name: "" } }
     let key = new_scalar()?
+    defer std.crypto.Wipe.wipe_in_place(mut key)
     let now = std.sys.Clock.wall().ns
     let validity = tls.CertValidity { not_before: std.time.Timestamp { ns: now - DAY }, not_after: leaf_end() }
-    let serial = new_serial()?
-    let der = tls.cert_leaf_p256(name, validity, a.der, a.key, key, serial) catch {
-        tls.CertWriteError.BadHost => fail Trouble.BadName { name: name.clone() },
-        e => fail refused(e),
-    }
-    let chain = std.bytes.Bytes.new()
-    chain.push_bytes(tls.cert_pem(der))
-    chain.push_str(a.pem)
-    let secret = tls.p256_pkcs8_pem(key) catch { e => fail refused(e) }
-    // An address is never named by the client, so it can't be chosen by.
-    let names: Vec<str> = if is_address(name) { [] } else { [name.clone()] }
-    let id = tls.ServerIdentity.from_pem(chain.view_of(), secret, move names) catch { e => fail Trouble.Refused { text: "$e" } }
-    std.crypto.Wipe.wipe_in_place(mut secret)
-    id
+    let der = write_leaf(names, validity, a.der, a.key, key, new_serial()?)?
+    identity_of([der, a.der.clone()], key, names)?
+}
+
+/// A certificate and its key, ready to be used.
+priv fn identity_of(chain: Vec<Vec<u8>>, key: [u8; 32], names: Vec<str>) -> tls.ServerIdentity fails { Trouble } {
+    let secret = tls.ServerKey.p256(key) catch { e => fail Trouble.Refused { text: "$e" } }
+    tls.ServerIdentity { chain: chain.clone(), key: secret, names: dns_names(names) }
+}
+
+/// Those that a client can say whom it wants with. It can't with an address.
+priv fn dns_names(names: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for name in names { if !is_address(name) { out.push(name.clone()) } }
+    out
 }
 
 /// Whether that is an address and no name.

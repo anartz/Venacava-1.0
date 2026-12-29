@@ -1,0 +1,328 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 anartz
+/// A connection that has been let in, whichever way it is protected. Nothing here ever waits:
+/// a program that serves many connections with one thread can use it as it is, together with
+/// `std.sys.Poller`.
+namespace MitralS
+
+/// What came of an attempt to move bytes.
+@derive(Copy, Eq, Show)
+pub enum Flow {
+    /// Something moved. There may be more.
+    Moved
+    /// The other side has to do something first.
+    Blocked
+    /// The client has said that nothing more comes.
+    Ended
+    /// The connection broke. All that is left is to close it.
+    Failed
+}
+
+priv enum Talk {
+    /// Only while something is being done with it.
+    Away
+    Clear { wire: tls.io.Wire }
+    Newer { stream: tls.io.Stream }
+    Older { wire: tls.io.Wire, older: Older }
+    /// All that remains is to send what is queued.
+    Ending { wire: tls.io.Wire, told: bool }
+}
+
+pub struct Line { priv talk: Talk }
+
+/// How many bytes of a client that says nothing useful any more are read before it is let go.
+priv const LEFTOVER_MAX: u64 = 262_144
+
+priv fn line_clear(move wire: tls.io.Wire) -> Line { Line { talk: .Clear { wire } } }
+priv fn line_newer(move stream: tls.io.Stream) -> Line { Line { talk: .Newer { stream } } }
+priv fn line_older(move wire: tls.io.Wire, move older: Older) -> Line { Line { talk: .Older { wire, older } } }
+
+/// The stream of Blood's own library, if that is what protects the connection. Otherwise the line
+/// comes back as it was.
+priv enum Untied { Stream { stream: tls.io.Stream }, Other { line: Line } }
+
+priv fn line_untie(move l: Line) -> Untied {
+    let Line { talk } = move l
+    match move talk {
+        .Newer { stream } => Untied.Stream { stream }
+        other => Untied.Other { line: Line { talk: move other } }
+    }
+}
+
+/// A connection without encryption, such as one to another program on the same computer.
+pub fn Line.plain(move fd: std.os.Fd) -> Line { line_clear(tls.io.Wire.new(move fd)) }
+
+/// Whether it is encrypted.
+pub fn Line.is_tls(l: Line) -> bool { !(l.talk is .Clear { .. }) }
+
+/// The number of the connection, to register it with a poller. It stays the line's own.
+pub fn Line.fd(l: Line) -> i32 {
+    match l.talk {
+        .Clear { wire } => wire.borrow().raw_fd()
+        .Newer { stream } => stream.borrow_fd().raw_fd()
+        .Older { wire, .. } => wire.borrow().raw_fd()
+        .Ending { wire, .. } => wire.borrow().raw_fd()
+        .Away => -1
+    }
+}
+
+/// Whether something waits to be sent.
+pub fn Line.wants_write(l: Line) -> bool {
+    match l.talk {
+        .Clear { wire } => wire.wants_write()
+        .Newer { stream } => stream.wants_write()
+        .Older { wire, .. } => wire.wants_write()
+        .Ending { wire, .. } => wire.wants_write()
+        .Away => false
+    }
+}
+
+/// Whether there is something to read that has already arrived, so that no poller will tell.
+pub fn Line.has_more(l: Line) -> bool {
+    match l.talk {
+        .Clear { wire } => wire.buffered_read() > 0
+        .Newer { stream } => !stream.needs_recv()
+        .Older { wire, .. } => !wire.needs_recv()
+        _ => false
+    }
+}
+
+priv fn as_flow(f: tls.io.Flow) -> Flow {
+    match f {
+        .Moved { .. } => .Moved
+        .Blocked => .Blocked
+        .Ended => .Ended
+        .Failed { .. } => .Failed
+    }
+}
+
+/// Appends what the client sent to `into`: about one record, so at most some 16 KiB.
+pub fn Line.read(mut l: Line, mut into: std.bytes.Bytes) -> Flow needs { std.sys.Net } {
+    let talk = std.mem.replace(mut l.talk, Talk.Away)
+    match move talk {
+        .Newer { stream } => {
+            let (after, flow) = stream.read(mut into)
+            put_talk(mut l, Talk.Newer { stream: move after })
+            as_flow(flow)
+        }
+        .Clear { wire } => {
+            let flow: Flow = if wire.buffered_read() > 0 { .Moved } else { as_flow(wire.receive()) }
+            wire.take_read(mut into)
+            put_talk(mut l, Talk.Clear { wire })
+            flow
+        }
+        .Older { wire, older } => {
+            let flow = read_older(mut wire, mut older, mut into)
+            put_talk(mut l, Talk.Older { wire, older })
+            flow
+        }
+        other => {
+            put_talk(mut l, move other)
+            .Failed
+        }
+    }
+}
+
+/// Puts back what was taken out for a moment.
+priv fn put_talk(mut l: Line, move talk: Talk) needs { std.sys.Net } {
+    // What was there meanwhile is nothing, so nothing is closed.
+    Line.close(Line { talk: std.mem.replace(mut l.talk, move talk) })
+}
+
+priv fn read_older(mut wire: tls.io.Wire, mut older: Older, mut into: std.bytes.Bytes) -> Flow needs { std.sys.Net } {
+    while true {
+        let rx = std.bytes.Bytes.new()
+        wire.take_read(mut rx)
+        let got = try older_open(mut older, mut rx, mut into)
+        // What isn't used yet goes back.
+        if !rx.is_empty() { wire.queue_read(rx.view_of()) }
+        match got {
+            .Ok(.Data) => return .Moved
+            .Ok(.Ended) => return .Ended
+            .Ok(.More) => {
+                let flow = as_flow(wire.receive())
+                // An end without a word is an attack or a crash: nobody can tell which.
+                if flow is .Ended { return .Failed }
+                if !(flow is .Moved) { return flow }
+            }
+            .Err(fault) => {
+                let tx = std.bytes.Bytes.new()
+                older_end(mut older, .Some(fault), mut tx)
+                wire.queue_write(tx.view_of())
+                let _ = wire.flush()
+                return .Failed
+            }
+        }
+    }
+    .Failed
+}
+
+/// Sends `data`, or as much of it as the client takes, and keeps the rest for `Line.flush`.
+/// `Blocked` means that nothing was taken, as there is still something waiting to be sent.
+pub fn Line.write(mut l: Line, data: [u8]) -> Flow needs { std.sys.Net } {
+    let talk = std.mem.replace(mut l.talk, Talk.Away)
+    match move talk {
+        .Newer { stream } => {
+            let (after, flow) = stream.write(data)
+            put_talk(mut l, Talk.Newer { stream: move after })
+            as_flow(flow)
+        }
+        .Clear { wire } => {
+            let flow = as_flush(wire.flush())
+            if flow is .Moved {
+                wire.queue_write(data)
+                if wire.flush() is .Failed { .. } { flow = .Failed }
+            }
+            put_talk(mut l, Talk.Clear { wire })
+            flow
+        }
+        .Older { wire, older } => {
+            let flow = as_flush(wire.flush())
+            if flow is .Moved {
+                let tx = std.bytes.Bytes.with_capacity(data.len + 64)
+                if (try older_seal(mut older, data, mut tx)) is .Err(_) { flow = .Failed }
+                wire.queue_write(tx.view_of())
+                if wire.flush() is .Failed { .. } { flow = .Failed }
+            }
+            put_talk(mut l, Talk.Older { wire, older })
+            flow
+        }
+        other => {
+            put_talk(mut l, move other)
+            .Failed
+        }
+    }
+}
+
+priv fn as_flush(f: tls.io.Flush) -> Flow {
+    match f {
+        .Done => .Moved
+        .Pending => .Blocked
+        .Failed { .. } => .Failed
+    }
+}
+
+/// Goes on sending what waits. `Moved` means that nothing waits any more.
+pub fn Line.flush(mut l: Line) -> Flow needs { std.sys.Net } {
+    let talk = std.mem.replace(mut l.talk, Talk.Away)
+    let flow: Flow = .Failed
+    match move talk {
+        .Newer { stream } => {
+            flow = as_flush(stream.flush())
+            put_talk(mut l, Talk.Newer { stream })
+        }
+        .Clear { wire } => {
+            flow = as_flush(wire.flush())
+            put_talk(mut l, Talk.Clear { wire })
+        }
+        .Older { wire, older } => {
+            flow = as_flush(wire.flush())
+            put_talk(mut l, Talk.Older { wire, older })
+        }
+        .Ending { wire, told } => {
+            flow = as_flush(wire.flush())
+            put_talk(mut l, Talk.Ending { wire, told })
+        }
+        .Away => {}
+    }
+    flow
+}
+
+/// Says that nothing more is sent. After that, `Line.leave` tells when the line can be closed
+/// without cutting off what was sent last.
+pub fn Line.finish(mut l: Line) needs { std.sys.Net } {
+    let talk = std.mem.replace(mut l.talk, Talk.Away)
+    let next: Talk = match move talk {
+        .Newer { stream } => Talk.Ending { wire: stream.close_notify(), told: false }
+        .Clear { wire } => Talk.Ending { wire, told: false }
+        .Older { wire, older } => {
+            let tx = std.bytes.Bytes.new()
+            older_end(mut older, .None, mut tx)
+            wire.queue_write(tx.view_of())
+            older_wipe(move older)
+            Talk.Ending { wire, told: false }
+        }
+        other => move other
+    }
+    put_talk(mut l, move next)
+}
+
+/// Goes on with ending a line after `Line.finish`. `Blocked` means to call again when the client
+/// did something, and anything else that the line can be closed now.
+pub fn Line.leave(mut l: Line) -> Flow needs { std.sys.Net } {
+    let talk = std.mem.replace(mut l.talk, Talk.Away)
+    match move talk {
+        .Ending { wire, told } => {
+            let flow = leave_wire(mut wire, mut told)
+            put_talk(mut l, Talk.Ending { wire, told })
+            flow
+        }
+        other => {
+            put_talk(mut l, move other)
+            .Failed
+        }
+    }
+}
+
+/// Sends what is left, ends the sending, and waits for the client to leave. If it were closed
+/// with something unread, the client could lose what was sent last.
+priv fn leave_wire(mut wire: tls.io.Wire, mut told: bool) -> Flow needs { std.sys.Net } {
+    let sent = as_flush(wire.flush())
+    if !(sent is .Moved) { return sent }
+    if !told {
+        told = true
+        wire.half_close() catch { _ => return .Failed }
+    }
+    let seen: u64 = 0
+    while seen < LEFTOVER_MAX {
+        wire.clear_read()
+        match wire.receive() {
+            .Moved { n } => seen += n
+            .Blocked => return .Blocked
+            .Ended => return .Ended
+            .Failed { .. } => return .Failed
+        }
+    }
+    .Failed
+}
+
+/// Closes the connection at once. The client can tell that from a proper end.
+pub fn Line.close(move l: Line) needs { std.sys.Net } {
+    let Line { talk } = move l
+    match move talk {
+        .Clear { wire } => wire.close()
+        .Newer { stream } => stream.close()
+        .Older { wire, older } => {
+            older_wipe(move older)
+            wire.close()
+        }
+        .Ending { wire, .. } => wire.close()
+        .Away => {}
+    }
+}
+
+/// Tells a poller what to look for at a connection. `seen` is what it looked for until now, and is
+/// empty at the beginning. When there is nothing to look for, the poller forgets the connection:
+/// otherwise it would tell again and again that the other side is gone.
+pub fn watch(mut poll: std.sys.Poller, fd: i32, token: std.sys.Token, mut seen: std.sys.Interest, wanted: std.sys.Interest) needs { std.sys.Poll } fails { std.sys.IoError } {
+    if seen == wanted { return }
+    if seen.is_empty() { std.sys.Poll.register(mut poll, fd, token, wanted)? }
+    else if wanted.is_empty() { std.sys.Poll.deregister(mut poll, fd)? }
+    else { std.sys.Poll.modify(mut poll, fd, token, wanted)? }
+    seen = wanted
+}
+
+/// Lets go of the connection without closing it, for where nothing may touch the network.
+priv fn line_into_raw(move l: Line) -> i32 {
+    let Line { talk } = move l
+    match move talk {
+        .Clear { wire } => std.os.into_raw(wire.into_fd())
+        .Newer { stream } => std.os.into_raw(stream.close_notify().into_fd())
+        .Older { wire, older } => {
+            older_wipe(move older)
+            std.os.into_raw(wire.into_fd())
+        }
+        .Ending { wire, .. } => std.os.into_raw(wire.into_fd())
+        .Away => -1
+    }
+}

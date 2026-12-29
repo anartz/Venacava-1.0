@@ -24,6 +24,9 @@ priv fn help() -> str {
       --local       only for this computer, not for the network
       --https NAMES use HTTPS, as these names or addresses (with commas between them);
                     “home” stands for all that this computer has at home
+      --email ADDRESS   get the certificates for those names from Let's Encrypt, which
+                    has to reach this server at port 443. It is told that you agree to
+                    its terms, and the address
       --cert FILE --key FILE   use this certificate
       --help        this text
 
@@ -171,7 +174,7 @@ priv fn told(names: Vec<str>) -> Vec<str> {
     out
 }
 
-pub fn main() -> u8 needs { std.sys.Host } {
+pub fn main() -> u8 needs { std.sys.Host, std.os.Libc } {
     provide { std.tasks.PoolTasks } {
         run() catch {
             Wrong { text } => {
@@ -183,7 +186,7 @@ pub fn main() -> u8 needs { std.sys.Host } {
     }
 }
 
-priv fn run() needs { std.sys.Host, std.tasks.Tasks } fails { Wrong } {
+priv fn run() needs { std.sys.Host, std.os.Libc, std.tasks.Tasks } fails { Wrong } {
     // This one has options of its own.
     if (std.sys.Env.arg(0) ?? "") == "sync" { return venacava.sync.run() catch { venacava.sync.Wrong { text } => fail Wrong { text } } }
     let o = read_options()?
@@ -226,7 +229,7 @@ priv fn new_password(o: Options, name: str) needs { std.sys.Host } fails { Wrong
     say("Change it in the settings. If the server is running, start it again.")
 }
 
-priv fn start(o: Options) needs { std.sys.Host, std.tasks.Tasks } fails { Wrong } {
+priv fn start(o: Options) needs { std.sys.Host, std.os.Libc, std.tasks.Tasks } fails { Wrong } {
     let a = open(o, door_of(o))?
     defer venacava.app.App.close(move a)
     let listener = http.listen_on(if o.local { http.LOOPBACK } else { http.ANY_ADDR }, o.port) catch { e => fail Wrong { text: "can't listen on port ${o.port}: $e" } }
@@ -262,6 +265,11 @@ priv fn greet(a: venacava.app.App, o: Options) needs { std.sys.Host } {
             say("The certificates are from this server's own authority. Install ${o.data}/https/authority.pem")
             say("on each device once, and browsers trust them. It is also at the address /authority.pem")
         }
+        if a.door.status().temporary {
+            say("")
+            say("Let's Encrypt gives the certificates once it reaches this server under each of these names")
+            say("at port 443. Until then browsers warn about temporary ones. The settings show how it goes")
+        }
     } else {
         say("  On this computer:   http://localhost:${o.port}$end")
     }
@@ -278,7 +286,7 @@ priv fn greet(a: venacava.app.App, o: Options) needs { std.sys.Host } {
 }
 
 /// Waits for connections and starts a task for each.
-priv fn welcome(a: venacava.app.App, listener: std.os.Fd) needs { std.sys.Host, std.tasks.Tasks } {
+priv fn welcome(a: venacava.app.App, listener: std.os.Fd) needs { std.sys.Host, std.os.Libc, std.tasks.Tasks } {
     // A task can't take the connection with it, so it is handed over here.
     let line: std.sync.Channel<std.os.Fd> = std.sync.Channel.new(GUESTS)
     defer std.sync.Channel.close_drain(move line) { move fd => std.sys.Net.close_quiet(move fd) }
@@ -327,13 +335,13 @@ priv fn welcome(a: venacava.app.App, listener: std.os.Fd) needs { std.sys.Host, 
     }
 }
 
-priv fn next_guest(a: venacava.app.App, line: std.sync.Channel<std.os.Fd>) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+priv fn next_guest(a: venacava.app.App, line: std.sync.Channel<std.os.Fd>) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.os.Libc } {
     let fd = line.recv() catch { _ => return }
     converse(a, move fd) ?? ()
 }
 
 /// Answers all requests of a connection until the client leaves.
-pub fn converse(a: venacava.app.App, move fd: std.os.Fd) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { venacava.wire.Hangup } {
+pub fn converse(a: venacava.app.App, move fd: std.os.Fd) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.os.Libc } fails { venacava.wire.Hangup } {
     let c = venacava.wire.Conn.open(move fd, a.door)? ?? return
     defer venacava.wire.Conn.close(move c)
     a.guests.fetch_add(1, .Relaxed)

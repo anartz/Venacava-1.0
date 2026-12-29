@@ -18,7 +18,7 @@ priv fn place(text: str) -> venacava.paths.Place fails { venacava.app.Stop } {
 
 /// Does what a form without files asks for.
 pub fn act(a: venacava.app.App, here: venacava.app.Here, mut c: venacava.wire.Conn, r: venacava.wire.Request)
-    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { venacava.wire.Hangup, venacava.app.Stop } {
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.os.Libc } fails { venacava.wire.Hangup, venacava.app.Stop } {
     let f = venacava.app.read_form(mut c, r)?
     sealed(here, f.get("seal"))?
     if venacava.calendar.act(a, here, mut c, r, f)? { return }
@@ -152,7 +152,7 @@ priv fn note(here: venacava.app.Here, mut c: venacava.wire.Conn, f: venacava.for
     venacava.app.go(mut c, "/edit/${made.url()}")?
 }
 
-priv fn save(here: venacava.app.Here, mut c: venacava.wire.Conn, f: venacava.form.Fields) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { venacava.wire.Hangup, venacava.app.Stop } {
+priv fn save(here: venacava.app.Here, mut c: venacava.wire.Conn, f: venacava.form.Fields) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.os.Libc } fails { venacava.wire.Hangup, venacava.app.Stop } {
     let at = place(f.get("at"))?
     let e = here.home.stat(at) catch { x => fail venacava.app.of_files(x) }
     if e.etag() != f.get("etag") {

@@ -1,0 +1,361 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 anartz
+/// A connection on its way through the door. The first bytes decide what becomes of it: TLS 1.3,
+/// TLS 1.2, a check by a public authority, or a browser that forgot the `s` of `https`.
+namespace MitralS
+
+/// The longest head of a request without encryption that is read.
+priv const PLAIN_HEAD_MAX: u64 = 8192
+
+/// What a request that isn't encrypted is answered for.
+@derive(Copy)
+priv enum Street {
+    /// It came to the port for HTTPS, which is the one to use with `https` too.
+    Same
+    /// It came to the port for HTTP. The one for HTTPS is this.
+    Port { port: u16 }
+}
+
+priv enum Coming {
+    /// Nothing is known yet.
+    Listening
+    /// A request without encryption.
+    Asking { street: Street }
+    Newer { hs: tls.ServerHandshake }
+    /// `check` is for an authority that only wants to see the certificate.
+    Older { older: Older, check: bool }
+    /// Nothing is left but to send what is queued, and to wait until the client leaves.
+    Leaving { told: bool }
+}
+
+pub struct Arrival {
+    priv wire: tls.io.Wire
+    priv rx: std.bytes.Bytes
+    priv coming: Coming
+    priv seed: [u8; 32]
+    /// Whether this connection may be one of TLS 1.2.
+    priv older: bool
+}
+
+pub enum Came {
+    /// The client has to do something first.
+    Waiting { arrival: Arrival }
+    /// It is in.
+    Open { line: Line }
+    /// It was no visit, or it went wrong. The connection is closed.
+    Gone
+}
+
+priv fn arrive(move fd: std.os.Fd, street: Option<Street>, older: bool) -> Arrival needs { std.sys.Net, std.sys.Random } fails { Trouble } {
+    let seed: [u8; 32] = [0; 32]
+    match try std.sys.Random.bytes(32) {
+        .Ok(raw) => seed = tls.array32(raw)
+        .Err(_) => {
+            std.sys.Net.close_quiet(move fd)
+            fail Trouble.NoRandom
+        }
+    }
+    if (try std.sys.Net.set_nonblocking(fd, true)) is .Err(e) {
+        std.sys.Net.close_quiet(move fd)
+        fail Trouble.Disk { error: e }
+    }
+    let coming: Coming = if street is .Some(s) { .Asking { street: s } } else { .Listening }
+    Arrival { wire: tls.io.Wire.new(move fd), rx: std.bytes.Bytes.new(), coming, seed, older }
+}
+
+/// Takes a fresh connection to the port for HTTPS. From then on nothing waits: call `Door.advance`
+/// whenever the client did something, and `Arrival.close` when it took too long.
+pub fn Door.receive(d: Door, move fd: std.os.Fd) -> Arrival needs { std.sys.Net, std.sys.Random } fails { Trouble } {
+    arrive(move fd, .None, d.settings.older)?
+}
+
+/// The same for a connection to the port for plain HTTP. It never gets in: checks by a public
+/// authority are answered, and everybody else is sent to HTTPS on `port`.
+pub fn Door.receive_plain(d: Door, move fd: std.os.Fd, port: u16) -> Arrival needs { std.sys.Net, std.sys.Random } fails { Trouble } {
+    arrive(move fd, .Some(.Port { port }), false)?
+}
+
+/// The number of the connection, to register it with a poller. It stays the arrival's own.
+pub fn Arrival.fd(a: Arrival) -> i32 { a.wire.borrow().raw_fd() }
+
+pub fn Arrival.wants_write(a: Arrival) -> bool { a.wire.wants_write() }
+
+pub fn Arrival.close(move a: Arrival) needs { std.sys.Net } {
+    let Arrival { wire, rx, coming, seed, .. } = move a
+    std.crypto.Wipe.wipe_in_place(mut seed)
+    rx.zeroize()
+    end_coming(move coming)
+    wire.close()
+}
+
+priv fn end_coming(move c: Coming) {
+    match move c {
+        .Newer { hs } => { let _ = hs.abort() }
+        .Older { older, .. } => older_wipe(move older)
+        .Listening | .Asking { .. } | .Leaving { .. } => {}
+    }
+}
+
+/// What one step led to.
+priv enum Turn {
+    /// The same connection, a step further.
+    On { coming: Coming, wire: tls.io.Wire }
+    /// More bytes are needed for that.
+    More { coming: Coming, wire: tls.io.Wire }
+    /// The client has to do something, but nothing that it sends matters.
+    Stay { coming: Coming, wire: tls.io.Wire }
+    In { line: Line }
+    Out { wire: tls.io.Wire }
+}
+
+/// Goes on as far as it can without waiting.
+pub fn Door.advance(d: Door, move a: Arrival) -> Came needs { std.sys.Net } {
+    let Arrival { wire: first, rx, coming, seed, older } = move a
+    loop (turn: Turn = Turn.On { coming: move coming, wire: move first }) {
+        match move turn {
+            .On { coming: now, wire } => continue(turn_of(d, move now, move wire, mut rx, seed, older))
+            .More { coming: now, wire } => match as_flow(wire.receive()) {
+                .Moved => {
+                    wire.take_read(mut rx)
+                    continue(Turn.On { coming: move now, wire: move wire })
+                }
+                .Blocked => continue(Turn.Stay { coming: move now, wire: move wire })
+                _ => {
+                    end_coming(move now)
+                    continue(Turn.Out { wire: move wire })
+                }
+            }
+            .Stay { coming: now, wire } => break Came.Waiting { arrival: Arrival { wire: move wire, rx: move rx, coming: move now, seed, older } }
+            .In { line } => {
+                std.crypto.Wipe.wipe_in_place(mut seed)
+                break Came.Open { line: move line }
+            }
+            .Out { wire } => {
+                std.crypto.Wipe.wipe_in_place(mut seed)
+                wire.close()
+                break Came.Gone
+            }
+        }
+    }
+}
+
+priv fn turn_of(d: Door, move now: Coming, move wire: tls.io.Wire, mut rx: std.bytes.Bytes, seed: [u8; 32], older: bool) -> Turn needs { std.sys.Net } {
+    match move now {
+        .Listening => listen(d, move wire, mut rx, seed, older)
+        .Asking { street } => ask(d, move wire, mut rx, street)
+        .Newer { hs } => go_newer(move hs, move wire, mut rx)
+        .Older { older: o, check } => go_older(move o, move wire, mut rx, check)
+        .Leaving { told } => {
+            rx.zeroize()
+            let flow = leave_wire(mut wire, mut told)
+            if flow is .Blocked { Turn.Stay { coming: .Leaving { told }, wire: move wire } } else { Turn.Out { wire: move wire } }
+        }
+    }
+}
+
+/// Ends the connection, but only after what is queued was sent.
+priv fn farewell(move wire: tls.io.Wire) -> Turn { Turn.On { coming: .Leaving { told: false }, wire: move wire } }
+
+/// Decides what the connection is, by its first message.
+priv fn listen(d: Door, move wire: tls.io.Wire, mut rx: std.bytes.Bytes, seed: [u8; 32], older: bool) -> Turn {
+    if d.is_plain() {
+        wire.queue_read(rx.view_of())
+        return .In { line: line_clear(move wire) }
+    }
+    match peek(rx.view_of()) {
+        .More => .More { coming: .Listening, wire: move wire }
+        .Foreign => .On { coming: .Asking { street: .Same }, wire: move wire }
+        // Blood's library knows best how to refuse that.
+        .Broken => begin_newer(d, move wire, seed)
+        .Whole { hello, message, used } => {
+            let tx = std.bytes.Bytes.new()
+            // An authority that checks speaks 1.3 too, but Blood's library can't show it this
+            // certificate: that has an extension that is critical and unknown to it.
+            if is_challenge(hello) {
+                let begun = d.trials.with { mut all => begin_check(all, hello, message.view_of(), seed, mut tx) }
+                return follow(move begun, move wire, mut rx, used, move tx, true)
+            }
+            if speaks_newer(hello) { return begin_newer(d, move wire, seed) }
+            if older && speaks_older(hello) {
+                let begun = d.live.with { mut live => begin_paper(live, hello, message.view_of(), seed, mut tx) }
+                return follow(move begun, move wire, mut rx, used, move tx, false)
+            }
+            push_alert(mut tx, tls.Alert.ProtocolVersion.code())
+            wire.queue_write(tx.view_of())
+            farewell(move wire)
+        }
+    }
+}
+
+priv fn begin_newer(d: Door, move wire: tls.io.Wire, seed: [u8; 32]) -> Turn {
+    let hs: Option<tls.ServerHandshake> = d.live.with { mut live => if live.server is .Some(s) { Option.Some(s.handshake(seed)) } else { Option.None } }
+    match move hs {
+        .Some(h) => .On { coming: .Newer { hs: move h }, wire: move wire }
+        .None => .Out { wire: move wire }
+    }
+}
+
+/// What came of answering a client's first message with TLS 1.2.
+priv enum Begun { Yes { older: Older }, No { fault: tls.RuleBroken } }
+
+priv fn begun(move r: Result<Older, tls.RuleBroken>) -> Begun {
+    match move r {
+        .Ok(o) => .Yes { older: move o }
+        .Err(e) => .No { fault: e }
+    }
+}
+
+priv fn begin_paper(live: Live, hello: Hello, message: [u8], seed: [u8; 32], mut tx: std.bytes.Bytes) -> Begun {
+    if live.paper is .Some(p) { return begun(try older_begin(hello, message, p, ["http/1.1"], true, seed, mut tx)) }
+    .No { fault: broken(.InternalError) }
+}
+
+/// Shows an authority what it asked for, if that was asked for this name.
+priv fn begin_check(all: Vec<Trial>, hello: Hello, message: [u8], seed: [u8; 32], mut tx: std.bytes.Bytes) -> Begun {
+    for t in all {
+        if t.name == hello.name { return begun(try older_begin(hello, message, t.paper, ["acme-tls/1"], false, seed, mut tx)) }
+    }
+    .No { fault: broken(.NoApplicationProtocol) }
+}
+
+priv fn follow(move begun: Begun, move wire: tls.io.Wire, mut rx: std.bytes.Bytes, used: u64, move tx: std.bytes.Bytes, check: bool) -> Turn {
+    rx.consume(used)
+    match move begun {
+        .Yes { older } => {
+            wire.queue_write(tx.view_of())
+            .On { coming: .Older { older: move older, check }, wire: move wire }
+        }
+        .No { fault } => {
+            // Whoever refused may have said why already.
+            if tx.is_empty() { push_alert(mut tx, fault.rule.alert().code()) }
+            wire.queue_write(tx.view_of())
+            farewell(move wire)
+        }
+    }
+}
+
+priv fn go_newer(move hs: tls.ServerHandshake, move wire: tls.io.Wire, mut rx: std.bytes.Bytes) -> Turn needs { std.sys.Net } {
+    let tx = std.bytes.Bytes.new()
+    let got = try hs.step(mut rx, mut tx)
+    wire.queue_write(tx.view_of())
+    match move got {
+        .Err(_) => farewell(move wire)
+        .Ok(.NeedMore { hs: next }) => send_on(Coming.Newer { hs: move next }, move wire)
+        .Ok(.Established { session, peer }) => {
+            wire.queue_read(rx.view_of())
+            rx.zeroize()
+            let stream = tls.io.Stream.from_session(move wire, move session, peer.alpn)
+            let _ = stream.flush()
+            .In { line: line_newer(move stream) }
+        }
+    }
+}
+
+priv fn go_older(move o: Older, move wire: tls.io.Wire, mut rx: std.bytes.Bytes, check: bool) -> Turn needs { std.sys.Net } {
+    let tx = std.bytes.Bytes.new()
+    let got = try older_step(mut o, mut rx, mut tx)
+    let done = got is .Ok(true)
+    if got is .Err(fault) { older_end(mut o, .Some(fault), mut tx) } else if done && check { older_end(mut o, .None, mut tx) }
+    wire.queue_write(tx.view_of())
+    if got is .Err(_) || done && check {
+        older_wipe(move o)
+        return farewell(move wire)
+    }
+    if !done { return send_on(Coming.Older { older: move o, check }, move wire) }
+    wire.queue_read(rx.view_of())
+    rx.zeroize()
+    let _ = wire.flush()
+    .In { line: line_older(move wire, move o) }
+}
+
+/// Sends what is queued, and then waits for the client's answer.
+priv fn send_on(move coming: Coming, move wire: tls.io.Wire) -> Turn needs { std.sys.Net } {
+    if wire.flush() is .Failed { .. } {
+        end_coming(move coming)
+        return .Out { wire: move wire }
+    }
+    .More { coming: move coming, wire: move wire }
+}
+
+/// Answers a request without encryption.
+priv fn ask(d: Door, move wire: tls.io.Wire, mut rx: std.bytes.Bytes, street: Street) -> Turn {
+    match read_plain(rx.view_of()) {
+        .More => {
+            if rx.len() <= PLAIN_HEAD_MAX { return .More { coming: .Asking { street }, wire: move wire } }
+            wire.queue_write(refusal("431 Request Header Fields Too Large"))
+        }
+        .Bad => wire.queue_write(refusal("400 Bad Request"))
+        .Whole { verb, target, host } => wire.queue_write(d.plain_answer(street, verb, target, host))
+    }
+    rx.clear()
+    farewell(move wire)
+}
+
+priv enum PlainHead { More, Bad, Whole { verb: str, target: str, host: str } }
+
+/// The request's first line and the name of the server.
+priv fn read_plain(rx: [u8]) -> PlainHead {
+    // The library for HTTP refuses verbs that it doesn't know, such as those of WebDAV.
+    let cut = std.bytes.find_byte(rx, 0, rx.len, ' ')
+    for i in 0..cut { if !std.text.is_ascii_upper(rx[i]) || i > 20 { return .Bad } }
+    if cut == rx.len { return .More }
+    let verb = std.text.from_utf8_slice(rx[0..cut]) catch { _ => return .Bad }
+    let head = std.bytes.Bytes.with_capacity(rx.len + 8)
+    head.push_str("POST")
+    head.push_bytes(rx[cut..])
+    let seen: u64 = 0
+    match http.next_head(head.view_of(), mut seen) {
+        .More => .More
+        .Refused { .. } => .Bad
+        .Whole { head: h, .. } => {
+            let target = std.text.from_utf8_slice(span_of(head.view_of(), h.target)) catch { _ => return .Bad }
+            let span = http.header(head.view_of(), h, "host") catch { _ => return .Bad }
+            let host = std.text.from_utf8_slice(span_of(head.view_of(), span)) catch { _ => return .Bad }
+            .Whole { verb, target, host: host.trim() }
+        }
+    }
+}
+
+priv fn refusal(status: str) -> str { "HTTP/1.1 $status\r\nContent-Length: 0\r\nConnection: close\r\n\r\n" }
+
+/// Sends the client to the same address with `https`, or answers a check by an authority.
+priv fn Door.plain_answer(d: Door, street: Street, verb: str, target: str, host: str) -> str {
+    let prefix = "/.well-known/acme-challenge/"
+    if street is .Port { .. } && target.starts_with(prefix) {
+        let token = target[prefix.len()..]
+        let proof: Option<str> = d.trials.with { mut all => proof_of(all, token) }
+        if proof is .Some(text) { return "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: ${text.len()}\r\nConnection: close\r\n\r\n$text" }
+        return refusal("404 Not Found")
+    }
+    let place = place_of(host, street) ?? return refusal("400 Bad Request")
+    if !target.starts_with("/") { return refusal("400 Bad Request") }
+    // Nothing that could end the line or begin another one.
+    for i in 0..target.len() { if target.byte(i) <= ' ' || target.byte(i) >= 0x7f { return refusal("400 Bad Request") } }
+    // Both mean the same for those who only read, and old browsers don't know 308.
+    let status = if verb == "GET" || verb == "HEAD" { "301 Moved Permanently" } else { "308 Permanent Redirect" }
+    "HTTP/1.1 $status\r\nLocation: https://$place$target\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+}
+
+priv fn proof_of(all: Vec<Trial>, token: str) -> Option<str> {
+    for t in all { if t.token == token { return .Some(t.proof.clone()) } }
+    .None
+}
+
+/// Where HTTPS is, as `host` names the server. Nothing if that is no name.
+priv fn place_of(host: str, street: Street) -> Option<str> {
+    let name = host
+    let port = ""
+    // The colons of an address of IPv6 are between brackets.
+    let from = if host.starts_with("[") { host.find("]") ?? return .None } else { 0 }
+    if (try host[from..].find(":")) is .Ok(at) {
+        name = host[..from + at]
+        port = host[from + at + 1..]
+        for i in 0..port.len() { if !std.text.is_ascii_digit(port.byte(i)) { return .None } }
+    }
+    if (try tls.ServerName.parse(name)) is .Err(_) { return .None }
+    match street {
+        .Same => .Some(host.clone())
+        .Port { port: 443 } => .Some(name.clone())
+        .Port { port: other } => .Some("$name:$other")
+    }
+}

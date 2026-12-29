@@ -14,9 +14,16 @@ test "the authority stays the same, so that devices need it only once" {
         let first = Authority.open(place, "Test")?
         let again = Authority.open(place, "Another title")?
         assert first.pem == again.pem && first.key == again.key
-        let id = again.issue("cloud.local")?
+        let id = again.issue(["cloud.local"])?
         assert id.names == ["cloud.local"]
         id.wipe()
+        // Early versions left the key readable for others. That is put right, and the key stays.
+        let kept = std.sys.Fs.read_text("$place/authority.key")?
+        std.sys.Fs.write_atomic("$place/authority.key", kept)?
+        assert std.sys.Fs.stat("$place/authority.key")?.mode & 0o077 != 0
+        assert Authority.open(place, "Test")?.key == first.key
+        assert std.sys.Fs.stat("$place/authority.key")?.mode & 0o777 == 0o600
+        assert std.sys.Fs.read_text("$place/authority.key")? == kept
         std.sys.Fs.write_atomic("$place/authority.key", "00")?
         assert (try Authority.open(place, "Test")) is .Err(.Damaged { .. })
     }
@@ -83,4 +90,104 @@ test "a client gets in, also after the certificates changed" {
             d.renew()
         }
     }
+}
+
+test "after failures the pause doubles from an hour to a day" {
+    let hours: [i64; 9] = [1, 2, 4, 8, 16, 24, 24, 24, 24]
+    for i in 0..9 { assert pause_after(i.to_i64() + 1) == hours[i] * HOUR }
+    assert pause_after(0) == HOUR
+    assert pause_after(1_000_000) == 24 * HOUR
+}
+
+test "no certificate is made by a clock that is wrong" {
+    provide { std.sys.Host } {
+        provide { std.sys.Clock.Test } {
+            let dir = std.r#test.TempDir.with_prefix("MitralS")?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            let place = "${dir.path()}/keys"
+            match move (try Door.open(local(place, ["localhost"]))) {
+                .Ok(d) => {
+                    Door.close(move d)
+                    assert false
+                }
+                .Err(e) => assert e.text() == "the clock of this computer says 1970-01-01 00:00 UTC, which can't be right"
+            }
+            assert !std.sys.Fs.exists(place)?
+            std.sys.Clock.Test.advance(std.time.Duration { ns: EARLIEST })
+            Door.close(Door.open(local(place, ["localhost"]))?)
+        }
+    }
+}
+
+test "names for home are known, however they are written" {
+    for name in ["localhost", "cloud.local", "Cloud.LOCAL", "192.168.1.20", "server", "a.home.arpa"] { assert !is_public_name(name) }
+    for name in ["cloud.example.org", "A.Example.ORG"] { assert is_public_name(name) }
+}
+
+test "an authority gets ten more years before it ends, and devices don't notice" {
+    provide { std.sys.Host } {
+        provide { std.sys.Clock.Test } {
+            std.sys.Clock.Test.advance(std.time.Duration { ns: EARLIEST })
+            let dir = std.r#test.TempDir.with_prefix("MitralS")?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            let place = "${dir.path()}/keys"
+            let first = Authority.open(place, "Try Ñ")?
+            std.sys.Clock.Test.advance(std.time.Duration { ns: (AUTHORITY_DAYS - SPARE_DAYS - 1) * DAY })
+            assert Authority.open(place, "Another")?.pem == first.pem
+            std.sys.Clock.Test.advance(std.time.Duration { ns: 2 * DAY })
+            let second = Authority.open(place, "Another")?
+            assert second.pem != first.pem && second.key == first.key
+            assert Authority.open(place, "Another")?.pem == second.pem
+            // A device that has either of the two trusts what comes now.
+            for known in [first.pem.clone(), second.pem.clone()] { assert trusts(known, second)? }
+            std.sys.Clock.Test.advance(std.time.Duration { ns: SPARE_DAYS * DAY })
+            assert !trusts(first.pem, second)?
+            assert trusts(second.pem, second)?
+        }
+    }
+}
+
+/// Whether a device that has installed `known` trusts a certificate that `a` issues now.
+priv fn trusts(known: str, a: Authority) -> bool needs { std.sys.Clock, std.sys.Random } fails { Trouble } {
+    let roots = tls.TrustStore.from_pem(known) catch { _ => return false }
+    let identity = a.issue(["localhost"])?
+    let all = std.bytes.Bytes.new()
+    let spans: Vec<std.bytes.Span> = []
+    for one in identity.chain {
+        spans.push(std.bytes.Span { off: all.len().to_u32(), len: one.len().to_u32() })
+        all.push_bytes(one)
+    }
+    let tls.ServerIdentity { key, .. } = move identity
+    key.wipe()
+    let name = tls.ServerName.parse("localhost") catch { _ => return false }
+    (try tls.verify_server_chain(roots, all.view_of(), spans, name, std.sys.Clock.wall())) is .Ok(_)
+}
+
+test "certificates follow a clock that is put right" {
+    provide { std.sys.Host } {
+        provide { std.sys.Clock.Test } {
+            let dir = std.r#test.TempDir.with_prefix("MitralS")?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            for days in [400i64, 2, 0] {
+                // The clock is ahead by so much when the door opens, and then it is right.
+                std.sys.Clock.Test.reset()
+                std.sys.Clock.Test.advance(std.time.Duration { ns: EARLIEST + days * DAY })
+                let door = Door.open(local("${dir.path()}/keys", ["localhost"]))?
+                let first = door.pause()
+                std.sys.Clock.Test.reset()
+                std.sys.Clock.Test.advance(std.time.Duration { ns: EARLIEST })
+                let due = door.is_due()
+                door.renew()
+                let after = door.is_due()
+                Door.close(move door)
+                assert first == 1_000_000_000 && due == (days > 1) && !after
+            }
+        }
+    }
+}
+
+test "an authority can ask for a pause of a week at most" {
+    assert patience_in("") == 0 && patience_in("soon") == 0 && patience_in(" 90 ") == 90
+    for much in ["604801", "9223372037", "18446744073709551615"] { assert patience_in(much) == 604_800 }
+    assert patience_in("18446744073709551616") == 0
 }

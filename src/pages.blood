@@ -664,14 +664,19 @@ priv fn View.phones(v: View, s: Settings) -> html.Html {
 priv fn View.certificates(v: View, https: Option<MitralS.Status>) -> html.Html {
     let h = https ?? return html""
     let day = v.when(h.until)
-    let trouble = html.when(!h.problem.is_empty()) { complaint(.Some(v.say("They couldn't be renewed: ${h.problem}", "No se han podido renovar: ${h.problem}"))) }
+    let trouble = html.when(!h.problem.is_empty()) {
+        complaint(.Some(if h.temporary { v.say("There are no real certificates yet: ${h.problem}", "Aún no hay certificados de verdad: ${h.problem}") } else { v.say("They couldn't be renewed: ${h.problem}", "No se han podido renovar: ${h.problem}") }))
+    }
+    let soon = html.when(h.temporary) {
+        html"<p>${v.say("These are only temporary, and browsers warn about them. The real ones come from Let's Encrypt, once it reaches this server under each of these names at port 443.", "Estos son solo provisionales y los navegadores avisan de ellos. Los de verdad vienen de Let's Encrypt, en cuanto llegue a este servidor por cada uno de estos nombres en el puerto 443.")}</p>"
+    }
     let own = html.when(h.authority.is_some()) {
         html"<p>${v.say("They come from an authority that belongs to this server alone. Install it once on each device, and browsers trust the server.", "Son de una autoridad que pertenece solo a este servidor. Instálala una vez en cada dispositivo y los navegadores confiarán en él.")}</p><p><a class='btn' href='/authority.pem' download='vena-cava-authority.pem'>${venacava.look.Icon.Down.html()}${v.say("Download the authority", "Descargar la autoridad")}</a></p>"
     }
     html"""
     <section class="card pad" id="https"><h2>HTTPS</h2>$trouble
     <dl class="facts"><dt>${v.say("Names", "Nombres")}</dt><dd>${std.text.join(h.names, ", ")}</dd><dt>${v.say("Valid until", "Válidos hasta")}</dt><dd>$day</dd></dl>
-    $own</section>
+    $soon$own</section>
     """
 }
 

@@ -1,0 +1,184 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 anartz
+/// Reads the first message of a client, the ClientHello (RFC 8446 §4.1.2 and RFC 5246 §7.4.1.2),
+/// to know which version of TLS it wants and for what. It only looks: whoever goes on with the
+/// connection gets the same bytes and judges them for itself.
+namespace MitralS
+
+/// A view into the message, from `at` up to `end`.
+@derive(Copy)
+priv struct Cursor { at: u64, end: u64 }
+
+/// The message ends too early, or has something left over.
+priv struct Cut {}
+
+priv fn Cursor.left(c: Cursor) -> u64 { c.end - c.at }
+
+priv fn Cursor.take(mut c: Cursor, n: u64) -> Cursor fails { Cut } {
+    if c.end - c.at < n { fail Cut {} }
+    c.at += n
+    Cursor { at: c.at - n, end: c.at }
+}
+
+/// A number of `n` bytes, up to three.
+priv fn Cursor.number(mut c: Cursor, src: [u8], n: u64) -> u64 fails { Cut } {
+    let part = c.take(n)?
+    let sum: u64 = 0
+    for i in part.at..part.end { sum = sum << 8 | src[i].to_u64() }
+    sum
+}
+
+/// What comes behind its own length, which has `n` bytes.
+priv fn Cursor.list(mut c: Cursor, src: [u8], n: u64) -> Cursor fails { Cut } {
+    let len = c.number(src, n)?
+    c.take(len)?
+}
+
+/// A list of numbers of two bytes.
+priv fn Cursor.codes(c: Cursor, src: [u8]) -> Vec<u16> fails { Cut } {
+    let rest = c
+    let out: Vec<u16> = []
+    while rest.left() > 0 { out.push(rest.number(src, 2)?.to_u16()) }
+    out
+}
+
+/// What a client says of itself.
+priv struct Hello {
+    /// The newest version, as clients before TLS 1.3 say it.
+    version: u16
+    random: [u8; 32]
+    suites: Vec<u16>
+    /// The versions, as newer clients say it.
+    versions: Vec<u16> = []
+    groups: Option<Vec<u16>> = .None
+    schemes: Vec<u16> = []
+    protocols: Vec<Vec<u8>> = []
+    /// The name of the server that the client wants, in small letters, or empty.
+    name: str = ""
+    /// The client binds the keys to all that was said before them (RFC 7627).
+    bound: bool = false
+    /// The client knows that keys mustn't be agreed on anew within a connection (RFC 5746).
+    steady: bool = false
+    /// The client says which forms of points it can read.
+    points: bool = false
+}
+
+priv enum Peek {
+    /// It isn't all there yet.
+    More
+    /// It isn't TLS at all.
+    Foreign
+    /// It is no message that a client may begin with.
+    Broken
+    /// `message` is the whole of it, and `used` how many bytes of the connection it took.
+    Whole { hello: Hello, message: std.bytes.Bytes, used: u64 }
+}
+
+priv const RECORD_HEAD: u64 = 5
+priv const RECORD_PLAIN_MAX: u64 = 16_384
+priv const HANDSHAKE_RECORD: u8 = 22
+/// More than any client has to say. It is what Blood's own library takes too.
+priv const HELLO_MAX: u64 = 65_536
+/// Some clients cut the message into many small records, to slip past those who listen. As it is
+/// read anew each time, there has to be an end to that.
+priv const HELLO_RECORDS: u64 = 1024
+
+priv const VERSION_1_2: u16 = 0x0303
+priv const VERSION_1_3: u16 = 0x0304
+
+/// Looks at what a client sent so far. The message may be in several records.
+priv fn peek(rx: [u8]) -> Peek {
+    if rx.len == 0 { return .More }
+    if rx[0] != HANDSHAKE_RECORD { return .Foreign }
+    let message = std.bytes.Bytes.new()
+    let at: u64 = 0
+    while true {
+        if at > message.len() + HELLO_RECORDS * RECORD_HEAD { return .Broken }
+        if rx.len - at < RECORD_HEAD { return .More }
+        let len = std.bytes.load_u16_be(rx, at + 3).to_u64()
+        if rx[at] != HANDSHAKE_RECORD || rx[at + 1] != 3 || len == 0 || len > RECORD_PLAIN_MAX { return .Broken }
+        let from = at + RECORD_HEAD
+        let have = std.num.min<u64>(rx.len - from, len)
+        message.push_bytes(rx[from..from + have])
+        if message.len() >= 1 && message.byte(0) != 1 { return .Broken }
+        if message.len() >= 4 {
+            let whole = 4 + std.bytes.load_u24_be(message.view_of(), 1).to_u64()
+            if whole > HELLO_MAX || message.len() > whole { return .Broken }
+            if message.len() == whole {
+                // Nothing may follow in the same record.
+                if have != len { return .Broken }
+                let hello = read_hello(message.view_of()) catch { Cut {} => return .Broken }
+                return .Whole { hello, message, used: from + len }
+            }
+        }
+        if have < len { return .More }
+        at = from + len
+    }
+    .Broken
+}
+
+priv fn read_hello(src: [u8]) -> Hello fails { Cut } {
+    let c = Cursor { at: 4, end: src.len }
+    let version = c.number(src, 2)?.to_u16()
+    let random = c.take(32)?
+    let session = c.list(src, 1)?
+    if session.left() > 32 { fail Cut {} }
+    let suites = c.list(src, 2)?.codes(src)?
+    let _ways = c.list(src, 1)?
+    let h = Hello { version, random: tls.array32(src[random.at..random.end]), suites }
+    // The mark that stands for the extension of RFC 5746.
+    if h.suites.contains(0x00ff) { h.steady = true }
+    if c.left() == 0 { return h }
+    let all = c.list(src, 2)?
+    if c.left() != 0 { fail Cut {} }
+    while all.left() > 0 {
+        let kind = all.number(src, 2)?
+        let body = all.list(src, 2)?
+        match kind {
+            0 => {
+                let list = body.list(src, 2)?
+                // There is only one kind of name, 0.
+                if list.number(src, 1)? == 0 {
+                    let one = list.list(src, 2)?
+                    for i in one.at..one.end {
+                        if src[i] <= ' ' || src[i] >= 0x7f { fail Cut {} }
+                        h.name.push_byte(std.text.ascii_lower(src[i]))
+                    }
+                }
+            }
+            10 => {
+                let codes = body.list(src, 2)?.codes(src)?
+                h.groups = .Some(codes)
+            }
+            11 => h.points = true
+            13 => h.schemes = body.list(src, 2)?.codes(src)?
+            16 => {
+                let list = body.list(src, 2)?
+                while list.left() > 0 {
+                    let one = list.list(src, 1)?
+                    h.protocols.push(std.slice.to_vec(src[one.at..one.end]))
+                }
+            }
+            23 => h.bound = true
+            43 => h.versions = body.list(src, 1)?.codes(src)?
+            0xff01 => {
+                // In the first message of a connection there is nothing in it.
+                if body.left() != 1 || src[body.at] != 0 { fail Cut {} }
+                h.steady = true
+            }
+            _ => {}
+        }
+    }
+    h
+}
+
+/// Whether the client can speak TLS 1.3.
+priv fn speaks_newer(h: Hello) -> bool { h.versions.contains(VERSION_1_3) }
+
+/// Whether the client can speak TLS 1.2.
+priv fn speaks_older(h: Hello) -> bool {
+    if h.versions.is_empty() { h.version >= VERSION_1_2 } else { h.versions.contains(VERSION_1_2) }
+}
+
+/// Whether that is an authority that checks whether the name leads here (RFC 8737).
+priv fn is_challenge(h: Hello) -> bool { h.protocols.len() == 1 && h.protocols[0].view_of() == b"acme-tls/1" }

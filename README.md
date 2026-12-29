@@ -40,7 +40,7 @@ Measured on 64-bit Linux:
 
 | | |
 |---|---|
-| The program | One file of about 4.6 MB, with nothing to install and no database |
+| The program | One file of about 4.9 MB, with nothing to install and no database |
 | Memory when nobody uses it | 6 MB |
 | Memory in use | About 25 MB, and up to 50 MB for a moment while people sign in |
 | Processor when nobody uses it | None to speak of |
@@ -131,6 +131,8 @@ settings and can take back there at any time. If the server uses `--https home`,
 
 - If a file changed on both sides, both versions stay. The one from this computer becomes
   `report (conflict, laptop, 2026-12-29).txt`.
+- If a program still has a file open while a newer version takes its place, what it writes into the old one
+  is kept in the same way. On the server's own computer it goes to the trash.
 - What was deleted here goes to the trash on the server. What was deleted there stays here for 30 days, in
   `~/.local/state/venacava`.
 - If the folder is missing, or most of the files are gone on one side, it stops and deletes nothing. More
@@ -164,13 +166,23 @@ Vena Cava by name or by the address that is printed. With a certificate that you
 ./venacava --https cloud.example.com --cert chain.pem --key key.pem
 ```
 
-This comes from [MitralS](https://github.com/anartz/MitralS), a library of its own. It doesn't get
-certificates from Let's Encrypt by itself yet.
+Or let it get one from Let's Encrypt, and renew it, all by itself:
+
+```sh
+./venacava --port 443 --https cloud.example.com --email you@example.com
+```
+
+The name has to lead to your home, and port 443 of your router to this one. Until the certificate is there,
+browsers warn about a temporary one, and the settings show how it goes. With `--email` you agree to the
+terms of Let's Encrypt. This was only tried with its test server, Pebble, so far.
+
+Old browsers get in with TLS 1.2, and whoever types `http://` is sent to `https://`. All of this comes from
+[MitralS](https://github.com/anartz/MitralS), a library of its own.
 
 ## From outside your home
 
-Don't open the port to the internet for now: the encryption of Blood's library hasn't been audited. Put one
-of these in front of Vena Cava:
+Don't open the port to the internet for now, not even with a certificate from Let's Encrypt: nobody has
+audited the encryption of Blood's library and of MitralS. Put one of these in front of Vena Cava:
 
 - **Tailscale:** `tailscale serve --bg 8400` gives you an address with HTTPS that only your devices reach.
 - **Caddy**, with a domain of yours: `cloud.example.com { reverse_proxy localhost:8400 }`
@@ -181,7 +193,7 @@ HTTPS, also at home.
 ## What to know before you trust it
 
 - This is version 0.1, and Blood itself is still a preview. Keep a copy of your files somewhere else.
-- Nobody has audited its security, nor the cryptography of Blood's library.
+- Nobody has audited its security, nor the cryptography of Blood's library and of MitralS.
 - It has no office documents, as Nextcloud does, and no apps of its own for phones.
 - The synchroniser is new. It was stopped by force hundreds of times while files were changing on both sides,
   and lost nothing, but it was never used over a slow connection or for days on end. It runs on Linux only.

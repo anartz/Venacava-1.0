@@ -125,7 +125,7 @@ priv fn cookie_text(r: venacava.wire.Request, name: str, value: str, path: str, 
 }
 
 /// Answers one request, whatever comes of it.
-pub fn App.serve(a: App, mut c: venacava.wire.Conn, r: venacava.wire.Request) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { venacava.wire.Hangup } {
+pub fn App.serve(a: App, mut c: venacava.wire.Conn, r: venacava.wire.Request) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.os.Libc } fails { venacava.wire.Hangup } {
     if r.path == "/dav" || r.path.starts_with("/dav/") || r.path.starts_with("/sync/") {
         venacava.dav.serve(a, mut c, r)?
         return
@@ -189,7 +189,7 @@ priv fn is_foreign(r: venacava.wire.Request) -> bool {
     origin != "null" && origin != "http://$host" && origin != "https://$host"
 }
 
-priv fn App.route(a: App, mut c: venacava.wire.Conn, r: venacava.wire.Request) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { venacava.wire.Hangup, Stop } {
+priv fn App.route(a: App, mut c: venacava.wire.Conn, r: venacava.wire.Request) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.os.Libc } fails { venacava.wire.Hangup, Stop } {
     let get = r.method == "GET" || r.method == "HEAD"
     let post = r.method == "POST"
     if !get && !post { fail Stop { status: 405, en: "That can't be done here.", es: "Eso no se puede hacer aquí." } }

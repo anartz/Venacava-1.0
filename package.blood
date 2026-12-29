@@ -5,6 +5,8 @@ Package {
     name: "venacava"
     version: "0.1.0"
     entry: "venacava.main"
+    // To ask Linux whether a program still has a file open (`files.writers`).
+    ffi: Ffi {}
     deps: [
         Dep { name: "html", source: .Blood }
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }

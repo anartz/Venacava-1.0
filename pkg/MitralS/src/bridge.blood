@@ -1,0 +1,393 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 anartz
+/// How `Door.greet` serves clients that only speak TLS 1.2. What it gives back is a socket of
+/// Blood's own library, which knows 1.3 alone. So the client talks to a line of this library, a
+/// pair of connected sockets leads from there to a session of 1.3 for the program, and
+/// `Door.keep` carries the bytes between the two. Programs that use `Door.receive` need none of it.
+namespace MitralS
+
+/// The name that the sessions inside this program use. Nobody else ever sees it.
+priv const INSIDE: str = "inside.MitralS.invalid"
+/// How many pairs of sockets wait for clients. `Door.greet` can't make them, as no program should
+/// have to allow it more than the network.
+priv const PAIRS: u64 = 4
+/// How long a client may take to leave.
+priv const LEAVING_TIME: u64 = 10_000_000_000
+
+priv struct Bridge {
+    /// Wakes `Door.keep`. There is nobody to carry anything while this is empty.
+    waker: Option<std.sys.Waker>
+    server: Option<tls.TlsServer>
+    roots: tls.TrustStore
+    /// When the certificate for the inside was made. Both ends are in this program and take this for
+    /// the present, so that it never ends, however long the program runs.
+    made: std.time.Timestamp
+    /// Those that `Door.keep` hasn't seen yet.
+    fresh: Vec<Couple>
+}
+
+/// Two sockets that are connected with each other.
+priv struct Pair { ours: std.os.Fd, program: std.os.Fd }
+
+/// A client, and the way to the program.
+priv struct Couple {
+    outer: Line
+    inner: Line
+    /// What is on its way to the program, and what is on its way to the client.
+    up: std.bytes.Bytes
+    down: std.bytes.Bytes
+    /// Whether nothing more comes from the client, or from the program.
+    up_over: bool = false
+    down_over: bool = false
+    /// Until when it may take to leave, once both have been told that it is over.
+    end: Option<u64> = .None
+    outer_left: bool = false
+    inner_left: bool = false
+}
+
+priv fn bridge_new() -> Bridge { Bridge { waker: .None, server: .None, roots: tls.TrustStore.new(), made: std.time.Timestamp { ns: 0 }, fresh: Vec.new_linear() } }
+
+/// Lets go of a bridge. `Door.keep` has closed all connections of it when it ended, so nothing is
+/// left open here unless the program ends anyway.
+priv fn bridge_end(move b: Bridge, move pairs: std.sync.Channel<Pair>) {
+    let Bridge { waker, server, fresh, .. } = move b
+    if move waker is .Some(w) { w.release() }
+    if move server is .Some(s) { tls.TlsServer.close(move s) }
+    for c in move fresh {
+        let Couple { outer, inner, .. } = move c
+        let _ = line_into_raw(move outer)
+        let _ = line_into_raw(move inner)
+    }
+    pairs.close_drain() { move p =>
+        let Pair { ours, program } = move p
+        let _ = std.os.into_raw(move ours)
+        let _ = std.os.into_raw(move program)
+    }
+}
+
+priv fn couple_close(move c: Couple) needs { std.sys.Net } {
+    let Couple { outer, inner, .. } = move c
+    outer.close()
+    inner.close()
+}
+
+/// Whether clients with TLS 1.2 can be served by `Door.greet` now.
+priv fn has_bridge(d: Door) -> bool { d.bridge.with { mut b => b.waker is .Some(_) } }
+
+/// Leads a client with TLS 1.2 to a stream that the program can use.
+priv fn lead_inside(d: Door, move outer: Line, deadline: u64) -> tls.io.Stream needs { std.sys.Net, std.sys.Clock, std.sys.Random } fails { Trouble } {
+    match move (try agree_inside(d, deadline)) {
+        .Err(e) => {
+            outer.close()
+            fail e
+        }
+        .Ok(ends) => {
+            let Ends { ours, program } = move ends
+            let c = Couple { outer: move outer, inner: line_newer(move ours), up: std.bytes.Bytes.new(), down: std.bytes.Bytes.new() }
+            let late = d.bridge.with { mut b =>
+                if b.waker is .Some(w) {
+                    b.fresh.push(move c)
+                    w.wake()
+                    Option<Couple>.None
+                } else { Option.Some(move c) }
+            }
+            if move late is .Some(lost) { couple_close(move lost) }
+            move program
+        }
+    }
+}
+
+priv struct Ends { ours: tls.io.Stream, program: tls.io.Stream }
+
+/// Makes a pair of sockets with a session of TLS 1.3 between them.
+priv fn agree_inside(d: Door, deadline: u64) -> Ends needs { std.sys.Net, std.sys.Clock, std.sys.Random } fails { Trouble } {
+    let odd = Trouble.Refused { text: "the way inside can't be built" }
+    let seeds = std.sys.Random.bytes(64) catch { _ => fail Trouble.NoRandom }
+    let name = tls.ServerName.parse(INSIDE) catch { _ => fail odd }
+    let begun: Option<tls.ServerHandshake> = d.bridge.with { mut b => if b.server is .Some(s) { Option.Some(s.handshake(tls.array32(seeds[32..64]))) } else { Option.None } }
+    let roots = d.bridge.with { mut b => b.roots.clone() }
+    let made = d.bridge.with { mut b => b.made }
+    let server = move begun ?? fail odd
+    let client = tls.TlsHandshake.client(tls.ClientConfig { server_name: name, roots }, tls.array32(seeds[0..32]), made)
+    let to_server = std.bytes.Bytes.new()
+    let to_client = std.bytes.Bytes.new()
+    // The client speaks first, then the server says all it has to say, and the client ends it.
+    let c = client.step(mut to_client, mut to_server) catch {
+        _ => {
+            server.abort()
+            fail odd
+        }
+    }
+    let waiting = match move c {
+        .NeedMore { hs } => move hs
+        .Established { session, .. } => {
+            session.abort()
+            server.abort()
+            fail odd
+        }
+    }
+    let s = server.step(mut to_server, mut to_client) catch {
+        _ => {
+            waiting.abort()
+            fail odd
+        }
+    }
+    let server = match move s {
+        .NeedMore { hs } => move hs
+        .Established { session, .. } => {
+            session.abort()
+            waiting.abort()
+            fail odd
+        }
+    }
+    let c = waiting.step(mut to_client, mut to_server) catch {
+        _ => {
+            server.abort()
+            fail odd
+        }
+    }
+    let ours = match move c {
+        .Established { session, .. } => move session
+        .NeedMore { hs } => {
+            hs.abort()
+            server.abort()
+            fail odd
+        }
+    }
+    let s = server.step(mut to_server, mut to_client) catch {
+        _ => {
+            ours.abort()
+            fail odd
+        }
+    }
+    let theirs = match move s {
+        .Established { session, .. } => move session
+        .NeedMore { hs } => {
+            hs.abort()
+            ours.abort()
+            fail odd
+        }
+    }
+    let now = std.sys.Clock.now()
+    match move d.pairs.recv_timeout(if deadline > now { deadline - now } else { 0 }) {
+        .Ok(pair) => {
+            let Pair { ours: near, program: far } = move pair
+            let wire = tls.io.Wire.new(move near)
+            // What the server has said last is still on its way.
+            wire.queue_read(to_client.view_of())
+            Ends { ours: tls.io.Stream.from_session(move wire, move ours, .None), program: tls.io.Stream.from_session(tls.io.Wire.new(move far), move theirs, .Some("http/1.1")) }
+        }
+        .Err(_) => {
+            ours.abort()
+            theirs.abort()
+            fail odd
+        }
+    }
+}
+
+/// What a look at a couple led to.
+@derive(Copy, Eq)
+priv enum Step { Stays, Over }
+
+/// Carries what can be carried now, without waiting.
+priv fn couple_step(mut c: Couple) -> Step needs { std.sys.Net, std.sys.Clock } {
+    while c.end is .None {
+        let up = carry(mut c.outer, mut c.inner, mut c.up, mut c.up_over)
+        let down = carry(mut c.inner, mut c.outer, mut c.down, mut c.down_over)
+        if up is .Failed || down is .Failed { return .Over }
+        if c.up_over && c.up.is_empty() || c.down_over && c.down.is_empty() {
+            // Whoever ended it, the other one is told, but gets everything first.
+            c.outer.finish()
+            c.inner.finish()
+            c.end = .Some(std.sys.Clock.now() + LEAVING_TIME)
+        } else if !(up is .Moved) && !(down is .Moved) { return .Stays }
+    }
+    if !c.outer_left { c.outer_left = !(c.outer.leave() is .Blocked) }
+    if !c.inner_left { c.inner_left = !(c.inner.leave() is .Blocked) }
+    let late = c.end is .Some(t) && std.sys.Clock.now() >= t
+    if late || c.outer_left && c.inner_left { .Over } else { .Stays }
+}
+
+/// Moves bytes from one end to the other. No more than one record waits in `held`, so a side that
+/// is slow slows down the other one too.
+priv fn carry(mut from: Line, mut to: Line, mut held: std.bytes.Bytes, mut over: bool) -> Flow needs { std.sys.Net } {
+    let moved = false
+    if held.is_empty() && !over {
+        match from.read(mut held) {
+            .Moved => moved = true
+            .Ended => over = true
+            .Failed => return .Failed
+            .Blocked => {}
+        }
+    }
+    if to.wants_write() && to.flush() is .Failed { return .Failed }
+    if !held.is_empty() {
+        match to.write(held.view_of()) {
+            .Moved => {
+                held.clear()
+                moved = true
+            }
+            .Blocked => {}
+            _ => return .Failed
+        }
+    }
+    if moved { .Moved } else { .Blocked }
+}
+
+/// What a poller has to look for at one end of a couple.
+priv fn wanted(l: Line, held: std.bytes.Bytes, over: bool, leaving: bool, left: bool) -> std.sys.Interest {
+    let out = std.sys.Interest.empty()
+    if left { return out }
+    if leaving || held.is_empty() && !over { out = out.with(.Readable) }
+    if l.wants_write() { out = out.with(.Writable) }
+    out
+}
+
+/// The part of `Door.keep` for clients with TLS 1.2, as it was made ready.
+priv struct Carrier {
+    poll: std.sys.Poller
+    /// Two tokens each: twice the place here for the client, and one more for the program.
+    couples: Vec<Option<Couple>>
+    looks: Vec<Looks>
+}
+
+/// What the poller looks for at the two ends of a couple.
+@derive(Copy)
+priv struct Looks { outer: std.sys.Interest, inner: std.sys.Interest }
+
+priv const WAKE: std.sys.Token = std.sys.Token { raw: 0xffff_ffff }
+
+priv fn carrier_open(d: Door) -> Carrier needs { std.sys.Clock, std.sys.Random, std.sys.Poll, std.sys.Net, std.sys.Unix } fails { std.sys.IoError, Trouble } {
+    let odd = Trouble.Refused { text: "the way inside can't be built" }
+    let made = std.sys.Clock.wall()
+    let authority = new_authority("Inside")?
+    let identity = authority.issue([INSIDE])?
+    let identities: Vec<tls.ServerIdentity> = Vec.new_linear()
+    identities.push(move identity)
+    let server = tls.TlsServer.from_config(tls.ServerConfig { identities: move identities, fallback: .Some(0), alpn: [] }) catch { _ => fail odd }
+    let roots = tls.TrustStore.from_pem(authority.pem) catch {
+        _ => {
+            tls.TlsServer.close(move server)
+            fail odd
+        }
+    }
+    let poll = std.sys.Poll.open() catch {
+        e => {
+            tls.TlsServer.close(move server)
+            fail e
+        }
+    }
+    let waker = std.sys.Poller.waker(mut poll, WAKE) catch {
+        e => {
+            tls.TlsServer.close(move server)
+            std.sys.Poll.close(mut poll) ?? ()
+            fail e
+        }
+    }
+    let before = d.bridge.with { mut b =>
+        let old = Bridge { waker: .Some(move waker), server: .Some(move server), roots, made, fresh: Vec.new_linear() }
+        std.mem.swap(mut b, mut old)
+        move old
+    }
+    bridge_end(move before, std.sync.Channel.new(1))
+    fill_pairs(d)
+    Carrier { poll: move poll, couples: Vec.new_linear(), looks: [] }
+}
+
+/// Ends the carrying, and closes everything that belongs to it.
+priv fn carrier_close(d: Door, move c: Carrier) needs { std.sys.Net, std.sys.Poll } {
+    let Carrier { poll, couples, .. } = move c
+    let before = d.bridge.with { mut b =>
+        let old = bridge_new()
+        std.mem.swap(mut b, mut old)
+        move old
+    }
+    let fresh = std.mem.replace(mut before.fresh, Vec.new_linear())
+    for one in move fresh { couple_close(move one) }
+    bridge_end(move before, std.sync.Channel.new(1))
+    while true {
+        match move d.pairs.try_recv() {
+            .Ok(p) => {
+                let Pair { ours, program } = move p
+                std.sys.Net.close_quiet(move ours)
+                std.sys.Net.close_quiet(move program)
+            }
+            .Err(_) => break
+        }
+    }
+    for one in move couples { if move one is .Some(couple) { couple_close(move couple) } }
+    std.sys.Poll.close(mut poll) ?? ()
+}
+
+priv fn fill_pairs(d: Door) needs { std.sys.Net, std.sys.Unix } {
+    while d.pairs.len() < PAIRS {
+        // Without more files, those clients have to wait until others are closed.
+        let (ours, program) = std.sys.Unix.pair_nonblocking() catch { _ => return }
+        if move d.pairs.try_send(Pair { ours: move ours, program: move program }) is .Err(.Full { item } | .Closed { item }) {
+            let Pair { ours: a, program: b } = move item
+            std.sys.Net.close_quiet(move a)
+            std.sys.Net.close_quiet(move b)
+            return
+        }
+    }
+}
+
+/// Carries bytes until `until`, a time of `Clock.now()`. It sleeps while nothing comes.
+priv fn carrier_run(d: Door, mut c: Carrier, until: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Unix } {
+    let events: Vec<std.sys.PollEvent> = []
+    while std.sys.Clock.now() < until && !std.tasks.scope_cancelled() {
+        // Those who leave get a limited time.
+        let next = until
+        for one in c.couples { if one is .Some(couple) && couple.end is .Some(t) { next = std.num.min<u64>(next, t) } }
+        if (try http.poll.wait_until(mut c.poll, mut events, .Some(next))) is .Err(_) {
+            std.sys.Clock.sleep(std.time.Duration { ns: 1_000_000_000 })
+            return
+        }
+        for e in events {
+            if e.token == WAKE { continue }
+            look_at(mut c, e.token.raw / 2)
+        }
+        events.clear()
+        let fresh = d.bridge.with { mut b => std.mem.replace(mut b.fresh, Vec.new_linear()) }
+        for one in move fresh { look_at_new(mut c, move one) }
+        fill_pairs(d)
+        let now = std.sys.Clock.now()
+        for i in 0..c.couples.len() {
+            let late = c.couples[i] is .Some(couple) && couple.end is .Some(t) && now >= t
+            if late { look_at(mut c, i) }
+        }
+    }
+}
+
+priv fn look_at_new(mut c: Carrier, move couple: Couple) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let nothing = Looks { outer: std.sys.Interest.empty(), inner: std.sys.Interest.empty() }
+    let i: u64 = 0
+    while i < c.couples.len() && c.couples[i] is .Some(_) { i += 1 }
+    if i == c.couples.len() {
+        c.couples.push(.None)
+        c.looks.push(nothing)
+    }
+    c.looks[i] = nothing
+    let before = std.mem.replace(mut c.couples[i], .Some(move couple))
+    if move before is .Some(old) { couple_close(move old) }
+    look_at(mut c, i)
+}
+
+/// Does for a couple what can be done now, and tells the poller what comes next.
+priv fn look_at(mut c: Carrier, i: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if i >= c.couples.len() { return }
+    match move std.mem.replace(mut c.couples[i], .None) {
+        .None => {}
+        .Some(couple) => {
+            if couple_step(mut couple) is .Over { return couple_close(move couple) }
+            let leaving = couple.end is .Some(_)
+            let outer = wanted(couple.outer, couple.up, couple.up_over, leaving, couple.outer_left)
+            let inner = wanted(couple.inner, couple.down, couple.down_over, leaving, couple.inner_left)
+            let known = (try watch(mut c.poll, couple.outer.fd(), std.sys.Token { raw: 2 * i }, mut c.looks[i].outer, outer)) is .Ok(_)
+                && (try watch(mut c.poll, couple.inner.fd(), std.sys.Token { raw: 2 * i + 1 }, mut c.looks[i].inner, inner)) is .Ok(_)
+            if !known { return couple_close(move couple) }
+            let nothing = std.mem.replace(mut c.couples[i], .Some(move couple))
+            if move nothing is .Some(old) { couple_close(move old) }
+        }
+    }
+}

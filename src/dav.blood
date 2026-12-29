@@ -72,7 +72,7 @@ priv fn of_files(t: venacava.files.Trouble) -> No {
 /// Whoever makes a request, and what it is about.
 priv struct Call { user: str, home: venacava.files.Home, place: venacava.paths.Place }
 
-pub fn serve(a: venacava.app.App, mut c: venacava.wire.Conn, r: venacava.wire.Request) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { venacava.wire.Hangup } {
+pub fn serve(a: venacava.app.App, mut c: venacava.wire.Conn, r: venacava.wire.Request) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.os.Libc } fails { venacava.wire.Hangup } {
     if r.method == "OPTIONS" {
         let h = venacava.wire.Headers.new()
         h.set("DAV", "1, 2")
@@ -119,7 +119,7 @@ priv fn place_at(path: str) -> venacava.paths.Place fails { No } {
     venacava.paths.Place.from_url(path["/dav/".len()..]) ?? fail No { status: 400 }
 }
 
-priv fn handle(a: venacava.app.App, mut c: venacava.wire.Conn, r: venacava.wire.Request) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { venacava.wire.Hangup, No } {
+priv fn handle(a: venacava.app.App, mut c: venacava.wire.Conn, r: venacava.wire.Request) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.os.Libc } fails { venacava.wire.Hangup, No } {
     let user = enter(a, r)?
     if r.path.starts_with("/sync/") { return venacava.sync_tree.answer(a, mut c, r, user)? }
     let call = Call { home: a.store.home(user), user, place: place_at(r.path)? }
@@ -186,7 +186,7 @@ priv fn throw_away(home: venacava.files.Home, place: venacava.paths.Place) needs
 }
 
 /// Receives a file.
-priv fn put(a: venacava.app.App, mut c: venacava.wire.Conn, r: venacava.wire.Request, call: Call) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { venacava.wire.Hangup, No } {
+priv fn put(a: venacava.app.App, mut c: venacava.wire.Conn, r: venacava.wire.Request, call: Call) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.os.Libc } fails { venacava.wire.Hangup, No } {
     // A part of a file would take the place of the whole.
     if r.header("Content-Range").is_some() { fail No { status: 400 } }
     has_parent(call.home, call.place)?
@@ -655,7 +655,7 @@ priv fn lasting(r: venacava.wire.Request) -> u64 {
     LONGEST_LOCK
 }
 
-priv fn lock(a: venacava.app.App, mut c: venacava.wire.Conn, r: venacava.wire.Request, call: Call) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { venacava.wire.Hangup, No } {
+priv fn lock(a: venacava.app.App, mut c: venacava.wire.Conn, r: venacava.wire.Request, call: Call) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.os.Libc } fails { venacava.wire.Hangup, No } {
     if call.place.is_top() { fail No { status: 403 } }
     let data = body(mut c, MOST_XML)?
     let until = std.sys.Clock.now() + lasting(r) * SECOND

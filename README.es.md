@@ -43,7 +43,7 @@ Medido en Linux de 64 bits:
 
 | | |
 |---|---|
-| El programa | Un archivo de unos 4,6 MB, sin nada que instalar y sin base de datos |
+| El programa | Un archivo de unos 4,9 MB, sin nada que instalar y sin base de datos |
 | Memoria cuando nadie la usa | 6 MB |
 | Memoria en uso | Unos 25 MB, y hasta 50 MB un momento mientras alguien entra |
 | Procesador cuando nadie la usa | Prácticamente nada |
@@ -135,6 +135,8 @@ se puede retirar ahí cuando quieras. Si el servidor usa `--https home`, copia s
 
 - Si un archivo cambió en los dos lados, se quedan las dos versiones. La de este ordenador pasa a llamarse
   `report (conflict, laptop, 2026-12-29).txt`.
+- Si un programa sigue con un archivo abierto cuando llega una versión más nueva, lo que escriba en la
+  antigua se guarda igual. En el propio ordenador del servidor va a la papelera.
 - Lo que borras aquí va a la papelera del servidor. Lo que se borró allí se queda aquí 30 días, en
   `~/.local/state/venacava`.
 - Si falta la carpeta, o ha desaparecido la mayoría de los archivos en un lado, se para y no borra nada. Casi
@@ -169,13 +171,23 @@ Abre Vena Cava por su nombre o por la dirección que sale al arrancar. Con un ce
 ./venacava --https cloud.example.com --cert chain.pem --key key.pem
 ```
 
-Esto viene de [MitralS](https://github.com/anartz/MitralS), una biblioteca aparte. Todavía no consigue sola
-los certificados de Let's Encrypt.
+O deja que lo consiga de Let's Encrypt y lo renueve ella sola:
+
+```sh
+./venacava --port 443 --https cloud.example.com --email you@example.com
+```
+
+El nombre tiene que llevar a tu casa, y el puerto 443 del router a este. Hasta que llegue el certificado, los
+navegadores avisan de uno provisional, y en los ajustes se ve cómo va. Con `--email` aceptas las condiciones
+de Let's Encrypt. De momento solo se ha probado con su servidor de pruebas, Pebble.
+
+Los navegadores antiguos entran con TLS 1.2, y quien escribe `http://` acaba en `https://`. Todo esto viene de
+[MitralS](https://github.com/anartz/MitralS), una biblioteca aparte.
 
 ## Desde fuera de casa
 
-De momento no abras el puerto a internet: nadie ha auditado el cifrado de la biblioteca de Blood. Pon una de
-estas dos cosas delante de Vena Cava:
+De momento no abras el puerto a internet, ni siquiera con un certificado de Let's Encrypt: nadie ha auditado
+el cifrado de la biblioteca de Blood ni el de MitralS. Pon una de estas dos cosas delante de Vena Cava:
 
 - **Tailscale:** `tailscale serve --bg 8400` te da una dirección con HTTPS a la que solo llegan tus
   dispositivos.
@@ -188,7 +200,7 @@ con HTTPS, también en casa.
 
 - Es la versión 0.1, y el propio Blood está todavía en pruebas. Guarda otra copia de tus archivos en otro
   sitio.
-- Nadie ha auditado su seguridad, ni la criptografía de la biblioteca de Blood.
+- Nadie ha auditado su seguridad, ni la criptografía de la biblioteca de Blood y de MitralS.
 - No tiene documentos de oficina, como sí tiene Nextcloud, ni aplicaciones propias para el móvil.
 - El sincronizador es nuevo. Se ha parado a la fuerza cientos de veces mientras cambiaban archivos en los dos
   lados y no perdió nada, pero nunca se ha usado con una conexión lenta ni durante días. Solo va en Linux.

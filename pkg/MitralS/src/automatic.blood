@@ -1,0 +1,507 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 anartz
+/// Certificates from a public authority, without anybody's help (ACME, RFC 8555). The authority
+/// wants to see that a name leads here before it vouches for it: with a certificate made just
+/// for that, at the port for HTTPS (`tls-alpn-01`, RFC 8737), or with a text at the port for HTTP
+/// (`http-01`). `Door.keep` does all of this; until it is done, the door has a certificate of its
+/// own that no browser trusts.
+namespace MitralS
+
+priv const LETS_ENCRYPT: str = "https://acme-v02.api.letsencrypt.org/directory"
+priv const BY_TLS: str = "tls-alpn-01"
+priv const BY_HTTP: str = "http-01"
+
+/// Between two attempts there is never less than an hour, and after failures more and more.
+priv const PAUSE_MIN: i64 = 3_600_000_000_000
+priv const PAUSE_MAX: i64 = 24 * 3_600_000_000_000
+/// How long the authority may take for one step.
+priv const STEP_TIME: u64 = 180_000_000_000
+priv const ANSWER_MAX: u64 = 262_144
+
+/// Names that only mean something at home. No public authority vouches for them.
+priv const ONLY_AT_HOME: [str; 9] = ["localhost", "local", "lan", "home", "internal", "intranet", "arpa", "test", "invalid"]
+
+/// Whether a public authority could vouch for that name.
+priv fn is_public_name(name: str) -> bool {
+    if is_address(name) || !name.contains(".") { return false }
+    let low = std.text.ascii_lower_str(name)
+    let parts = low.split(".")
+    for other in ONLY_AT_HOME { if parts[parts.len() - 1] == other { return false } }
+    (try tls.ServerName.parse(name)) is .Ok(.Dns { .. })
+}
+
+priv fn directory_or_default(directory: str) -> str { if directory.is_empty() { LETS_ENCRYPT } else { directory.clone() } }
+
+/// What the authority answered, and what is needed to ask it something.
+priv struct Office {
+    pool: http.Pool
+    roots: tls.TrustStore
+    /// Whether it may be at an address at home. That is only for authorities that somebody chose.
+    near: bool
+    /// The key of the account, which is all that proves who asks.
+    key: [u8; 32]
+    account: str
+    nonce: str
+    new_nonce: str
+    new_account: str
+    new_order: str
+    /// How many seconds the authority wants to be left alone, if it said so.
+    patience: i64
+}
+
+priv fn office_close(move o: Office) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let Office { pool, key, .. } = move o
+    std.crypto.Wipe.wipe_in_place(mut key)
+    pool.close()
+}
+
+priv fn url_text(data: [u8]) -> str { std.enc.base64_str(data, .UrlNoPad) }
+
+priv fn quoted(text: str) -> str { std.json.encode(text) }
+
+/// The value of a header, or an empty text.
+priv fn header_of(r: http.FetchReply, name: str) -> str {
+    for line in r.headers.split("\n") {
+        let cut = line.find(":") ?? continue
+        if std.text.ascii_lower_str(line[..cut].trim()) == name { return line[cut + 1..].trim().clone() }
+    }
+    ""
+}
+
+/// The public half of the account's key, as the authority wants it. The order of the fields is
+/// given by RFC 7638, as its digest names the account.
+priv fn public_words(key: [u8; 32]) -> str {
+    let point = public_point(key)
+    "{\"crv\":\"P-256\",\"kty\":\"EC\",\"x\":\"${url_text(point[1..33])}\",\"y\":\"${url_text(point[33..65])}\"}"
+}
+
+/// A signature the way JWS has it: two numbers of 32 bytes each, instead of DER.
+priv fn raw_signature(der: [u8]) -> [u8; 64] fails { Trouble } {
+    let out: [u8; 64] = [0; 64]
+    try {
+        let top = tls.DerReader.new(der)
+        let pair = top.enter(top.expect(der, DER_SEQUENCE)?)?
+        for half in 0..2 {
+            let number = span_of(der, tls.der_uint(der, pair.expect(der, DER_INTEGER)?)?)
+            if number.len > 32 { fail Trouble.Refused { text: "a signature is too long" } }
+            for i in 0..number.len { out[half * 32 + 32 - number.len + i] = number[i] }
+        }
+    } catch {
+        tls.BadDer { .. } => fail Trouble.Refused { text: "a signature can't be read" }
+        e => fail e
+    }
+    out
+}
+
+/// What the authority said, without anything that could upset a log or a page.
+priv fn said(r: http.FetchReply) -> str {
+    let text = std.text.from_utf8_lossy(r.body)
+    let c = std.json.Cursor.new(text)
+    let detail = c.str_or("detail", "") ?? ""
+    // With several names, only the parts tell what is wrong.
+    if (c.opt_field("subproblems") ?? .None) is .Some(list) {
+        let parts = list
+        while (parts.next_elem() ?? .None) is .Some(part) {
+            let more = part.str_or("detail", "") ?? ""
+            if !more.is_empty() { detail = "$detail; $more" }
+        }
+    }
+    if detail.is_empty() { detail = "status ${r.status}" }
+    plain_words(detail)
+}
+
+priv fn plain_words(text: str) -> str {
+    let out = ""
+    for i in 0..std.num.min<u64>(text.len(), 500) {
+        let b = text.byte(i)
+        if b >= ' ' && b < 0x7f { out.push_byte(b) } else { out.push_byte(' ') }
+    }
+    out
+}
+
+priv fn Office.fetch(mut o: Office, url: str, method: http.Method, body: str) -> http.FetchReply
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, http.HostLookup } fails { Trouble } {
+    let request = http.FetchRequest {
+        url: url.clone()
+        method
+        headers: if body.is_empty() { "User-Agent: MitralS\r\n" } else { "User-Agent: MitralS\r\nContent-Type: application/jose+json\r\n" }
+        body: if body.is_empty() { .Empty } else { .Text { value: body.clone() } }
+        max_bytes: ANSWER_MAX
+        timeout_ms: 30_000
+        max_redirects: 0
+        allow_private_ips: o.near
+    }
+    let reply = o.pool.send(request, o.roots) catch { e => fail Trouble.Refused { text: "the authority can't be reached: ${plain_words("$e")}" } }
+    let nonce = header_of(reply, "replay-nonce")
+    if !nonce.is_empty() { o.nonce = nonce }
+    o.patience = patience_in(header_of(reply, "retry-after"))
+    reply
+}
+
+/// The seconds to wait that a header asks for, a week at most.
+priv fn patience_in(text: str) -> i64 { std.num.min<u64>(http.parse_retry_after_secs(text) ?? 0, 604_800).to_i64() }
+
+/// Sends something that is signed with the key of the account. An empty `payload` only asks.
+priv fn Office.post(mut o: Office, url: str, payload: str) -> http.FetchReply
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, http.HostLookup } fails { Trouble } {
+    let tries: u64 = 0
+    while true {
+        if o.nonce.is_empty() {
+            let place = o.new_nonce.clone()
+            let _ = o.fetch(place, .Head, "")?
+            if o.nonce.is_empty() { fail Trouble.Refused { text: "the authority gives no nonce" } }
+        }
+        let nonce = std.mem.replace(mut o.nonce, "")
+        let who = if o.account.is_empty() { "\"jwk\":${public_words(o.key)}" } else { "\"kid\":${quoted(o.account)}" }
+        let head = url_text("{\"alg\":\"ES256\",$who,\"nonce\":${quoted(nonce)},\"url\":${quoted(url)}}")
+        let words = url_text(payload)
+        let signature = raw_signature(tls.ecdsa_p256_sign(o.key, sha256("$head.$words")))?
+        let reply = o.fetch(url, .Post, "{\"protected\":\"$head\",\"payload\":\"$words\",\"signature\":\"${url_text(signature)}\"}")?
+        if reply.status < 400 { return reply }
+        let kind = std.json.Cursor.new(reply.body).str_or("type", "") ?? ""
+        tries += 1
+        // A nonce may get old. The answer brings a new one.
+        if !(kind.ends_with(":badNonce") && tries < 5) { fail Trouble.Refused { text: "the authority refused: ${said(reply)}" } }
+    }
+    fail Trouble.Refused { text: "the authority takes no nonce" }
+}
+
+priv fn text_in(c: std.json.Cursor, name: str) -> str fails { Trouble } {
+    let field = c.field(name) catch { _ => fail Trouble.Refused { text: "the authority's answer has no “$name”" } }
+    field.as_str() catch { _ => fail Trouble.Refused { text: "the authority's “$name” is no text" } }
+}
+
+/// Gets to know the authority, and shows it the account's key. It makes an account if there is none.
+priv fn office_open(directory: str, contact: str, roots: str, key: [u8; 32]) -> Office
+    needs { std.sys.Fs, std.sys.TlsRoots, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, http.HostLookup } fails { Trouble } {
+    let trusted = if roots.is_empty() {
+        tls.TrustStore.system() catch { _ => fail Trouble.Refused { text: "this system has no list of authorities to trust" } }
+    } else {
+        let pem = std.sys.Fs.read(roots) catch { e => fail Trouble.Disk { error: e } }
+        tls.TrustStore.from_pem(pem) catch { _ => fail Trouble.Damaged { path: roots.clone() } }
+    }
+    let o = Office { pool: http.Pool.new(1, 30_000), roots: trusted, near: !directory.is_empty(), key, account: "", nonce: "", new_nonce: "", new_account: "", new_order: "", patience: 0 }
+    match move (try introduce(mut o, directory_or_default(directory), contact)) {
+        .Ok(_) => o
+        .Err(e) => {
+            office_close(move o)
+            fail e
+        }
+    }
+}
+
+priv fn introduce(mut o: Office, directory: str, contact: str)
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, http.HostLookup } fails { Trouble } {
+    let reply = o.fetch(directory, .Get, "")?
+    if reply.status != 200 { fail Trouble.Refused { text: "the authority refused: ${said(reply)}" } }
+    let list = std.json.Cursor.new(reply.body)
+    o.new_nonce = text_in(list, "newNonce")?
+    o.new_account = text_in(list, "newAccount")?
+    o.new_order = text_in(list, "newOrder")?
+    let whom = if contact.is_empty() { "" } else { ",\"contact\":[${quoted("mailto:$contact")}]" }
+    let place = o.new_account.clone()
+    let got = o.post(place, "{\"termsOfServiceAgreed\":true$whom}")?
+    let account = header_of(got, "location")
+    if account.is_empty() { fail Trouble.Refused { text: "the authority gives no account" } }
+    o.account = account
+}
+
+/// Lets some time pass before the next question: what the authority asked for, or more each time.
+priv fn Office.rest(o: Office, round: i64) needs { std.sys.Clock } {
+    let seconds = if o.patience > 0 { std.num.min<i64>(o.patience, 60) } else { std.num.min<i64>(1 + round, 10) }
+    std.sys.Clock.sleep(std.time.Duration { ns: seconds * 1_000_000_000 })
+}
+
+/// Asks for something until its status is none of `busy`.
+priv fn Office.settled(mut o: Office, url: str, busy: Vec<str>) -> http.FetchReply
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, http.HostLookup } fails { Trouble } {
+    let end = std.sys.Clock.now() + STEP_TIME
+    let round: i64 = 0
+    while true {
+        let reply = o.post(url, "")?
+        let status = text_in(std.json.Cursor.new(reply.body), "status")?
+        if !busy.contains(status) { return reply }
+        if std.sys.Clock.now() > end { fail Trouble.Refused { text: "the authority takes too long" } }
+        o.rest(round)
+        round += 1
+    }
+    fail Trouble.Refused { text: "the authority takes too long" }
+}
+
+/// What an attempt gives: the certificate with all that vouch for it, and its key.
+priv struct Gain { chain: str, key: [u8; 32] }
+
+/// Shows the authority one name, in the way called `kind`.
+priv fn Door.prove(d: Door, mut o: Office, place: str, kind: str)
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, http.HostLookup } fails { Trouble } {
+    let reply = o.post(place, "")?
+    let c = std.json.Cursor.new(reply.body)
+    // The authority remembers for a while that it has seen a name.
+    if text_in(c, "status")? == "valid" { return }
+    let odd = Trouble.Refused { text: "the authority's answer makes no sense" }
+    let name = text_in(c.field("identifier") catch { _ => fail odd }, "value")?
+    let ways = c.field("challenges") catch { _ => fail odd }
+    while (ways.next_elem() ?? .None) is .Some(way) {
+        if text_in(way, "type")? != kind { continue }
+        let token = text_in(way, "token")?
+        for i in 0..token.len() {
+            let b = token.byte(i)
+            if !std.text.is_ascii_alnum(b) && b != '-' && b != '_' { fail odd }
+        }
+        let proof = "$token.${url_text(sha256(public_words(o.key)))}"
+        let key = new_scalar()?
+        let now = std.sys.Clock.wall().ns
+        let validity = tls.CertValidity { not_before: std.time.Timestamp { ns: now - DAY }, not_after: std.time.Timestamp { ns: now + 7 * DAY } }
+        let der = write_challenge(name, sha256(proof), validity, key, new_serial()?)?
+        let secret = tls.ServerKey.p256(key) catch { e => fail Trouble.Refused { text: "$e" } }
+        let trial = Trial { name: std.text.ascii_lower_str(name), token, proof, paper: Paper { chain: [der], key: secret } }
+        d.trials.with { mut all => all.push(move trial) }
+        let _ = o.post(text_in(way, "url")?, "{}")?
+        let after = o.settled(place, ["pending", "processing"])?
+        let end = std.json.Cursor.new(after.body)
+        if text_in(end, "status")? == "valid" { return }
+        fail Trouble.Refused { text: "the authority doesn't get through to $name: ${why(end, kind)}" }
+    }
+    fail Trouble.Refused { text: "the authority doesn't check $name with $kind" }
+}
+
+/// What went wrong with a check.
+priv fn why(c: std.json.Cursor, kind: str) -> str {
+    let ways = c.field("challenges") catch { _ => return "no reason given" }
+    while (ways.next_elem() ?? .None) is .Some(way) {
+        if (way.str_or("type", "") ?? "") != kind { continue }
+        if (way.opt_field("error") ?? .None) is .Some(e) { return plain_words(e.str_or("detail", "") ?? "") }
+    }
+    "no reason given"
+}
+
+priv fn Door.forget_trials(d: Door) {
+    let old = d.trials.with { mut all => std.mem.replace(mut all, Vec.new_linear()) }
+    for t in move old { end_trial(move t) }
+}
+
+/// Everything from the order to the certificate.
+priv fn Door.order(d: Door, mut o: Office, kind: str) -> Gain
+    needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, http.HostLookup } fails { Trouble } {
+    if d.take_up(mut o)? is .Some(g) { return g }
+    let wanted: Vec<str> = []
+    for name in d.settings.names { wanted.push("{\"type\":\"dns\",\"value\":${quoted(name)}}") }
+    let place = o.new_order.clone()
+    let reply = o.post(place, "{\"identifiers\":[${std.text.join(wanted, ",")}]}")?
+    let order = header_of(reply, "location")
+    if order.is_empty() { fail Trouble.Refused { text: "the authority doesn't say where the order is" } }
+    let c = std.json.Cursor.new(reply.body)
+    let places = c.field("authorizations") catch { _ => fail Trouble.Refused { text: "the authority doesn't say what to prove" } }
+    while (places.next_elem() ?? .None) is .Some(one) {
+        let where_to = one.as_str() catch { _ => continue }
+        d.prove(mut o, where_to, kind)?
+    }
+    let ready = o.settled(order, ["pending"])?
+    let state = std.json.Cursor.new(ready.body)
+    let key = new_scalar()?
+    // If the program ends before the certificate is here, it goes on with these.
+    d.save("order.pem", "$order\n${key_text(key)?}")?
+    let request = write_request(d.settings.names, key)?
+    let _ = o.post(text_in(state, "finalize")?, "{\"csr\":\"${url_text(request)}\"}")?
+    let done = o.settled(order, ["processing", "ready"])?
+    d.collect(mut o, std.json.Cursor.new(done.body), key)?
+}
+
+/// Goes on with an order from before the program ended, if there is one that can be used.
+priv fn Door.take_up(d: Door, mut o: Office) -> Option<Gain>
+    needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, http.HostLookup } fails { Trouble } {
+    let path = "${d.settings.dir}/order.pem"
+    let text = std.sys.Fs.read_text(path) catch { _ => return .None }
+    // It is tried only once.
+    std.sys.Fs.remove(path) ?? ()
+    let cut = text.find("\n") ?? return .None
+    let key = key_from(text[cut + 1..]) ?? return .None
+    let reply = o.settled(text[..cut].clone(), ["processing"]) catch { _ => return .None }
+    let c = std.json.Cursor.new(reply.body)
+    if (c.str_or("status", "") ?? "") != "valid" { return .None }
+    let gain = d.collect(mut o, c, key) catch { _ => return .None }
+    .Some(gain)
+}
+
+priv fn Door.collect(d: Door, mut o: Office, c: std.json.Cursor, key: [u8; 32]) -> Gain
+    needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, http.HostLookup } fails { Trouble } {
+    if text_in(c, "status")? != "valid" { fail Trouble.Refused { text: "the authority doesn't give the certificate" } }
+    let reply = o.post(text_in(c, "certificate")?, "")?
+    let chain = std.text.from_utf8(reply.body) catch { _ => fail Trouble.Refused { text: "the authority's certificate can't be read" } }
+    Gain { chain, key }
+}
+
+/// Tries to get a certificate, and answers with what is to be used from now on.
+priv fn attempt(d: Door, directory: str, contact: str) -> Batch
+    needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Dns, std.sys.TlsRoots } fails { Trouble } {
+    // Written down first, so that a program that falls over and starts again doesn't ask all the time.
+    let past = past_attempts(d, directory)
+    let failures = past.failures + 1
+    d.note_attempt(directory, failures, pause_after(failures))?
+    provide { http.DnsLookup } {
+        let key = d.account_key(directory)?
+        let o = office_open(directory, contact, d.settings.roots, key)?
+        let got = try d.order(mut o, BY_TLS)
+        if got is .Err(_) && d.settings.port_80 {
+            d.forget_trials()
+            let first = match move got { .Err(e) => e.text(), .Ok(_) => "" }
+            got = match move (try d.order(mut o, BY_HTTP)) {
+                .Ok(g) => .Ok(g)
+                .Err(e) => .Err(Trouble.Refused { text: "$first; at port 80: ${e.text()}" })
+            }
+        }
+        d.forget_trials()
+        let patience = o.patience
+        office_close(move o)
+        match move got {
+            .Ok(gain) => {
+                let text = "$PLACE${directory_or_default(directory)}\n${key_text(gain.key)?}${gain.chain}"
+                let batch = read_batch(d.settings, text, directory, "the authority's certificate")?
+                d.save("certificate.pem", text) catch {
+                    e => {
+                        batch_wipe(move batch)
+                        fail e
+                    }
+                }
+                std.sys.Fs.remove("${d.settings.dir}/order.pem") ?? ()
+                // It is there already, so nothing can go wrong any more.
+                d.note_attempt(directory, 0, PAUSE_MIN) ?? ()
+                batch
+            }
+            .Err(e) => {
+                let more = patience * 1_000_000_000
+                if more > pause_after(failures) { d.note_attempt(directory, failures, more)? }
+                fail e
+            }
+        }
+    }
+}
+
+priv fn batch_wipe(move b: Batch) {
+    let Batch { identity, .. } = move b
+    identity.wipe()
+}
+
+/// How a file with a certificate begins: whose it is.
+priv const PLACE: str = "Directory: "
+
+priv fn key_text(key: [u8; 32]) -> str fails { Trouble } {
+    let pem = tls.p256_pkcs8_pem(key) catch { e => fail refused(e) }
+    std.text.from_utf8(pem) catch { _ => fail Trouble.Refused { text: "a key can't be written" } }
+}
+
+/// The number in a key that was written with `key_text`.
+priv fn key_from(pem: str) -> Option<[u8; 32]> {
+    let key = tls.ServerKey.from_pem(pem) catch { _ => return .None }
+    if !(key.kind() is .P256) {
+        key.wipe()
+        return .None
+    }
+    let secret = key.into_p256_secret() catch { _ => return .None }
+    let out = secret.expose()
+    secret.wipe()
+    .Some(out)
+}
+
+/// Makes something usable of what is in a file: whose it is, the key, and the certificates.
+priv fn read_batch(s: Settings, text: str, directory: str, path: str) -> Batch needs { std.sys.Clock } fails { Trouble } {
+    let damaged = Trouble.Damaged { path: path.clone() }
+    let cut = text.find("\n") ?? fail damaged
+    if text[..cut] != "$PLACE${directory_or_default(directory)}" { fail damaged }
+    let from = text.find("-----BEGIN CERTIFICATE-----") ?? fail damaged
+    let pem = text[from..]
+    let chain = tls.cfg_chain_pem(pem) catch { _ => fail damaged }
+    let first = tls.Cert.parse(chain[0]) catch { _ => fail damaged }
+    let until = std.time.Timestamp { ns: first.not_after * 1_000_000_000 }
+    if until.ns <= std.sys.Clock.wall().ns { fail Trouble.Refused { text: "$path ended at ${time_text(until.ns)}, by the clock of this computer" } }
+    for name in s.names { if !covers(chain[0], first, name) { fail damaged } }
+    let identity = tls.ServerIdentity.from_pem(pem, text[cut + 1..from], dns_names(s.names)) catch { e => fail Trouble.Refused { text: "$e" } }
+    Batch { identity, until, authority: .None, made: std.time.Timestamp { ns: first.not_before * 1_000_000_000 } }
+}
+
+/// Whether a certificate is for that name.
+priv fn covers(der: [u8], c: tls.Cert, name: str) -> bool {
+    let san = c.san ?? return false
+    let r = tls.DerReader.new(der).over(san) catch { _ => return false }
+    while !r.done() {
+        let item = r.next(der) catch { _ => return false }
+        if item.tag == NAME_DNS && tls.dns_name_matches(span_of(der, item.body), std.text.ascii_lower_str(name)) { return true }
+    }
+    false
+}
+
+priv fn Door.save(d: Door, name: str, text: str) needs { std.sys.Fs } fails { Trouble } { save_in(d.settings.dir, name, text)? }
+
+priv fn save_in(dir: str, name: str, text: str) needs { std.sys.Fs } fails { Trouble } {
+    make_place(dir)?
+    write_secret("$dir/$name", text)?
+}
+
+/// The key of the account with this authority. It is made once and kept.
+priv fn Door.account_key(d: Door, directory: str) -> [u8; 32] needs { std.sys.Fs, std.sys.Random } fails { Trouble } {
+    // Each authority gets a key of its own, so that a trial with another one harms nothing.
+    let mark = std.enc.hex_str(sha256(directory_or_default(directory))[0..6])
+    let name = "account-$mark.pem"
+    let path = "${d.settings.dir}/$name"
+    if std.sys.Fs.exists(path) catch { e => fail Trouble.Disk { error: e } } {
+        let text = std.sys.Fs.read_text(path) catch { _ => fail Trouble.Damaged { path } }
+        return key_from(text) ?? fail Trouble.Damaged { path }
+    }
+    let key = new_scalar()?
+    d.save(name, key_text(key)?)?
+    key
+}
+
+/// How it went before: how many failures there were in a row, and until when to wait.
+priv struct Past { failures: i64, until: i64 }
+
+priv fn Door.whom(d: Door, directory: str) -> str { "${directory_or_default(directory)} ${std.text.join(d.settings.names, " ")}" }
+
+priv fn past_attempts(d: Door, directory: str) -> Past needs { std.sys.Fs, std.sys.Clock } {
+    let none = Past { failures: 0, until: 0 }
+    let text = std.sys.Fs.read_text("${d.settings.dir}/attempt") catch { _ => return none }
+    let lines = text.split("\n")
+    // Other names or another authority are a new beginning.
+    if lines.len() < 3 || lines[2] != d.whom(directory) { return none }
+    let failures = std.num.parse_i64(lines[0]) ?? return none
+    let until = std.num.parse_i64(lines[1]) ?? return none
+    // A clock that was wrong must not stop this for years.
+    if failures < 0 || until > std.sys.Clock.wall().ns + 8 * DAY { return none }
+    Past { failures, until }
+}
+
+priv fn Door.note_attempt(d: Door, directory: str, failures: i64, pause: i64) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Trouble } {
+    // Up to a quarter more, so that not all servers in the world ask at the same moment.
+    let raw = std.sys.Random.bytes(2) catch { _ => fail Trouble.NoRandom }
+    let more = pause / 4 / 65_536 * (raw[0].to_i64() * 256 + raw[1].to_i64())
+    d.save("attempt", "$failures\n${std.sys.Clock.wall().ns + pause + more}\n${d.whom(directory)}\n")?
+}
+
+/// How long to wait after that many failures in a row.
+priv fn pause_after(failures: i64) -> i64 {
+    let pause = PAUSE_MIN
+    let i: i64 = 1
+    while i < failures && pause < PAUSE_MAX {
+        pause = pause * 2
+        i += 1
+    }
+    std.num.min<i64>(pause, PAUSE_MAX)
+}
+
+/// A time for people.
+priv fn time_text(ns: i64) -> str {
+    let out = std.bytes.Bytes.new()
+    let when = std.time.utc(std.time.Timestamp { ns })
+    push_two_digits(mut out, when.date.year.to_u64() / 100)
+    push_two_digits(mut out, when.date.year.to_u64() % 100)
+    out.push_byte('-')
+    push_two_digits(mut out, when.date.month.to_u64())
+    out.push_byte('-')
+    push_two_digits(mut out, when.date.day.to_u64())
+    out.push_byte(' ')
+    push_two_digits(mut out, when.time.hour.to_u64())
+    out.push_byte(':')
+    push_two_digits(mut out, when.time.minute.to_u64())
+    out.push_str(" UTC")
+    out.into_str_lossy()
+}
