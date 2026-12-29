@@ -1,0 +1,21 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 anartz
+namespace venacava.zone
+
+test "summer and winter" {
+    // Central Europe in 2026: summer time from 29 March to 25 October, 01:00 UTC both times.
+    let z = Zone { changes: [
+        Change { from: std.i64.MIN, offset: 3600 },
+        Change { from: 1_774_746_000 * SECOND, offset: 7200 },
+        Change { from: 1_792_890_000 * SECOND, offset: 3600 },
+    ] }
+    assert z.offset(std.time.Timestamp { ns: 1_774_745_999 * SECOND }) == 3600
+    assert z.offset(std.time.Timestamp { ns: 1_774_746_000 * SECOND }) == 7200
+    assert z.offset(std.time.Timestamp { ns: 1_792_890_000 * SECOND }) == 3600
+    // Noon on 14 August and noon on 1 January, on the wall.
+    let summer = std.time.parse_rfc3339("2026-08-14T12:00:00Z")?
+    assert summer.ns - z.moment(summer).ns == 7200 * SECOND
+    let winter = std.time.parse_rfc3339("2026-01-01T12:00:00Z")?
+    assert winter.ns - z.moment(winter).ns == 3600 * SECOND
+    assert Zone.utc().moment(winter) == winter
+}

@@ -1,0 +1,180 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 anartz
+/// Where a file is among a user's files. Everything that comes from outside becomes a `Place`
+/// before it gets near the disk, and a `Place` can't lead out of the user's folder.
+namespace venacava.paths
+
+/// Names joined by `/`, without one at either end. The top is empty.
+@derive(Eq, Show)
+pub struct Place { priv text: str }
+
+/// The longest name that common file systems take, in bytes.
+pub const MAX_NAME: u64 = 255
+
+/// Whether a file may be called that. `\` is a separator on Windows, and nobody can type
+/// control characters or tell them apart.
+pub fn is_name(name: str) -> bool {
+    if name.is_empty() || name.len() > MAX_NAME || name == "." || name == ".." { return false }
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if b < 32 || b == 127 || b == '/' || b == '\\' { return false }
+    }
+    true
+}
+
+pub fn Place.top() -> Place { Place { text: "" } }
+
+/// Reads `a/b/c`. Slashes at the ends and double ones do no harm; `..` and the like do.
+pub fn Place.parse(text: str) -> Option<Place> {
+    let clean = ""
+    for part in text.split("/") {
+        if part.is_empty() { continue }
+        if !is_name(part) { return .None }
+        if !clean.is_empty() { clean.push("/") }
+        clean.push(part)
+    }
+    .Some(Place { text: clean })
+}
+
+/// Reads the path of an address, whose names are percent-encoded.
+pub fn Place.from_url(path: str) -> Option<Place> {
+    let clean = ""
+    for part in path.split("/") {
+        if part.is_empty() { continue }
+        let name = ""
+        std.enc.push_percent_decode(mut name, part) catch { std.Malformed { .. } => return .None }
+        if !is_name(name) { return .None }
+        if !clean.is_empty() { clean.push("/") }
+        clean.push(name)
+    }
+    .Some(Place { text: clean })
+}
+
+pub fn Place.text(p: Place) -> view str { p.text }
+pub fn Place.is_top(p: Place) -> bool { p.text.is_empty() }
+
+priv fn last_slash(s: str) -> Option<u64> {
+    let at = s.rfind("/") catch { std.NotFound {} => return .None }
+    .Some(at)
+}
+
+/// The last name of it. The top has none.
+pub fn Place.name(p: Place) -> str {
+    match last_slash(p.text) {
+        .Some(at) => p.text[at + 1..].clone()
+        .None => p.text.clone()
+    }
+}
+
+/// The folder that it is in. The top is in itself.
+pub fn Place.parent(p: Place) -> Place {
+    match last_slash(p.text) {
+        .Some(at) => Place { text: p.text[0..at].clone() }
+        .None => Place.top()
+    }
+}
+
+/// `name` in the folder `p`, if a file can be called that.
+pub fn Place.join(p: Place, name: str) -> Option<Place> {
+    if !is_name(name) { return .None }
+    .Some(if p.is_top() { Place { text: name.clone() } } else { Place { text: "${p.text}/$name" } })
+}
+
+/// Whether `p` is `folder`, or somewhere in it.
+pub fn Place.is_within(p: Place, folder: Place) -> bool {
+    folder.is_top() || p.text == folder.text
+        || (p.text.len() > folder.text.len() && p.text.starts_with(folder.text) && p.text.byte(folder.text.len()) == '/')
+}
+
+/// What of `p` comes after `folder`, which it is in.
+pub fn Place.below(p: Place, folder: Place) -> Option<Place> {
+    if !p.is_within(folder) { return .None }
+    if folder.is_top() { return .Some(p.clone()) }
+    if p.text.len() == folder.text.len() { return .Some(Place.top()) }
+    .Some(Place { text: p.text[folder.text.len() + 1..].clone() })
+}
+
+/// `p` as a place in `folder`.
+pub fn Place.under(p: Place, folder: Place) -> Place {
+    if folder.is_top() { return p.clone() }
+    if p.is_top() { return folder.clone() }
+    Place { text: "${folder.text}/${p.text}" }
+}
+
+/// The names from the top down.
+pub fn Place.names(p: Place) -> Vec<str> {
+    if p.is_top() { [] } else { p.text.split("/") }
+}
+
+/// The percent-encoded path, without a `/` in front.
+pub fn Place.url(p: Place) -> str {
+    let out = ""
+    for name in p.names() {
+        if !out.is_empty() { out.push("/") }
+        std.url.encode_component(mut out, name)
+    }
+    out
+}
+
+/// Where it is on the disk, if the files are in `root`.
+pub fn Place.on_disk(p: Place, root: str) -> str {
+    if p.is_top() { root.clone() } else { "$root/${p.text}" }
+}
+
+/// A name in two parts, so that a number can go between them: `photo` and `.jpg`.
+pub struct Split { pub stem: str, pub ending: str }
+
+pub fn split_name(name: str) -> Split {
+    let at = name.rfind(".") catch { std.NotFound {} => 0 }
+    if at == 0 || name.len() - at > 12 { return Split { stem: name.clone(), ending: "" } }
+    Split { stem: name[0..at].clone(), ending: name[at..].clone() }
+}
+
+/// The ending in lower case, without its dot.
+pub fn ending_of(name: str) -> str {
+    let ending = split_name(name).ending
+    let lower = ""
+    for i in 1..std.num.max(ending.len(), 1) {
+        let b = ending.byte(i)
+        if b >= 128 { return "" }
+        lower.push_byte(std.text.ascii_lower(b))
+    }
+    lower
+}
+
+/// `photo.jpg`, then `photo (2).jpg` and so on. A name that gets too long is cut in its middle.
+pub fn numbered(name: str, n: u64) -> str {
+    if n < 2 { return name.clone() }
+    let split = split_name(name)
+    let tail = " ($n)${split.ending}"
+    let room = MAX_NAME - tail.len()
+    let stem: view str = if split.stem.len() > room { split.stem[0..split.stem.floor_char_boundary(room)] } else { split.stem }
+    "$stem$tail"
+}
+
+/// Makes a name out of what a browser or a person gave, changing what can't be in one.
+pub fn tidy_name(raw: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..raw.len() {
+        let b = raw.byte(i)
+        out.push_byte(if b < 32 || b == 127 || b == '/' || b == '\\' { '_' } else { b })
+    }
+    let name = out.into_str_lossy().trim()
+    if name.len() > MAX_NAME {
+        let split = split_name(name)
+        let room = MAX_NAME - split.ending.len()
+        name = "${split.stem[0..split.stem.floor_char_boundary(room)]}${split.ending}"
+    }
+    if is_name(name) { name } else { "file" }
+}
+
+/// The place that an uploaded file gets in the folder it goes to. When a whole folder is
+/// uploaded, browsers send `folder/sub/file` as the file's name.
+pub fn from_upload(raw: str) -> Place {
+    let place = Place.top()
+    for part in raw.split("/") {
+        if part.is_empty() || part == "." || part == ".." { continue }
+        place = place.join(tidy_name(part)) ?? place
+    }
+    if place.is_top() { Place { text: "file" } } else { place }
+}

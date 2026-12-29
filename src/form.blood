@@ -1,0 +1,203 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 anartz
+/// What forms send. Small ones are read at once. Those with files (`multipart/form-data`) are
+/// taken apart while they arrive, so that a file goes straight to the disk.
+namespace venacava.form
+
+/// The fields of a form, in the order in which they were sent.
+pub struct Fields { priv all: Vec<(str, str)> }
+
+pub fn Fields.new() -> Fields { Fields { all: [] } }
+
+/// Reads `a=1&b=2`. What can't be read is left out.
+pub fn Fields.parse(text: str) -> Fields {
+    let out = Fields.new()
+    let at: u64 = 0
+    while true {
+        let p = std.url.next_param(text, mut at) ?? break
+        out.add(p.key, p.value)
+    }
+    out
+}
+
+pub fn Fields.add(mut f: Fields, name: str, value: str) { f.all.push((name.clone(), value.clone())) }
+
+/// The value of the first field with that name, or an empty text.
+pub fn Fields.get(f: Fields, name: str) -> str {
+    for pair in f.all {
+        if pair.0 == name { return pair.1.clone() }
+    }
+    ""
+}
+
+/// The values of all fields with that name.
+pub fn Fields.every(f: Fields, name: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for pair in f.all {
+        if pair.0 == name { out.push(pair.1.clone()) }
+    }
+    out
+}
+
+/// One field of a `multipart` form. Those with a file have a file name.
+@derive(Eq, Show)
+pub struct Part { pub name: str, pub filename: Option<str> }
+
+/// What a step of the reader came to.
+@derive(Eq, Show)
+pub enum Step {
+    /// It needs more of the body.
+    More
+    /// A field begins.
+    Begin { part: Part }
+    /// Some of the field's content was put into `out`.
+    Data
+    /// The field is complete.
+    Finish
+    /// The form is complete.
+    End
+    /// That is no form.
+    Broken
+}
+
+@derive(Copy, Eq)
+priv enum Phase {
+    Before
+    Behind
+    Head
+    Inside
+    Over
+}
+
+/// Takes a `multipart` body apart, in whatever pieces it arrives.
+pub struct Reader {
+    /// The line that separates the fields, with the line end that belongs to it.
+    priv line: std.bytes.Bytes
+    priv rest: std.bytes.Bytes
+    priv phase: Phase
+}
+
+/// The most that the head of a field may take.
+priv const MAX_HEAD: u64 = 16_384
+
+/// A reader for a body of that `Content-Type`, if it is a form with fields in parts.
+pub fn Reader.of(content_type: str) -> Option<Reader> {
+    if !std.text.ascii_lower_str(content_type).starts_with("multipart/form-data") { return .None }
+    let found = parameter(content_type, "boundary") ?? return .None
+    if found.is_empty() || found.len() > 200 { return .None }
+    let line = std.bytes.Bytes.new()
+    line.push_str("\r\n--")
+    line.push_str(found)
+    // The first line has nothing before it, so that it is found in the same way as the others.
+    let rest = std.bytes.Bytes.new()
+    rest.push_str("\r\n")
+    .Some(Reader { line, rest, phase: .Before })
+}
+
+/// Takes in the next piece of the body.
+pub fn Reader.feed(mut r: Reader, data: [u8]) { r.rest.push_bytes(data) }
+
+pub fn Reader.step(mut r: Reader, mut out: std.bytes.Bytes) -> Step {
+    let have = r.rest.len()
+    match r.phase {
+        .Before => {
+            let at = std.bytes.find(r.rest.view_of(), 0, have, r.line.view_of())
+            if at < have {
+                r.rest.consume(at + r.line.len())
+                r.phase = .Behind
+                return r.step(mut out)
+            }
+            if have > MAX_HEAD { return .Broken }
+            .More
+        }
+        .Behind => {
+            if have < 2 { return .More }
+            if r.rest.byte(0) == '-' && r.rest.byte(1) == '-' {
+                r.phase = .Over
+                return .End
+            }
+            // Spaces may stand behind it.
+            let end = std.bytes.find(r.rest.view_of(), 0, have, b"\r\n")
+            if end == have { return if have > 200 { .Broken } else { .More } }
+            for i in 0..end {
+                if r.rest.byte(i) != ' ' && r.rest.byte(i) != '\t' { return .Broken }
+            }
+            // The line end stays, as it may be all there is of a head without lines.
+            r.rest.consume(end)
+            r.phase = .Head
+            r.step(mut out)
+        }
+        .Head => {
+            let end = std.bytes.find(r.rest.view_of(), 0, have, b"\r\n\r\n")
+            if end == have { return if have > MAX_HEAD { .Broken } else { .More } }
+            let head = std.bytes.Bytes.new()
+            head.push_bytes(r.rest.view_range(0, end))
+            r.rest.consume(end + 4)
+            // An empty content has its line right here, which needs the line end back.
+            r.phase = .Inside
+            .Begin(part_of(head.into_str_lossy()))
+        }
+        .Inside => {
+            let at = std.bytes.find(r.rest.view_of(), 0, have, r.line.view_of())
+            if at == 0 && have > 0 {
+                r.rest.consume(r.line.len())
+                r.phase = .Behind
+                return .Finish
+            }
+            // What could be the beginning of the line has to wait.
+            let sure = if at < have { at } else { std.num.max(have, r.line.len() - 1) - (r.line.len() - 1) }
+            if sure == 0 { return .More }
+            out.push_bytes(r.rest.view_range(0, sure))
+            r.rest.consume(sure)
+            .Data
+        }
+        .Over => .End
+    }
+}
+
+priv fn part_of(head: str) -> Part {
+    for line in head.split("\r\n") {
+        let colon = line.find(":") catch { std.NotFound {} => continue }
+        if !std.text.eq_ignore_ascii_case(line[0..colon].trim(), "content-disposition") { continue }
+        let value: view str = line[colon + 1..]
+        return Part { name: parameter(value, "name") ?? "", filename: parameter(value, "filename") }
+    }
+    Part { name: "", filename: .None }
+}
+
+/// The value of `name=value` or `name="value"` among those that stand behind semicolons.
+pub fn parameter(text: str, name: str) -> Option<str> {
+    let i = text.find(";") catch { std.NotFound {} => return .None }
+    while i < text.len() {
+        i += 1
+        while i < text.len() && text.byte(i) == ' ' { i += 1 }
+        let key = std.bytes.Bytes.new()
+        while i < text.len() && text.byte(i) != '=' && text.byte(i) != ';' {
+            key.push_byte(text.byte(i))
+            i += 1
+        }
+        let value = std.bytes.Bytes.new()
+        if i < text.len() && text.byte(i) == '=' {
+            i += 1
+            if i < text.len() && text.byte(i) == '"' {
+                i += 1
+                while i < text.len() && text.byte(i) != '"' {
+                    // Browsers write a quote as `%22`, others put a `\` before it.
+                    if text.byte(i) == '\\' && i + 1 < text.len() && (text.byte(i + 1) == '"' || text.byte(i + 1) == '\\') { i += 1 }
+                    value.push_byte(text.byte(i))
+                    i += 1
+                }
+                while i < text.len() && text.byte(i) != ';' { i += 1 }
+            } else {
+                while i < text.len() && text.byte(i) != ';' {
+                    value.push_byte(text.byte(i))
+                    i += 1
+                }
+            }
+        }
+        if std.text.eq_ignore_ascii_case(key.into_str_lossy().trim(), name) {
+            return .Some(value.into_str_lossy().replace("%22", "\"").replace("%0D", " ").replace("%0A", " "))
+        }
+    }
+    .None
+}

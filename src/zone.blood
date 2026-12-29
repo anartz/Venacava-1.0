@@ -1,0 +1,65 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 anartz
+/// The clock on the wall where the server is. It is asked once for all changes between summer
+/// and winter time, so that telling the time afterwards takes no help from the system.
+namespace venacava.zone
+
+/// From `from` on, clocks are `offset` seconds ahead of UTC.
+@derive(Copy)
+priv struct Change { from: i64, offset: i64 }
+
+pub struct Zone { priv changes: Vec<Change> }
+
+priv const SECOND: i64 = 1_000_000_000
+
+/// UTC, at all times.
+pub fn Zone.utc() -> Zone { Zone { changes: [Change { from: std.i64.MIN, offset: 0 }] } }
+
+/// Looks up the changes from 1980 to 2045.
+pub fn Zone.load() -> Zone needs { std.sys.Clock } {
+    let changes: Vec<Change> = []
+    let before: i64 = 0
+    let last: i64 = 0
+    // No place changes its clocks and back within four weeks.
+    for i in 0..850 {
+        let at = 315_532_800 + i.to_i64() * 28 * 86_400
+        let offset = offset_at(at)
+        if changes.is_empty() {
+            changes.push(Change { from: std.i64.MIN, offset })
+        } else if offset != last {
+            // Somewhere in between. Changes happen at full minutes.
+            let low = before
+            let high = at
+            while high - low > 60 {
+                let middle = (low + high) / 120 * 60
+                if offset_at(middle) == last { low = middle } else { high = middle }
+            }
+            changes.push(Change { from: high * SECOND, offset })
+        }
+        before = at
+        last = offset
+    }
+    Zone { changes }
+}
+
+priv fn offset_at(second: i64) -> i64 needs { std.sys.Clock } {
+    std.sys.Clock.zone_offset(std.time.Timestamp { ns: second * SECOND }) ?? 0
+}
+
+pub fn Zone.offset(z: Zone, t: std.time.Timestamp) -> i64 {
+    let i = z.changes.len()
+    while i > 1 {
+        i -= 1
+        if z.changes[i].from <= t.ns { return z.changes[i].offset }
+    }
+    z.changes[0].offset
+}
+
+/// Date and time on the wall at `t`.
+pub fn Zone.at(z: Zone, t: std.time.Timestamp) -> std.time.DateTime { std.time.at_offset(t, z.offset(t)) }
+
+/// The moment at which the clock on the wall shows what a clock in UTC shows at `t`.
+pub fn Zone.moment(z: Zone, t: std.time.Timestamp) -> std.time.Timestamp {
+    let guess = std.time.Timestamp { ns: t.ns - z.offset(t) * SECOND }
+    std.time.Timestamp { ns: t.ns - z.offset(guess) * SECOND }
+}

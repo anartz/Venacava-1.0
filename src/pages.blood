@@ -1,0 +1,652 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 anartz
+/// The pages, as HTML. They only show what they are given, and look nothing up.
+namespace venacava.pages
+
+/// Who looks at a page, and how it has to speak to them.
+pub struct View {
+    pub lang: venacava.lang.Lang
+    pub name: str
+    pub admin: bool
+    pub seal: str
+    pub zone: venacava.zone.Zone
+    pub now: std.time.Timestamp
+}
+
+@derive(Copy, Eq)
+pub enum Tab { Files, Photos, Links, Trash, Settings }
+
+pub const VERSION: str = "0.1.0"
+
+priv fn View.say(v: View, en: str, es: str) -> str { v.lang.say(en, es) }
+
+/// When something was, as short as it can be told.
+pub fn View.when(v: View, t: std.time.Timestamp) -> str {
+    let d = v.zone.at(t)
+    let today = v.zone.at(v.now)
+    if d.date == today.date {
+        let clock = ""
+        clock.push_pad_start("${d.time.hour.to_u64()}", 2, std.text.Char('0'))
+        clock.push(":")
+        clock.push_pad_start("${d.time.minute.to_u64()}", 2, std.text.Char('0'))
+        return clock
+    }
+    v.lang.day(d.date.year.to_i64(), d.date.month.to_u64(), d.date.day.to_u64())
+}
+
+priv fn hidden(name: str, value: str) -> html.Html {
+    html"<input type='hidden' name='$name' value='$value'>"
+}
+
+/// What proves that a form comes from here.
+priv fn View.sealed(v: View) -> html.Html { hidden("seal", v.seal) }
+
+priv fn head(lang: venacava.lang.Lang, title: str) -> html.Html {
+    html"""
+    <!DOCTYPE html>
+    <html lang="${lang.code()}">
+    <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+    <meta name="color-scheme" content="light dark">
+    <title>$title</title>
+    <link rel="icon" href="/icon.svg" type="image/svg+xml">
+    <link rel="stylesheet" href="/style.css?v=${std.hash.crc32_from(0, venacava.look.STYLE)}">
+    </head>
+    """
+}
+
+priv fn brand() -> html.Html { html"${venacava.look.Icon.Logo.html()}<span>Vena Cava</span>" }
+
+priv fn View.tab(v: View, now: Tab, tab: Tab, url: str, icon: venacava.look.Icon, text: str) -> html.Html {
+    let here = html.attr_if("aria-current", "page", now == tab)
+    html"<a class='tab' href='$url' $here>${icon.html()}<span>$text</span></a>"
+}
+
+/// A page with everything around it.
+pub fn View.page(v: View, tab: Tab, title: str, query: str, body: html.Html) -> html.Html {
+    html"""
+    ${head(v.lang, "$title · Vena Cava")}
+    <body class="shell">
+    <a class="skip" href="#main">${v.say("Skip to the content", "Saltar al contenido")}</a>
+    <nav class="side" aria-label="${v.say("Main", "Principal")}">
+    <a class="brand" href="/files/">${brand()}</a>
+    ${v.tab(tab, .Files, "/files/", .Folder, v.say("Files", "Archivos"))}
+    ${v.tab(tab, .Photos, "/photos", .Photo, v.say("Photos", "Fotos"))}
+    ${v.tab(tab, .Links, "/links", .Link, v.say("Shared", "Compartido"))}
+    ${v.tab(tab, .Trash, "/trash", .Trash, v.say("Trash", "Papelera"))}
+    ${v.tab(tab, .Settings, "/settings", .Gear, v.say("Settings", "Ajustes"))}
+    </nav>
+    <main class="page" id="main">
+    <div class="top"><form class="search" action="/search" role="search">${venacava.look.Icon.Search.html()}<input type="search" name="q" value="$query" placeholder="${v.say("Search your files", "Busca en tus archivos")}" aria-label="${v.say("Search your files", "Busca en tus archivos")}"></form></div>
+    $body
+    </main>
+    </body>
+    </html>
+    """
+}
+
+/// The languages to choose from, each under its own name.
+priv fn languages(now: venacava.lang.Lang) -> html.Html {
+    let mark = chosen(now is .En)
+    let other = chosen(now is .Es)
+    html"<p class='languages'><a href='/lang?to=en' lang='en' $mark>English</a><a href='/lang?to=es' lang='es' $other>Español</a></p>"
+}
+
+priv fn chosen(here: bool) -> Option<html.Attr> { html.attr_if("aria-current", "true", here) }
+
+/// A page for those who aren't signed in.
+pub fn door(lang: venacava.lang.Lang, title: str, body: html.Html) -> html.Html {
+    html"""
+    ${head(lang, "$title · Vena Cava")}
+    <body><main class="door"><div class="brand">${brand()}</div><div class="card stack">$body</div>${languages(lang)}</main></body>
+    </html>
+    """
+}
+
+/// What to tell after something was done. The address only names it, so that nobody can make up
+/// a text of their own and send it to somebody as a link.
+pub fn notice(lang: venacava.lang.Lang, code: str) -> Option<str> {
+    match code {
+        "made" => .Some(lang.say("Folder created.", "Carpeta creada."))
+        "up" => .Some(lang.say("Uploaded.", "Subido."))
+        "renamed" => .Some(lang.say("Renamed.", "Nombre cambiado."))
+        "moved" => .Some(lang.say("Moved.", "Movido."))
+        "copied" => .Some(lang.say("Copied.", "Copiado."))
+        "trashed" => .Some(lang.say("Moved to the trash.", "Enviado a la papelera."))
+        "restored" => .Some(lang.say("Restored.", "Restaurado."))
+        "gone" => .Some(lang.say("Deleted for good.", "Borrado para siempre."))
+        "saved" => .Some(lang.say("Saved.", "Guardado."))
+        "shared" => .Some(lang.say("The link is ready.", "El enlace está listo."))
+        "unshared" => .Some(lang.say("The link no longer works.", "El enlace ya no funciona."))
+        "password" => .Some(lang.say("Your password was changed. Other browsers were signed out.", "Contraseña cambiada. Se ha cerrado la sesión en los demás navegadores."))
+        "others" => .Some(lang.say("Other browsers were signed out.", "Se ha cerrado la sesión en los demás navegadores."))
+        "unkeyed" => .Some(lang.say("That device can no longer get in.", "Ese dispositivo ya no puede entrar."))
+        "user" => .Some(lang.say("The account is ready.", "La cuenta está lista."))
+        "unuser" => .Some(lang.say("The account was closed. Its files were set aside on the server.", "Cuenta cerrada. Sus archivos se han apartado en el servidor."))
+        _ => .None
+    }
+}
+
+/// The notice for a page, with a way back if something went to the trash.
+pub fn View.notice(v: View, code: str, undo: Vec<str>) -> html.Html {
+    let text = notice(v.lang, code) ?? return html.Html.empty()
+    let back = html.when(!undo.is_empty()) {
+        html"<form method='post' action='/do/restore'>${v.sealed()}${html.each(undo) { id => hidden("id", id) }}<button class='btn'>${v.say("Undo", "Deshacer")}</button></form>"
+    }
+    html"<div class='note' role='status'><span>$text</span>$back</div>"
+}
+
+priv fn complaint(problem: Option<str>) -> html.Html {
+    let text = problem ?? return html.Html.empty()
+    html"<p class='note bad' role='alert'>$text</p>"
+}
+
+// Entering
+
+pub fn sign_in(lang: venacava.lang.Lang, problem: Option<str>, name: str, next: str) -> html.Html {
+    door(lang, lang.say("Sign in", "Entrar"), html"""
+    <form method="post" action="/login">
+    <h1>${lang.say("Sign in", "Entrar")}</h1>
+    ${complaint(problem)}
+    ${hidden("next", next)}
+    <label class="field">${lang.say("User name", "Usuario")}<input name="name" value="$name" autocomplete="username" autocapitalize="none" spellcheck="false" required autofocus></label>
+    <label class="field">${lang.say("Password", "Contraseña")}<input name="password" type="password" autocomplete="current-password" required></label>
+    <button class="btn main">${lang.say("Sign in", "Entrar")}</button>
+    </form>
+    """)
+}
+
+pub fn set_up(lang: venacava.lang.Lang, problem: Option<str>, code: str, name: str) -> html.Html {
+    door(lang, lang.say("Welcome", "Te damos la bienvenida"), html"""
+    <form method="post" action="/setup">
+    <h1>${lang.say("Welcome to your cloud", "Esta es tu nube")}</h1>
+    <p class="hint">${lang.say("Create the first account. It can add the other people at home later.", "Crea la primera cuenta. Con ella podrás añadir después al resto de la casa.")}</p>
+    ${complaint(problem)}
+    <label class="field">${lang.say("Setup code (the server shows it when it starts)", "Código de inicio (lo muestra el servidor al arrancar)")}<input name="code" value="$code" autocomplete="off" autocapitalize="none" spellcheck="false" required></label>
+    <label class="field">${lang.say("User name", "Usuario")}<input name="name" value="$name" autocomplete="username" autocapitalize="none" spellcheck="false" pattern="[a-z0-9][a-z0-9._\\-]*" maxlength="32" required></label>
+    <label class="field">${lang.say("Password, 8 characters or more", "Contraseña, de 8 caracteres o más")}<input name="password" type="password" autocomplete="new-password" minlength="8" required></label>
+    <button class="btn main">${lang.say("Create my cloud", "Crear mi nube")}</button>
+    </form>
+    """)
+}
+
+/// A page that only says something, such as that there is nothing here.
+pub fn message(lang: venacava.lang.Lang, title: str, text: str, back: str) -> html.Html {
+    door(lang, title, html"<h1>$title</h1><p>$text</p><p><a class='btn' href='$back'>${lang.say("Back", "Volver")}</a></p>")
+}
+
+// Files
+
+/// Something in a list.
+pub struct Row {
+    pub entry: venacava.files.Entry
+    /// The folder that it is in, where a list has things from several.
+    pub inside: str
+}
+
+/// The small picture of a file, or a drawing of its kind.
+priv fn small(base: str, e: venacava.files.Entry) -> html.Html {
+    let kind = if e.folder { venacava.kinds.Kind.Folder } else { venacava.kinds.of(e.name) }
+    if kind is .Photo && venacava.picture.is_picture(venacava.paths.ending_of(e.name)) {
+        return html"<img class='pic' src='$base/${e.place.url()}?thumb=${e.modified.ns}' alt='' loading='lazy' width='40' height='40'>"
+    }
+    html"<span class='pic ${kind.class()}'>${kind.icon().html()}</span>"
+}
+
+priv fn View.row(v: View, base: str, row: Row, picks: bool) -> html.Html {
+    let e = row.entry
+    let about = if e.folder { "/about/${e.place.url()}" } else { "$base/${e.place.url()}#about" }
+    let size = if e.folder { "" } else { v.lang.size(e.size) }
+    let brief = if e.folder { v.when(e.modified) } else { "$size · ${v.when(e.modified)}" }
+    let where = html.when(!row.inside.is_empty()) { html"<span class='in'>${row.inside}</span>" }
+    let tick = html.when(picks) {
+        html"<label class='pick'><input type='checkbox' name='pick' value='${e.place.text().to_owned()}' aria-label='${v.say("Select", "Seleccionar")} ${e.name}'></label>"
+    }
+    let more = html.when(picks) {
+        html"<a class='more' href='$about' aria-label='${v.say("Options for", "Opciones de")} ${e.name}'></a>"
+    }
+    html"<li>$tick<a class='open' href='$base/${e.place.url()}'>${small(base, e)}<span class='name'>${e.name}$where<span class='in small'>$brief</span></span><span class='when'>${v.when(e.modified)}</span><span class='size'>$size</span></a>$more</li>"
+}
+
+/// The way from the top to a folder.
+priv fn crumbs(base: str, top: str, place: venacava.paths.Place, whole: bool) -> html.Html {
+    let steps: Vec<html.Html> = []
+    let at = venacava.paths.Place.top()
+    let names = place.names()
+    for i in 0..names.len() {
+        at = at.join(names[i]) ?? break
+        if !whole && i + 1 == names.len() { break }
+        steps.push(html"${venacava.look.Icon.Right.html()}<a href='$base/${at.url()}'>${names[i]}</a>")
+    }
+    html"<nav class='crumbs' aria-label='$top'><a href='$base/'>$top</a>$steps</nav>"
+}
+
+/// How a list is sorted.
+@derive(Copy, Eq)
+pub enum Order { Name, Date, Size }
+
+pub struct Listing {
+    pub place: venacava.paths.Place
+    pub rows: Vec<Row>
+    pub order: Order
+    pub reverse: bool
+    /// How many are left out because their names begin with a dot, or 0 if they are shown.
+    pub hidden: u64
+    /// Whether those were asked for.
+    pub all: bool
+    /// Which part of a long list is shown.
+    pub page: u64
+}
+
+/// How many things of a folder are on one page. More would keep a phone busy for seconds.
+priv const ROWS: u64 = 500
+
+/// The part of the list that is on this page, and the way to the others.
+priv fn View.part(v: View, base: str, l: Listing) -> (Vec<Row>, html.Html) {
+    if l.rows.len() <= ROWS { return (l.rows.clone(), html"") }
+    let last = (l.rows.len() - 1) / ROWS
+    let page = std.num.min(l.page, last)
+    let from = page * ROWS
+    let to = std.num.min(from + ROWS, l.rows.len())
+    let url = "$base/${l.place.url()}?${if l.all { "all=1&" } else { "" }}page="
+    let back = if page > 0 { html"<a class='btn' href='$url${page - 1}'>← ${v.say("Previous", "Anterior")}</a>" } else { html"<span></span>" }
+    let on = if page < last { html"<a class='btn' href='$url${page + 1}'>${v.say("Next", "Siguiente")} →</a>" } else { html"<span></span>" }
+    let where = v.say("${from + 1} to $to of ${l.rows.len()}", "${from + 1} a $to de ${l.rows.len()}")
+    (l.rows[from..to].to_vec(), html"<div class='pager'>$back<span class='hint'>$where</span>$on</div>")
+}
+
+priv fn View.sorter(v: View, base: str, l: Listing, order: Order, code: str, text: str) -> html.Html {
+    let here = l.order == order
+    let back = if here && !l.reverse { "&reverse=1" } else { "" }
+    let mark = if !here { "" } else if l.reverse { " ↓" } else { " ↑" }
+    html"<a href='$base/${l.place.url()}?sort=$code$back' ${html.attr_if("aria-current", "true", here)}>$text$mark</a>"
+}
+
+priv fn View.heads(v: View, base: str, l: Listing) -> html.Html {
+    html"""
+    <div class="head"><span class="name">${v.sorter(base, l, .Name, "name", v.say("Name", "Nombre"))}</span>
+    <span class="when">${v.sorter(base, l, .Date, "date", v.say("Changed", "Modificado"))}</span>
+    <span class="size">${v.sorter(base, l, .Size, "size", v.say("Size", "Tamaño"))}</span><span class="last"></span></div>
+    """
+}
+
+/// What can be done with what is ticked.
+priv fn View.bulk(v: View) -> html.Html {
+    html"""
+    <div class="bulk" role="group" aria-label="${v.say("With the selected ones", "Con lo seleccionado")}"><p>${v.say("With the selected ones", "Con lo seleccionado")}</p>
+    <button class="btn" name="what" value="zip">${venacava.look.Icon.Down.html()}${v.say("Download", "Descargar")}</button>
+    <button class="btn" name="what" value="move">${venacava.look.Icon.Move.html()}${v.say("Move", "Mover")}</button>
+    <button class="btn" name="what" value="copy">${venacava.look.Icon.Copy.html()}${v.say("Copy", "Copiar")}</button>
+    <button class="btn danger" name="what" value="trash">${venacava.look.Icon.Trash.html()}${v.say("Delete", "Borrar")}</button></div>
+    """
+}
+
+/// The menu to add something to a folder.
+priv fn View.adder(v: View, place: venacava.paths.Place) -> html.Html {
+    let into = hidden("in", place.text().to_owned())
+    html"""
+    <details class="menu"><summary class="btn main">${venacava.look.Icon.Plus.html()}${v.say("New", "Nuevo")}</summary><div class="panel">
+    <form method="post" enctype="multipart/form-data" action="/upload/${place.url()}">${v.sealed()}<h2>${v.say("Upload files", "Subir archivos")}</h2>
+    <input class="drop" type="file" name="file" multiple required aria-label="${v.say("Files to upload", "Archivos para subir")}">
+    <button class="btn main">${v.say("Upload", "Subir")}</button></form>
+    <hr>
+    <form method="post" enctype="multipart/form-data" action="/upload/${place.url()}">${v.sealed()}<h2>${v.say("Upload a whole folder", "Subir una carpeta entera")}</h2>
+    <input class="drop" type="file" name="file" webkitdirectory multiple required aria-label="${v.say("Folder to upload", "Carpeta para subir")}">
+    <button class="btn">${v.say("Upload folder", "Subir carpeta")}</button></form>
+    <hr>
+    <form method="post" action="/do/folder">${v.sealed()}$into<h2>${v.say("New folder", "Carpeta nueva")}</h2>
+    <div class="inline"><input class="text" name="name" maxlength="200" required autocomplete="off" aria-label="${v.say("Name of the folder", "Nombre de la carpeta")}"><button class="btn">${v.say("Create", "Crear")}</button></div></form>
+    <form method="post" action="/do/note">${v.sealed()}$into<h2>${v.say("New note", "Nota nueva")}</h2>
+    <div class="inline"><input class="text" name="name" maxlength="200" required autocomplete="off" placeholder="${v.say("notes.txt", "notas.txt")}" aria-label="${v.say("Name of the note", "Nombre de la nota")}"><button class="btn">${v.say("Write", "Escribir")}</button></div></form>
+    </div></details>
+    """
+}
+
+pub fn View.folder(v: View, l: Listing, notice: html.Html) -> html.Html {
+    let top = v.say("My files", "Mis archivos")
+    let title = if l.place.is_top() { top.clone() } else { l.place.name() }
+    let way = html.when(!l.place.is_top()) { crumbs("/files", top, l.place, false) }
+    let tools = html.when(!l.place.is_top()) {
+        html"<a class='btn slim' href='/about/${l.place.url()}'>${venacava.look.Icon.More.html()}<span>${v.say("Options", "Opciones")}</span></a>"
+    }
+    let (rows, pager) = v.part("/files", l)
+    let list = if l.rows.is_empty() {
+        html"<div class='card none'>${venacava.look.Icon.Folder.html()}<strong>${v.say("Nothing here yet", "Aquí no hay nada todavía")}</strong><span>${v.say("Use “New” to upload files or create a folder.", "Con «Nuevo» puedes subir archivos o crear una carpeta.")}</span></div>"
+    } else {
+        html"<form class='picking' method='post' action='/do/pick'>${v.sealed()}${hidden("in", l.place.text().to_owned())}<div class='card'>${v.heads("/files", l)}<ul class='list'>${html.each(rows) { r => v.row("/files", r, true) }}</ul></div>${v.bulk()}</form>"
+    }
+    let rest = html.when(l.hidden > 0) {
+        html"<p class='hint pad'><a href='/files/${l.place.url()}?all=1'>${v.say("Show ${venacava.lang.count(l.hidden, "hidden item", "hidden items")}", "Mostrar ${venacava.lang.count(l.hidden, "elemento oculto", "elementos ocultos")}")}</a></p>"
+    }
+    v.page(.Files, title, "", html"$notice$way<div class='title'><h1>$title</h1>$tools${v.adder(l.place)}</div>$list$pager$rest")
+}
+
+pub fn View.found(v: View, query: str, rows: Vec<Row>, cut: bool) -> html.Html {
+    let title = v.say("Results for “$query”", "Resultados de «$query»")
+    let list = if rows.is_empty() {
+        html"<div class='card none'>${venacava.look.Icon.Search.html()}<strong>${v.say("Nothing found", "No hay resultados")}</strong><span>${v.say("Names are searched, not what is in the files.", "Se busca en los nombres, no dentro de los archivos.")}</span></div>"
+    } else {
+        html"<form class='picking' method='post' action='/do/pick'>${v.sealed()}<div class='card'><ul class='list'>${html.each(rows) { r => v.row("/files", r, true) }}</ul></div>${v.bulk()}</form>"
+    }
+    let more = html.when(cut) { html"<p class='hint pad'>${v.say("There are more. Add a word to narrow it down.", "Hay más. Añade otra palabra para afinar.")}</p>" }
+    v.page(.Files, title, query, html"<div class='title'><h1>$title</h1></div>$list$more")
+}
+
+/// A file with its neighbours and what may be shown of it.
+pub struct Showing {
+    pub entry: venacava.files.Entry
+    pub before: Option<venacava.paths.Place>
+    pub after: Option<venacava.paths.Place>
+    pub text: Option<str>
+    /// Whether the text goes on after what is shown.
+    pub cut: bool
+    /// Whether it can be changed here.
+    pub editable: bool
+    pub shares: Vec<venacava.store.Share>
+    /// The address of this server, as the browser knows it.
+    pub origin: str
+}
+
+/// The file itself, as far as browsers can show it.
+priv fn stage(lang: venacava.lang.Lang, base: str, s: Showing) -> html.Html {
+    let e = s.entry
+    let url = "$base/${e.place.url()}?raw=${e.modified.ns}"
+    let ending = venacava.paths.ending_of(e.name)
+    if s.text is .Some(text) {
+        let rest = html.when(s.cut) { html"<p class='hint pad'>${lang.say("Only the beginning is shown. Download it to see all of it.", "Solo se muestra el principio. Descárgalo para verlo entero.")}</p>" }
+        return html"<div class='stage'><pre tabindex='0'>$text</pre>$rest</div>"
+    }
+    let shown = if ending == "svg" { "image/svg+xml" } else { venacava.kinds.shown_as(ending) ?? "" }
+    if shown.starts_with("image/") { return html"<figure class='stage'><img src='$url' alt='${e.name}'></figure>" }
+    if shown.starts_with("video/") { return html"<div class='stage'><video controls preload='metadata' src='$url'></video></div>" }
+    if shown.starts_with("audio/") { return html"<div class='stage'><audio controls preload='metadata' src='$url'></audio></div>" }
+    if shown == "application/pdf" { return html"<div class='stage'><iframe src='$url' title='${e.name}'></iframe></div><div class='pager'><a class='btn' href='$url'>${lang.say("Open on its own", "Abrir a pantalla completa")}</a></div>" }
+    let kind = venacava.kinds.of(e.name)
+    html"<div class='stage'><div class='none'>${kind.icon().html()}<strong>${lang.say("Browsers can't show this kind of file", "El navegador no puede mostrar este tipo de archivo")}</strong><span>${lang.say("Download it to open it.", "Descárgalo para abrirlo.")}</span></div></div>"
+}
+
+priv fn View.pager(v: View, base: str, s: Showing) -> html.Html {
+    if s.before.is_none() && s.after.is_none() { return html.Html.empty() }
+    let back = match s.before { .Some(p) => html"<a class='btn' rel='prev' href='$base/${p.url()}'>← ${v.say("Previous", "Anterior")}</a>", .None => html"<span></span>" }
+    let on = match s.after { .Some(p) => html"<a class='btn' rel='next' href='$base/${p.url()}'>${v.say("Next", "Siguiente")} →</a>", .None => html"<span></span>" }
+    html"<div class='pager'>$back$on</div>"
+}
+
+priv fn View.facts(v: View, e: venacava.files.Entry) -> html.Html {
+    let size = html.when(!e.folder) { html"<dt>${v.say("Size", "Tamaño")}</dt><dd>${v.lang.size(e.size)}</dd>" }
+    let home = if e.place.parent().is_top() { v.say("My files", "Mis archivos") } else { e.place.parent().text().to_owned() }
+    html"<dl class='facts'>$size<dt>${v.say("Changed", "Modificado")}</dt><dd>${v.when(e.modified)}</dd><dt>${v.say("Folder", "Carpeta")}</dt><dd><a href='/files/${e.place.parent().url()}'>$home</a></dd></dl>"
+}
+
+/// What a link says about itself.
+priv fn View.terms(v: View, x: venacava.store.Share) -> str {
+    let until = if x.until == 0 { v.say("No end date", "Sin caducidad") } else {
+        let day = v.when(std.time.Timestamp { ns: x.until * 1_000_000_000 })
+        v.say("Until $day", "Hasta el $day")
+    }
+    if x.password.is_empty() { until } else { "$until · ${v.say("with a password", "con contraseña")}" }
+}
+
+priv fn View.link(v: View, origin: str, x: venacava.store.Share) -> html.Html {
+    html"<div class='stack'><label class='field'>${v.terms(x)}<input class='link' readonly value='$origin/s/${x.token}' aria-label='${v.say("Address of the link", "Dirección del enlace")}'></label><div class='row-of'><a class='btn' href='/s/${x.token}'>${v.say("Open", "Abrir")}</a><form method='post' action='/do/unshare'>${v.sealed()}${hidden("token", x.token)}<button class='btn danger'>${v.say("Remove link", "Quitar enlace")}</button></form></div></div>"
+}
+
+priv fn View.sharing(v: View, s: Showing) -> html.Html {
+    let place = s.entry.place.text().to_owned()
+    html"""
+    <section class="card pad" id="share"><h2>${v.say("Share with a link", "Compartir con un enlace")}</h2>
+    ${html.each(s.shares) { x => v.link(s.origin, x) }}
+    <form class="stack" method="post" action="/do/share">${v.sealed()}${hidden("at", place)}
+    <label class="field">${v.say("It works for", "Funciona durante")}<select name="days"><option value="7">${v.say("7 days", "7 días")}</option><option value="1">${v.say("1 day", "1 día")}</option><option value="30">${v.say("30 days", "30 días")}</option><option value="0">${v.say("Until I remove it", "Hasta que lo quite")}</option></select></label>
+    <label class="field">${v.say("Password (optional)", "Contraseña (opcional)")}<input name="password" autocomplete="off" maxlength="200"></label>
+    <button class="btn">${venacava.look.Icon.Link.html()}${v.say("Create link", "Crear enlace")}</button></form></section>
+    """
+}
+
+/// What can be done with one file or folder.
+priv fn View.options(v: View, s: Showing) -> html.Html {
+    let e = s.entry
+    let place = e.place.text().to_owned()
+    html"""
+    <aside class="stack" id="about">
+    <section class="card pad"><h2>${v.say("Details", "Detalles")}</h2>${v.facts(e)}
+    <form class="stack" method="post" action="/do/rename">${v.sealed()}${hidden("at", place)}
+    <label class="field">${v.say("Name", "Nombre")}<input name="name" value="${e.name}" maxlength="255" required autocomplete="off"></label><button class="btn">${venacava.look.Icon.Edit.html()}${v.say("Rename", "Cambiar nombre")}</button></form>
+    <form class="row-of" method="post" action="/do/pick">${v.sealed()}${hidden("pick", place)}
+    <button class="btn" name="what" value="move">${venacava.look.Icon.Move.html()}${v.say("Move", "Mover")}</button>
+    <button class="btn" name="what" value="copy">${venacava.look.Icon.Copy.html()}${v.say("Copy", "Copiar")}</button>
+    <button class="btn danger" name="what" value="trash">${venacava.look.Icon.Trash.html()}${v.say("Delete", "Borrar")}</button></form></section>
+    ${v.sharing(s)}
+    </aside>
+    """
+}
+
+pub fn View.file(v: View, s: Showing, notice: html.Html) -> html.Html {
+    let e = s.entry
+    let edit = html.when(s.editable) {
+        html"<a class='btn' href='/edit/${e.place.url()}'>${venacava.look.Icon.Edit.html()}${v.say("Edit", "Editar")}</a>"
+    }
+    v.page(.Files, e.name, "", html"""
+    $notice${crumbs("/files", v.say("My files", "Mis archivos"), e.place, false)}
+    <div class="title"><h1>${e.name}</h1>$edit<a class="btn main" href="/files/${e.place.url()}?download=1">${venacava.look.Icon.Down.html()}${v.say("Download", "Descargar")}</a></div>
+    <div class="view"><div>${stage(v.lang, "/files", s)}${v.pager("/files", s)}</div>${v.options(s)}</div>
+    """)
+}
+
+/// The options of a folder.
+pub fn View.about(v: View, s: Showing, notice: html.Html) -> html.Html {
+    let e = s.entry
+    v.page(.Files, e.name, "", html"""
+    $notice${crumbs("/files", v.say("My files", "Mis archivos"), e.place, true)}
+    <div class="title"><h1>${e.name}</h1><a class="btn" href="/files/${e.place.url()}">${venacava.look.Icon.Folder.html()}${v.say("Open", "Abrir")}</a><a class="btn main" href="/files/${e.place.url()}?zip=1">${venacava.look.Icon.Down.html()}${v.say("Download as .zip", "Descargar en .zip")}</a></div>
+    ${v.options(s)}
+    """)
+}
+
+pub fn View.editor(v: View, e: venacava.files.Entry, text: str, etag: str, problem: Option<str>) -> html.Html {
+    // Browsers leave out one line end right after the tag, so that has to be there.
+    v.page(.Files, e.name, "", html"""
+    ${complaint(problem)}${crumbs("/files", v.say("My files", "Mis archivos"), e.place, false)}
+    <form method="post" action="/do/save" enctype="multipart/form-data">${v.sealed()}${hidden("at", e.place.text().to_owned())}${hidden("etag", etag)}
+    <div class="title"><h1>${e.name}</h1><a class="btn" href="/files/${e.place.url()}">${v.say("Cancel", "Cancelar")}</a><button class="btn main">${v.say("Save", "Guardar")}</button></div>
+    <textarea name="text" spellcheck="false" autofocus aria-label="${e.name}">
+    $text</textarea></form>
+    """)
+}
+
+/// The page to choose where something goes.
+pub fn View.chooser(v: View, copy: bool, picks: Vec<str>, at: venacava.paths.Place, folders: Vec<venacava.files.Entry>) -> html.Html {
+    let what = if copy { "copy" } else { "move" }
+    let n = picks.len()
+    let title = if copy {
+        v.say("Copy ${venacava.lang.count(n, "item", "items")} to…", "Copiar ${venacava.lang.count(n, "elemento", "elementos")} a…")
+    } else {
+        v.say("Move ${venacava.lang.count(n, "item", "items")} to…", "Mover ${venacava.lang.count(n, "elemento", "elementos")} a…")
+    }
+    let here = if at.is_top() { v.say("My files", "Mis archivos") } else { at.name() }
+    let up = html.when(!at.is_top()) {
+        html"<li><button class='open plain btn' name='go' value='${at.parent().text().to_owned()}'><span class='pic'>${venacava.look.Icon.Back.html()}</span><span class='name'>${v.say("One folder up", "Subir un nivel")}</span></button></li>"
+    }
+    let list = html.each(folders) { f =>
+        html"<li><button class='open plain btn' name='go' value='${f.place.text().to_owned()}'><span class='pic'>${venacava.look.Icon.Folder.html()}</span><span class='name'>${f.name}</span>${venacava.look.Icon.Right.html()}</button></li>"
+    }
+    let none = html.when(folders.is_empty()) { html"<li class='hint pad'>${v.say("There are no folders in here.", "Aquí dentro no hay carpetas.")}</li>" }
+    v.page(.Files, title, "", html"""
+    <form method="post" action="/do/place">${v.sealed()}${hidden("what", what)}${hidden("to", at.text().to_owned())}${html.each(picks) { p => hidden("pick", p) }}
+    <div class="title"><h1>$title</h1><a class="btn" href="/files/${at.url()}">${v.say("Cancel", "Cancelar")}</a><button class="btn main" name="here" value="1">${if copy { v.say("Copy to “$here”", "Copiar en «$here»") } else { v.say("Move to “$here”", "Mover a «$here»") }}</button></div>
+    <div class="card"><ul class="list choose">$up$list$none</ul></div></form>
+    """)
+}
+
+// The other pages
+
+/// Photos and films of one month.
+pub struct Month { pub title: str, pub entries: Vec<venacava.files.Entry> }
+
+pub fn View.photos(v: View, months: Vec<Month>, page: u64, more: bool) -> html.Html {
+    let title = v.say("Photos", "Fotos")
+    let body = if months.is_empty() {
+        html"<div class='card none'>${venacava.look.Icon.Photo.html()}<strong>${v.say("No photos yet", "Todavía no hay fotos")}</strong><span>${v.say("All photos and videos from your folders show up here.", "Aquí salen todas las fotos y vídeos de tus carpetas.")}</span></div>"
+    } else {
+        html.each(months) { m =>
+            html"<h2 class='month'>${m.title}</h2><div class='photos'>${html.each(m.entries) { e => photo(e) }}</div>"
+        }
+    }
+    let back = if page > 0 { html"<a class='btn' href='/photos?page=${page - 1}'>← ${v.say("Newer", "Más nuevas")}</a>" } else { html"<span></span>" }
+    let on = html.when(more) { html"<a class='btn' href='/photos?page=${page + 1}'>${v.say("Older", "Más antiguas")} →</a>" }
+    v.page(.Photos, title, "", html"<div class='title'><h1>$title</h1></div>$body<div class='pager'>$back$on</div>")
+}
+
+priv fn photo(e: venacava.files.Entry) -> html.Html {
+    let inside = if venacava.picture.is_picture(venacava.paths.ending_of(e.name)) {
+        html"<img src='/files/${e.place.url()}?thumb=${e.modified.ns}' alt='${e.name}' loading='lazy'>"
+    } else {
+        html"${venacava.kinds.of(e.name).icon().html()}<span class='skip'>${e.name}</span>"
+    }
+    html"<a href='/files/${e.place.url()}'>$inside</a>"
+}
+
+pub fn View.links(v: View, shares: Vec<venacava.store.Share>, origin: str, notice: html.Html) -> html.Html {
+    let title = v.say("Shared", "Compartido")
+    let body = if shares.is_empty() {
+        html"<div class='card none'>${venacava.look.Icon.Link.html()}<strong>${v.say("Nothing is shared", "No compartes nada")}</strong><span>${v.say("Open a file and create a link to it. Whoever has the link can see it without an account.", "Abre un archivo y crea un enlace. Quien lo tenga podrá verlo sin cuenta.")}</span></div>"
+    } else {
+        html"<div class='stack'>${html.each(shares) { x => html"<section class='card pad'><h2>${venacava.look.Icon.Link.html()}${if x.place.is_empty() { v.say("My files", "Mis archivos") } else { x.place }}</h2>${v.link(origin, x)}</section>" }}</div>"
+    }
+    v.page(.Links, title, "", html"$notice<div class='title'><h1>$title</h1></div>$body")
+}
+
+pub fn View.trash(v: View, items: Vec<venacava.files.Discarded>, days: i64, notice: html.Html) -> html.Html {
+    let title = v.say("Trash", "Papelera")
+    let empty = html.when(!items.is_empty()) {
+        html"<details class='menu'><summary class='btn danger'>${v.say("Empty the trash", "Vaciar papelera")}</summary><div class='panel'><form method='post' action='/do/empty'>${v.sealed()}<p>${v.say("Everything in it will be gone for good.", "Todo lo que hay se borrará para siempre.")}</p><button class='btn main'>${v.say("Yes, delete it all", "Sí, borrar todo")}</button></form></div></details>"
+    }
+    let list = if items.is_empty() {
+        html"<div class='card none'>${venacava.look.Icon.Trash.html()}<strong>${v.say("The trash is empty", "La papelera está vacía")}</strong><span>${v.say("What you delete stays here for $days days.", "Lo que borres se queda aquí $days días.")}</span></div>"
+    } else {
+        html"<form class='picking' method='post' action='/do/trashed'>${v.sealed()}<div class='card'><ul class='list'>${html.each(items) { d => v.discarded(d) }}</ul></div><div class='bulk'><p>${v.say("With the selected ones", "Con lo seleccionado")}</p><button class='btn' name='what' value='restore'>${venacava.look.Icon.Back.html()}${v.say("Restore", "Restaurar")}</button><button class='btn danger' name='what' value='destroy'>${venacava.look.Icon.Trash.html()}${v.say("Delete for good", "Borrar para siempre")}</button></div></form><p class='hint pad'>${v.say("After $days days, things here are deleted for good.", "A los $days días, lo que hay aquí se borra para siempre.")}</p>"
+    }
+    v.page(.Trash, title, "", html"$notice<div class='title'><h1>$title</h1>$empty</div>$list")
+}
+
+priv fn View.discarded(v: View, d: venacava.files.Discarded) -> html.Html {
+    let kind = if d.folder { venacava.kinds.Kind.Folder } else { venacava.kinds.of(d.from.name()) }
+    let home = if d.from.parent().is_top() { v.say("My files", "Mis archivos") } else { d.from.parent().text().to_owned() }
+    let size = if d.folder { "" } else { v.lang.size(d.size) }
+    html"<li><label class='open'><span class='pick'><input type='checkbox' name='id' value='${d.id}'></span><span class='pic ${kind.class()}'>${kind.icon().html()}</span><span class='name'>${d.from.name()}<span class='in'>$home</span></span><span class='when'>${v.when(d.at)}</span><span class='size'>$size</span></label></li>"
+}
+
+pub struct Settings {
+    pub users: Vec<venacava.store.User>
+    pub sessions: u64
+    pub usage: venacava.files.Usage
+    pub origin: str
+    /// A new password for a device, which is shown this once.
+    pub secret: str
+    pub problem: Option<str>
+}
+
+pub fn View.settings(v: View, s: Settings, notice: html.Html) -> html.Html {
+    let keys: Vec<venacava.store.Key> = []
+    for u in s.users {
+        if u.name == v.name { keys = u.keys.clone() }
+    }
+    let secret = html.when(!s.secret.is_empty()) {
+        html"<div class='note stack'><span>${v.say("This is the password for the device. Copy it now: it won't be shown again.", "Esta es la contraseña del dispositivo. Cópiala ahora: no se volverá a mostrar.")}</span><span class='secret'>${s.secret}</span></div>"
+    }
+    let title = v.say("Settings", "Ajustes")
+    v.page(.Settings, title, "", html"""
+    $notice${complaint(s.problem)}
+    <div class="title"><h1>$title</h1><form method="post" action="/do/out">${v.sealed()}<button class="btn">${venacava.look.Icon.Out.html()}${v.say("Sign out", "Salir")}</button></form></div>
+    <div class="stack">
+    <section class="card pad"><h2>${v.name}</h2><p class="hint">${v.say("${venacava.lang.count(s.usage.files, "file", "files")}, ${v.lang.size(s.usage.bytes)} in all.", "${venacava.lang.count(s.usage.files, "archivo", "archivos")}, ${v.lang.size(s.usage.bytes)} en total.")}</p></section>
+    <section class="card pad" id="devices"><h2>${v.say("Your files as a disk on your devices", "Tus archivos como un disco en tus dispositivos")}</h2>
+    $secret
+    <p>${v.say("Your computer or phone can open these files without a browser. Give it this address, your user name and a password for the device:", "Tu ordenador o tu móvil pueden abrir estos archivos sin navegador. Dales esta dirección, tu usuario y una contraseña de dispositivo:")}</p>
+    <label class="field">${v.say("Address (WebDAV)", "Dirección (WebDAV)")}<input class="link" readonly value="${s.origin}/dav/"></label>
+    <dl class="facts"><dt>Mac</dt><dd>${v.say("Finder → Go → Connect to Server", "Finder → Ir → Conectarse al servidor")}</dd><dt>Linux</dt><dd>${v.say("Files → Other Locations, with dav:// instead of http://", "Archivos → Otras ubicaciones, con dav:// en vez de http://")}</dd><dt>Windows</dt><dd>${v.say("Explorer → Map network drive. Windows only accepts it with https.", "Explorador → Conectar a unidad de red. Windows solo lo acepta con https.")}</dd><dt>${v.say("Phone", "Móvil")}</dt><dd>${v.say("Any app that knows WebDAV", "Cualquier aplicación que admita WebDAV")}</dd></dl>
+    ${html.each(keys) { k => v.key(k) }}
+    <form class="inline" method="post" action="/do/key">${v.sealed()}<input class="text" name="label" maxlength="60" required autocomplete="off" placeholder="${v.say("My laptop", "Mi portátil")}" aria-label="${v.say("Name of the device", "Nombre del dispositivo")}"><button class="btn">${v.say("New password", "Nueva contraseña")}</button></form></section>
+    <section class="card pad"><h2>${v.say("Language", "Idioma")}</h2>${languages(v.lang)}</section>
+    <section class="card pad"><h2>${v.say("Change your password", "Cambiar tu contraseña")}</h2>
+    <form class="stack" method="post" action="/do/password">${v.sealed()}<input type="hidden" name="username" value="${v.name}" autocomplete="username">
+    <label class="field">${v.say("Current password", "Contraseña actual")}<input name="old" type="password" autocomplete="current-password" required></label>
+    <label class="field">${v.say("New password, 8 characters or more", "Contraseña nueva, de 8 caracteres o más")}<input name="new" type="password" autocomplete="new-password" minlength="8" required></label>
+    <button class="btn">${v.say("Change password", "Cambiar contraseña")}</button></form></section>
+    <section class="card pad"><h2>${v.say("Signed-in browsers", "Sesiones abiertas")}</h2><p class="hint">${v.say("You are signed in on ${venacava.lang.count(s.sessions, "browser", "browsers")}.", "Tienes la sesión abierta en ${venacava.lang.count(s.sessions, "navegador", "navegadores")}.")}</p>
+    <form method="post" action="/do/others">${v.sealed()}<button class="btn">${v.say("Sign out all others", "Cerrar las demás")}</button></form></section>
+    ${html.when(v.admin) { v.people(s.users) }}
+    <p class="hint pad">Vena Cava $VERSION · ${v.say("written in Blood · free software (GPL)", "hecho en Blood · software libre (GPL)")}</p>
+    </div>
+    """)
+}
+
+priv fn View.key(v: View, k: venacava.store.Key) -> html.Html {
+    let used = if k.used == 0 { v.say("Not used yet", "Aún sin usar") } else {
+        let day = v.when(std.time.Timestamp { ns: k.used * 1_000_000_000 })
+        v.say("Used: $day", "Usada: $day")
+    }
+    html"<div class='row-of'><span class='pic words'>${venacava.look.Icon.Device.html()}</span><span class='name'>${k.label}<span class='in'>$used</span></span><form method='post' action='/do/unkey'>${v.sealed()}${hidden("id", k.id)}<button class='btn danger' aria-label='${v.say("Remove", "Quitar")} ${k.label}'>${v.say("Remove", "Quitar")}</button></form></div>"
+}
+
+priv fn View.people(v: View, users: Vec<venacava.store.User>) -> html.Html {
+    html"""
+    <section class="card pad" id="people"><h2>${v.say("People at home", "Personas de la casa")}</h2>
+    <p class="hint">${v.say("Everybody has their own files, which the others can't see.", "Cada persona tiene sus propios archivos y los demás no los ven.")}</p>
+    ${html.each(users) { u => v.person(u) }}
+    <form class="stack" method="post" action="/do/user">${v.sealed()}
+    <label class="field">${v.say("User name: small letters and digits", "Usuario: letras minúsculas y cifras")}<input name="name" autocomplete="off" autocapitalize="none" spellcheck="false" pattern="[a-z0-9][a-z0-9._\\-]*" maxlength="32" required></label>
+    <label class="field">${v.say("Password for the first time", "Contraseña para la primera vez")}<input name="password" type="password" autocomplete="new-password" minlength="8" required></label>
+    <label class="check"><input type="checkbox" name="admin" value="1">${v.say("May manage accounts", "Puede gestionar cuentas")}</label>
+    <button class="btn">${v.say("Add person", "Añadir persona")}</button></form></section>
+    """
+}
+
+priv fn View.person(v: View, u: venacava.store.User) -> html.Html {
+    let role = if u.admin { v.say("Manages accounts", "Gestiona las cuentas") } else { v.say("Uses the cloud", "Usa la nube") }
+    let close = html.when(u.name != v.name) {
+        html"<details class='menu'><summary class='btn danger'>${v.say("Close account", "Cerrar cuenta")}</summary><div class='panel'><form method='post' action='/do/unuser'>${v.sealed()}${hidden("name", u.name)}<p>${v.say("${u.name} will no longer get in. The files are set aside on the server, not deleted.", "${u.name} ya no podrá entrar. Sus archivos se apartan en el servidor, no se borran.")}</p><button class='btn main'>${v.say("Close account", "Cerrar cuenta")}</button></form></div></details>"
+    }
+    html"<div class='row-of'><span class='pic'>${venacava.look.Icon.People.html()}</span><span class='name'>${u.name}<span class='in'>$role</span></span>$close</div>"
+}
+
+// What whoever has a link sees
+
+priv fn public(lang: venacava.lang.Lang, title: str, body: html.Html) -> html.Html {
+    html"""
+    ${head(lang, title)}
+    <body><main class="public"><div class="brand">${brand()}</div>$body${languages(lang)}</main></body>
+    </html>
+    """
+}
+
+pub fn View.shared_file(v: View, base: str, url: str, s: Showing) -> html.Html {
+    let way = html.when(!url.is_empty()) { html"<nav class='crumbs'><a href='$url'>← ${v.say("Back to the folder", "Volver a la carpeta")}</a></nav>" }
+    let e = s.entry
+    public(v.lang, e.name, html"""
+    $way<div class="title"><h1>${e.name}</h1><a class="btn main" href="$base/${e.place.url()}?download=1">${venacava.look.Icon.Down.html()}${v.say("Download", "Descargar")} (${v.lang.size(e.size)})</a></div>
+    ${stage(v.lang, base, s)}
+    """)
+}
+
+pub fn View.shared_folder(v: View, base: str, title: str, l: Listing) -> html.Html {
+    let way = html.when(!l.place.is_top()) { crumbs(base, title, l.place, false) }
+    let name = if l.place.is_top() { title.clone() } else { l.place.name() }
+    let (rows, pager) = v.part(base, l)
+    let list = if l.rows.is_empty() {
+        html"<div class='card none'>${venacava.look.Icon.Folder.html()}<strong>${v.say("This folder is empty", "Esta carpeta está vacía")}</strong></div>"
+    } else {
+        html"<div class='card'><ul class='list'>${html.each(rows) { r => v.row(base, r, false) }}</ul></div>"
+    }
+    public(v.lang, name, html"$way<div class='title'><h1>$name</h1><a class='btn main' href='$base/${l.place.url()}?zip=1'>${venacava.look.Icon.Down.html()}${v.say("Download all", "Descargar todo")}</a></div>$list$pager")
+}
+
+pub fn shared_door(lang: venacava.lang.Lang, token: str, problem: Option<str>) -> html.Html {
+    let title = lang.say("This link has a password", "Este enlace tiene contraseña")
+    door(lang, title, html"""
+    <form method="post" action="/s/$token"><h1>$title</h1>${complaint(problem)}
+    <label class="field">${lang.say("Password", "Contraseña")}<input name="password" type="password" required autofocus></label>
+    <button class="btn main">${lang.say("Open", "Abrir")}</button></form>
+    """)
+}

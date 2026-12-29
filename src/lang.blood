@@ -1,0 +1,71 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 anartz
+/// The languages of the pages: English, and Spanish for those who choose it.
+namespace venacava.lang
+
+@derive(Copy, Eq, Show)
+pub enum Lang {
+    En
+    Es
+}
+
+pub fn Lang.say(l: Lang, en: str, es: str) -> str {
+    match l {
+        .En => en.clone()
+        .Es => es.clone()
+    }
+}
+
+/// How `<html lang>` calls it.
+pub fn Lang.code(l: Lang) -> str { l.say("en", "es") }
+
+/// The language that somebody chose, or English.
+pub fn from_code(code: str) -> Lang { if code == "es" { .Es } else { .En } }
+
+/// `1.4 MB`, or with a comma where that is the custom.
+pub fn Lang.size(l: Lang, bytes: u64) -> str {
+    if bytes < 1000 { return "$bytes B" }
+    let units: Vec<str> = ["kB", "MB", "GB", "TB", "PB", "EB"]
+    let unit: u64 = 0
+    // In tenths of the unit, so that no fraction is needed.
+    let tenths = bytes / 100
+    while tenths >= 9995 && unit + 1 < units.len() {
+        tenths = tenths / 1000
+        unit += 1
+    }
+    let name: view str = units[unit]
+    if tenths >= 100 {
+        "${(tenths + 5) / 10} $name"
+    } else {
+        "${tenths / 10}${l.say(".", ",")}${tenths % 10} $name"
+    }
+}
+
+/// `1 file`, `3 files`.
+pub fn count(n: u64, one: str, many: str) -> str {
+    if n == 1 { "1 $one" } else { "$n $many" }
+}
+
+priv const MONTHS_EN: [str; 12] = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"]
+priv const MONTHS_ES: [str; 12] = ["enero", "febrero", "marzo", "abril", "mayo", "junio", "julio", "agosto", "septiembre", "octubre", "noviembre", "diciembre"]
+
+/// `March 2026`, `Marzo de 2026`.
+pub fn Lang.month(l: Lang, year: i64, month: u64) -> str {
+    let at = std.num.clamp(month, 1, 12) - 1
+    match l {
+        .En => "${MONTHS_EN[at]} $year"
+        .Es => {
+            let name = MONTHS_ES[at].clone()
+            "${std.text.upper(name[0..1])}${name[1..]} de $year"
+        }
+    }
+}
+
+/// `Mar 5, 2026`, `5 mar 2026`.
+pub fn Lang.day(l: Lang, year: i64, month: u64, day: u64) -> str {
+    let at = std.num.clamp(month, 1, 12) - 1
+    match l {
+        .En => "${MONTHS_EN[at][0..3]} $day, $year"
+        .Es => "$day ${MONTHS_ES[at][0..3]} $year"
+    }
+}

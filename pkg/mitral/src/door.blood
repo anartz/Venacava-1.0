@@ -1,0 +1,177 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 anartz
+/// The door of a server: it takes a fresh connection and gives back one that is encrypted.
+namespace mitral
+
+/// Where the certificates come from.
+pub enum Source {
+    /// From nowhere: connections stay as they are, without HTTPS. With this, a program needs no
+    /// second way of doing things for when it stands behind a proxy.
+    Plain
+    /// From an authority of one's own, called `title`. For names that only exist at home.
+    Local { title: str }
+    /// From files that somebody else keeps up to date, in PEM. The chain begins with the server's.
+    Files { chain: str, key: str }
+    /// From a public authority that speaks ACME (RFC 8555), such as Let's Encrypt.
+    Automatic { directory: str, contact: str }
+}
+
+pub struct Settings {
+    pub source: Source
+    /// The names that the server goes by. Clients that don't say whom they want get the first.
+    pub names: Vec<str>
+    /// A folder for this library alone. It is made if it isn't there.
+    pub dir: str
+}
+
+/// What there is to tell about the certificates in use.
+pub struct Status {
+    pub names: Vec<str>
+    /// When they end.
+    pub until: std.time.Timestamp
+    /// The certificate that devices have to install to trust the others, if that is needed.
+    pub authority: Option<str>
+    /// Why the last try to get new ones failed, or empty.
+    pub problem: str
+}
+
+/// What a source gives.
+priv struct Batch { identities: Vec<tls.ServerIdentity>, until: std.time.Timestamp, authority: Option<str> }
+
+priv struct Live { server: Option<tls.TlsServer>, status: Status, made: std.time.Timestamp }
+
+pub struct Door {
+    priv settings: Settings
+    priv live: Mutex<Live>
+}
+
+priv const HOUR: u64 = 3_600_000_000_000
+
+/// Opens a door, with certificates that can be used at once.
+pub fn Door.open(settings: Settings) -> Door needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Trouble } {
+    if settings.names.is_empty() && !(settings.source is .Plain) { fail Trouble.BadName { name: "" } }
+    Door { settings: settings.clone(), live: Mutex.new(gather(settings)?) }
+}
+
+pub fn Door.close(move d: Door) {
+    let Door { live, .. } = move d
+    Live.end(Mutex.into_inner(move live))
+}
+
+/// Begins to agree on keys. What is a plain door never gets here.
+priv fn Live.shake(l: Live, move fd: std.os.Fd, seed: [u8; 32]) -> Option<tls.io.Handshake> needs { std.sys.Net } {
+    if l.server is .Some(s) { return Option.Some(tls.io.Handshake.server_manual(s, move fd, seed)) }
+    std.sys.Net.close_quiet(move fd)
+    .None
+}
+
+priv fn Live.end(move l: Live) {
+    let Live { server, .. } = move l
+    if move server is .Some(s) { tls.TlsServer.close(move s) }
+}
+
+/// Whether connections are encrypted here at all.
+pub fn Door.is_plain(d: Door) -> bool { d.settings.source is .Plain }
+
+/// Whether devices trust the certificates as they are, without installing anything.
+pub fn Door.is_public(d: Door) -> bool { !d.is_plain() && !(d.settings.source is .Local { .. }) }
+
+pub fn Door.status(d: Door) -> Status { d.live.with { mut live => live.status.clone() } }
+
+priv fn gather(settings: Settings) -> Live needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Trouble } {
+    let now = std.sys.Clock.wall()
+    if settings.source is .Plain {
+        return Live { server: .None, status: Status { names: settings.names.clone(), until: std.time.Timestamp { ns: std.i64.MAX }, authority: .None, problem: "" }, made: now }
+    }
+    let batch = match settings.source {
+        .Plain => fail Trouble.Refused { text: "no certificates without HTTPS" }
+        .Local { title } => from_authority(settings, title)?
+        .Files { chain, key } => from_files(settings, chain, key)?
+        .Automatic { .. } => fail Trouble.Refused { text: "automatic certificates aren't written yet" }
+    }
+    let Batch { identities, until, authority } = move batch
+    let server = tls.TlsServer.from_config(tls.ServerConfig { identities: move identities, fallback: .Some(0), alpn: ["http/1.1"] }) catch { e => fail Trouble.Refused { text: "$e" } }
+    Live { server: .Some(move server), status: Status { names: settings.names.clone(), until, authority, problem: "" }, made: now }
+}
+
+priv fn from_authority(settings: Settings, title: str) -> Batch needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Trouble } {
+    let authority = Authority.open(settings.dir, title)?
+    let identities: Vec<tls.ServerIdentity> = Vec.new_linear()
+    for name in settings.names {
+        let made = try authority.issue(name)
+        match move made {
+            .Ok(id) => identities.push(move id)
+            .Err(e) => {
+                for id in move identities { id.wipe() }
+                fail e
+            }
+        }
+    }
+    Batch { identities: move identities, until: leaf_end(), authority: .Some(authority.pem.clone()) }
+}
+
+priv fn from_files(settings: Settings, chain: str, key: str) -> Batch needs { std.sys.Fs } fails { Trouble } {
+    let pem = std.sys.Fs.read(chain) catch { e => fail Trouble.Disk { error: e } }
+    let secret = std.sys.Fs.read(key) catch { e => fail Trouble.Disk { error: e } }
+    defer std.crypto.Wipe.wipe_in_place(mut secret)
+    let certificates = tls.cfg_chain_pem(pem) catch { _ => fail Trouble.Damaged { path: chain.clone() } }
+    let first = tls.Cert.parse(certificates[0]) catch { _ => fail Trouble.Damaged { path: chain.clone() } }
+    let until = std.time.Timestamp { ns: first.not_after * 1_000_000_000 }
+    let id = tls.ServerIdentity.from_pem(pem, secret, settings.names.clone()) catch { e => fail Trouble.Refused { text: "$e" } }
+    let identities: Vec<tls.ServerIdentity> = Vec.new_linear()
+    identities.push(move id)
+    Batch { identities: move identities, until, authority: .None }
+}
+
+/// Renews the certificates in good time, for as long as the program runs. It sleeps nearly all
+/// the time, and belongs into a task of its own.
+pub fn Door.keep(d: Door) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    if d.is_plain() { return }
+    while true {
+        std.sys.Clock.sleep(std.time.Duration { ns: HOUR.to_i64() })
+        if d.is_due() { d.renew() }
+    }
+}
+
+/// Whether two thirds of the time of the certificates are over.
+pub fn Door.is_due(d: Door) -> bool needs { std.sys.Clock } {
+    let now = std.sys.Clock.wall().ns
+    !d.is_plain() && d.live.with { mut live => (now - live.made.ns) / 2 > live.status.until.ns - now }
+}
+
+/// Gets new certificates. Connections that are open keep theirs. If it fails, the old ones stay,
+/// and the status tells why.
+pub fn Door.renew(d: Door) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let got = try gather(d.settings)
+    match move got {
+        .Ok(fresh) => {
+            d.live.with { mut live => std.mem.swap(mut live, mut fresh) }
+            Live.end(move fresh)
+        }
+        .Err(e) => {
+            let text = e.text()
+            d.live.with { mut live => live.status.problem = text.clone() }
+        }
+    }
+}
+
+/// Agrees on keys with whoever called. `deadline` is a time of `Clock.now()` by which that has to
+/// be done. It waits for the client, so it belongs into the task of the connection. Nothing comes
+/// back if the connection was no visit, such as a check by the authority; it is closed then.
+pub fn Door.greet(d: Door, move fd: std.os.Fd, deadline: u64) -> Option<http.Socket>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { std.sys.IoError, tls.Error, Trouble } {
+    if d.is_plain() { return .Some(http.Socket.from_fd(move fd)?) }
+    let seed: [u8; 32] = [0; 32]
+    match try std.sys.Random.bytes(32) {
+        .Ok(raw) => seed = tls.array32(raw)
+        .Err(_) => {
+            std.sys.Net.close_quiet(move fd)
+            fail Trouble.NoRandom
+        }
+    }
+    let begun = d.live.with { mut live => live.shake(move fd, seed) }
+    match move begun {
+        .Some(hs) => .Some(http.Socket.handshake(move hs, deadline)?)
+        .None => .None
+    }
+}

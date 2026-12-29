@@ -1,0 +1,43 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 anartz
+namespace venacava.zipper
+
+const TIME: std.time.Timestamp = std.time.Timestamp { ns: 1_790_000_001_000_000_000 }
+
+priv fn pack(items: Vec<Item>, byte: u8) -> std.bytes.Bytes {
+    let w = Writer.new(venacava.zone.Zone.utc())
+    let out = std.bytes.Bytes.new()
+    for item in items {
+        w.begin(mut out, item)
+        if item.folder { continue }
+        while true {
+            let piece = std.bytes.Bytes.new()
+            piece.resize(std.num.min(w.missing(), BLOCK), byte)
+            w.data(mut out, piece.view_of())
+            if w.missing() == 0 { break }
+        }
+        w.end(mut out, item)
+    }
+    w.finish(mut out)
+    out
+}
+
+test "the length is known beforehand" {
+    let items: Vec<Item> = [
+        Item { path: "a", folder: true, size: 0, modified: TIME },
+        Item { path: "a/empty", folder: false, size: 0, modified: TIME },
+        Item { path: "a/ñ.txt", folder: false, size: 5, modified: TIME },
+        Item { path: "b", folder: false, size: BLOCK, modified: TIME },
+        Item { path: "c", folder: false, size: BLOCK + 1, modified: TIME },
+        Item { path: "d", folder: false, size: 3 * BLOCK, modified: TIME },
+    ]
+    assert pack(items, 7).len() == length(items)
+    assert pack([], 7).len() == 22 && length([]) == 22
+}
+
+test "times before 1980 and after 2107 don't break it" {
+    assert dos_time(std.time.Timestamp { ns: 0 }, venacava.zone.Zone.utc()) == (0, 33)
+    assert dos_time(std.time.Timestamp { ns: std.i64.MAX }, venacava.zone.Zone.utc()).1 != 0
+    let (time, date) = dos_time(TIME, venacava.zone.Zone.utc())
+    assert (date >> 9) + 1980 == 2026 && time < 24 << 11
+}

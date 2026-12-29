@@ -1,0 +1,4 @@
+# What the build and the server leave behind
+/venacava
+/venacava-data/
+*.o

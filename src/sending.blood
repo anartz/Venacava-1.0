@@ -1,0 +1,212 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 anartz
+/// Sends files: whole, in part, packed together or as a small picture.
+namespace venacava.sending
+
+/// What the browser should do with a file.
+@derive(Copy, Eq)
+pub enum Manner {
+    /// Show it, if that is safe.
+    Show
+    /// Save it.
+    Save
+}
+
+/// How a file name goes into a header: once for old programs, and once with all its letters.
+priv fn disposition(manner: Manner, name: str) -> str {
+    let plain = ""
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        // Letters beyond ASCII have several bytes, and all but the first are left out.
+        if b >= 128 && b < 192 { continue }
+        plain.push(if b >= 32 && b < 127 && b != '"' && b != '\\' && b != '%' { name[i..i + 1] } else { "_" })
+    }
+    let whole = ""
+    std.url.encode_component(mut whole, name)
+    "${if manner is .Show { "inline" } else { "attachment" }}; filename=\"$plain\"; filename*=UTF-8''$whole"
+}
+
+/// Whether the client has that version already.
+pub fn has_version(r: venacava.wire.Request, etag: str) -> bool {
+    let known = r.header("If-None-Match") ?? return false
+    known == "*" || known.contains(etag)
+}
+
+/// Sends a file, or the part of it that was asked for: that is how films are skipped through,
+/// and how downloads go on after a break. `forever` is for addresses which change with the file.
+pub fn file(mut c: venacava.wire.Conn, r: venacava.wire.Request, home: venacava.files.Home, e: venacava.files.Entry, manner: Manner, forever: bool)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { venacava.wire.Hangup, venacava.files.Trouble } {
+    let ending = venacava.paths.ending_of(e.name)
+    let kind = venacava.kinds.shown_as(ending)
+    let etag = e.etag()
+    let headers = venacava.wire.Headers.new()
+    headers.set("Content-Type", kind ?? (if ending == "svg" && manner is .Show { "image/svg+xml" } else { "application/octet-stream" }))
+    let how: Manner = if kind.is_none() && ending != "svg" { .Save } else { manner }
+    headers.set("Content-Disposition", disposition(how, e.name))
+    headers.set("X-Content-Type-Options", "nosniff")
+    headers.set("Referrer-Policy", "same-origin")
+    // Readers of PDF don't work within a sandbox. They bring their own.
+    headers.set("Content-Security-Policy", if ending == "pdf" { "frame-ancestors 'self'" } else { "default-src 'none'; style-src 'unsafe-inline'; img-src 'self' data:; media-src 'self'; frame-ancestors 'self'; sandbox" })
+    headers.set("Cache-Control", if forever { "private, max-age=31536000, immutable" } else { "private, no-cache" })
+    headers.set("ETag", etag)
+    headers.set("Last-Modified", http.format_date(e.modified))
+    headers.set("Accept-Ranges", "bytes")
+    if has_version(r, etag) {
+        c.start(304, headers, .Some(0))?
+        return
+    }
+    let from: u64 = 0
+    let to = e.size
+    let status: u16 = 200
+    // A download can only go on if the file is still the same.
+    let same = match r.header("If-Range") { .Some(x) => x == etag, .None => true }
+    if same {
+        match http.parse_byte_range(r.header_or("Range", ""), e.size) {
+            .Satisfied(range) => {
+                from = range.start
+                to = range.end
+                status = 206
+                headers.set("Content-Range", "bytes $from-${to - 1}/${e.size}")
+            }
+            .Unsatisfiable => {
+                headers.set("Content-Range", "bytes */${e.size}")
+                c.start(416, headers, .Some(0))?
+                return
+            }
+            .None | .Ignore => {}
+        }
+    }
+    let fd = home.open(e.place)?
+    defer std.sys.Fs.close_quiet(move fd)
+    c.start(status, headers, .Some(to - from))?
+    if c.is_bare() { return }
+    let piece = std.bytes.Bytes.with_capacity(venacava.wire.PIECE)
+    while from < to {
+        piece.clear()
+        let n = std.sys.Fs.read_at(fd, from, std.num.min(to - from, venacava.wire.PIECE), mut piece) catch { _ => fail venacava.wire.Hangup {} }
+        // It became shorter in the meantime.
+        if n == 0 { fail venacava.wire.Hangup {} }
+        c.send(piece.view_of())?
+        from += n
+    }
+}
+
+/// Sends files and folders as one `.zip`.
+pub fn zip(mut c: venacava.wire.Conn, home: venacava.files.Home, roots: Vec<venacava.paths.Place>, name: str, zone: venacava.zone.Zone)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { venacava.wire.Hangup, venacava.files.Trouble } {
+    let items: Vec<venacava.zipper.Item> = []
+    let places: Vec<venacava.paths.Place> = []
+    let taken = Set<str>.new()
+    for root in roots {
+        let e = home.stat(root)?
+        // Things from several folders can have the same name.
+        let first = e.name.clone()
+        let n: u64 = 2
+        while !e.name.is_empty() && taken.contains(first) {
+            first = venacava.paths.numbered(e.name, n)
+            n += 1
+        }
+        taken.insert(first.clone())
+        if !root.is_top() {
+            items.push(venacava.zipper.Item { path: first.clone(), folder: e.folder, size: if e.folder { 0 } else { e.size }, modified: e.modified })
+            places.push(root.clone())
+        }
+        if !e.folder { continue }
+        let inside: Vec<venacava.paths.Place> = []
+        home.walk(root) { place, folder =>
+            inside.push(place.clone())
+            folder
+        }?
+        for place in inside {
+            let x = home.stat(place) catch { venacava.files.Trouble.Missing => continue, _ => ? }
+            let rest = (place.below(root) ?? continue).text().to_owned()
+            let path = if root.is_top() { rest } else { "$first/$rest" }
+            items.push(venacava.zipper.Item { path, folder: x.folder, size: if x.folder { 0 } else { x.size }, modified: x.modified })
+            places.push(place.clone())
+        }
+    }
+    let headers = venacava.wire.Headers.new()
+    headers.set("Content-Type", "application/zip")
+    headers.set("Content-Disposition", disposition(.Save, "$name.zip"))
+    headers.set("X-Content-Type-Options", "nosniff")
+    headers.set("Cache-Control", "no-store")
+    c.start(200, headers, .Some(venacava.zipper.length(items)))?
+    if c.is_bare() { return }
+    let w = venacava.zipper.Writer.new(zone)
+    let out = std.bytes.Bytes.with_capacity(2 * venacava.wire.PIECE)
+    for i in 0..items.len() {
+        let item = items[i]
+        w.begin(mut out, item)
+        if item.folder { continue }
+        // From here on, there is no way to tell that something went wrong but to break off.
+        let fd = home.open(places[i]) catch { _ => fail venacava.wire.Hangup {} }
+        defer std.sys.Fs.close_quiet(move fd)
+        let at: u64 = 0
+        let piece = std.bytes.Bytes.with_capacity(venacava.zipper.BLOCK)
+        while true {
+            piece.clear()
+            let want = std.num.min(w.missing(), venacava.zipper.BLOCK)
+            while piece.len() < want {
+                let n = std.sys.Fs.read_at(fd, at, want - piece.len(), mut piece) catch { _ => fail venacava.wire.Hangup {} }
+                if n == 0 { fail venacava.wire.Hangup {} }
+                at += n
+            }
+            w.data(mut out, piece.view_of())
+            if out.len() >= venacava.wire.PIECE {
+                c.send(out.view_of())?
+                out.clear()
+            }
+            if w.missing() == 0 { break }
+        }
+        w.end(mut out, item)
+    }
+    w.finish(mut out)
+    c.send(out.view_of())?
+}
+
+/// Larger files aren't read for a small picture.
+priv const MOST: u64 = 100_000_000
+/// How large small pictures are, at most.
+priv const SIDE: u32 = 320
+
+/// Sends the small copy of a picture, and makes it first if need be. `busy` keeps too many from
+/// being made at once, as that takes memory.
+pub fn thumb(mut c: venacava.wire.Conn, r: venacava.wire.Request, home: venacava.files.Home, e: venacava.files.Entry, busy: std.sync.Semaphore)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { venacava.wire.Hangup, venacava.files.Trouble } {
+    let headers = venacava.wire.Headers.new()
+    headers.set("X-Content-Type-Options", "nosniff")
+    // The address changes with the picture.
+    headers.set("Cache-Control", "private, max-age=31536000, immutable")
+    let etag = e.etag()
+    headers.set("ETag", etag)
+    if has_version(r, etag) {
+        c.start(304, headers, .Some(0))?
+        return
+    }
+    let data = match home.thumb(e) {
+        .Some(found) => found
+        .None => make_thumb(home, e, busy)?
+    }
+    if data.is_empty() {
+        headers.set("Content-Type", "image/svg+xml")
+        c.reply(200, headers, venacava.look.no_picture())?
+        return
+    }
+    headers.set("Content-Type", "image/jpeg")
+    c.reply(200, headers, data.view_of())?
+}
+
+priv fn make_thumb(home: venacava.files.Home, e: venacava.files.Entry, busy: std.sync.Semaphore) -> Vec<u8>
+    needs { std.sys.Fs, std.sys.Random } fails { venacava.files.Trouble } {
+    busy.acquire(1)
+    defer busy.release(1)
+    // Somebody else may have made it while this one waited.
+    if home.thumb(e) is .Some(found) { return found }
+    let small: Vec<u8> = []
+    if e.size <= MOST && !e.folder {
+        let whole = home.read_start(e.place, MOST)?
+        small = venacava.picture.shrink(whole.view_of(), SIDE) ?? []
+    }
+    home.keep_thumb(e, small)?
+    small
+}

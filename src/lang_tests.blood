@@ -1,0 +1,30 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 anartz
+namespace venacava.lang
+
+test "English comes first" {
+    assert from_code("") is .En
+    assert from_code("en") is .En
+    assert from_code("de") is .En
+    assert from_code("es") is .Es
+    assert from_code(Lang.Es.code()) is .Es
+}
+
+test "sizes are short and round at the right place" {
+    assert Lang.En.size(0) == "0 B"
+    assert Lang.En.size(999) == "999 B"
+    assert Lang.En.size(1000) == "1.0 kB"
+    assert Lang.Es.size(1440) == "1,4 kB"
+    assert Lang.En.size(9999) == "9.9 kB"
+    assert Lang.En.size(99_900) == "100 kB"
+    assert Lang.En.size(999_499) == "999 kB"
+    assert Lang.En.size(999_500) == "0.9 MB" || Lang.En.size(999_500) == "1.0 MB"
+    assert Lang.En.size(5_000_000_000) == "5.0 GB"
+    assert Lang.En.size(std.u64.MAX) == "18 EB"
+}
+
+test "dates" {
+    assert Lang.En.day(2026, 3, 5) == "Mar 5, 2026"
+    assert Lang.Es.day(2026, 3, 5) == "5 mar 2026"
+    assert Lang.Es.month(2026, 12) == "Diciembre de 2026"
+}

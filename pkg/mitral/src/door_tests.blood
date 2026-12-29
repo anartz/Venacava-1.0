@@ -1,0 +1,86 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 anartz
+namespace mitral
+
+priv const SECOND: u64 = 1_000_000_000
+
+priv fn local(dir: str, names: Vec<str>) -> Settings { Settings { source: .Local { title: "Test" }, names: names.clone(), dir: dir.clone() } }
+
+test "the authority stays the same, so that devices need it only once" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("mitral")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let place = "${dir.path()}/keys"
+        let first = Authority.open(place, "Test")?
+        let again = Authority.open(place, "Another title")?
+        assert first.pem == again.pem && first.key == again.key
+        let id = again.issue("cloud.local")?
+        assert id.names == ["cloud.local"]
+        id.wipe()
+        std.sys.Fs.write_atomic("$place/authority.key", "00")?
+        assert (try Authority.open(place, "Test")) is .Err(.Damaged { .. })
+    }
+}
+
+test "a door needs names, and good ones" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("mitral")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let wrong: Vec<Vec<str>> = [[], ["not a name"], ["localhost", ""]]
+        for names in wrong {
+            match move (try Door.open(local(dir.path(), names))) {
+                .Ok(d) => {
+                    Door.close(move d)
+                    assert false
+                }
+                .Err(e) => assert e is .BadName { .. }
+            }
+        }
+    }
+}
+
+/// Lets one client in and greets it. The answer is what went wrong.
+priv fn welcome(d: Door, listener: std.os.Fd) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    let fd = std.sys.Net.accept(listener) catch { _ => return "nobody came" }
+    let got = d.greet(move fd, std.sys.Clock.now() + 10 * SECOND) catch { _ => return "no agreement" }
+    let s = got ?? return "no visit"
+    let told: Option<()> = try s.write_all("welcome\n", std.sys.Clock.now() + 10 * SECOND)
+    s.close()
+    if told.is_some() { "" } else { "nothing sent" }
+}
+
+/// Calls as a browser would that trusts `authority`, and answers what it was told.
+priv fn visit(listener: std.os.Fd, authority: str) -> str needs { std.sys.Host } fails { std.sys.IoError, tls.Error, tls.BadServerName, std.os.Errno, std.io.TooLong, std.Malformed } {
+    let roots = tls.TrustStore.from_pem(authority)?
+    let seed = tls.array32(std.sys.Random.bytes(32)?)
+    let config = tls.ClientConfig { server_name: tls.ServerName.parse("localhost")?, roots, alpn: ["http/1.1"] }
+    let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(std.sys.Net.local_port(listener)?), .None)?
+    let hs = tls.io.Handshake.client_manual(move config, move fd, seed, std.sys.Clock.wall())
+    let c = http.Socket.handshake(move hs, std.sys.Clock.now() + 10 * SECOND)?
+    defer http.Socket.close(move c)
+    c.read_line_str(100, std.sys.Clock.now() + 10 * SECOND)? ?? ""
+}
+
+test "a client gets in, also after the certificates changed" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("mitral")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let d = Door.open(local(dir.path(), ["localhost", "127.0.0.1"]))?
+        defer Door.close(move d)
+        let listener = http.listen_on(http.LOOPBACK, 0)?
+        defer std.sys.Net.close_quiet(move listener)
+        for round in 0..2 {
+            let before = d.status()
+            assert before.problem.is_empty() && before.names.len() == 2
+            let due = d.is_due()
+            assert !due
+            scope {
+                let host = fork { welcome(d, listener) }
+                let heard = visit(listener, before.authority ?? "") ?? "not let in"
+                let trouble = host.join_ok()
+                assert trouble == "" && heard == "welcome"
+            }
+            d.renew()
+        }
+    }
+}

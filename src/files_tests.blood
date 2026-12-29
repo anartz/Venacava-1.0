@@ -1,0 +1,140 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 anartz
+namespace venacava.files
+
+priv fn at(s: str) -> venacava.paths.Place { venacava.paths.Place.parse(s) ?? venacava.paths.Place.top() }
+
+/// The folders of a new user, on the real disk.
+priv fn home_in(dir: std.r#test.TempDir) -> Home needs { std.sys.Fs } fails { std.sys.IoError, Trouble } {
+    std.sys.Fs.make_dir_all("${dir.path()}/users")?
+    let h = Home.of(dir.path(), "ana")
+    h.prepare()?
+    h
+}
+
+priv fn incoming(h: Home, text: str) -> Incoming needs { std.sys.Fs, std.sys.Random } fails { Trouble } {
+    let f = h.receive()?
+    errdefer Incoming.drop(move f)
+    f.write(text)?
+    f
+}
+
+priv fn write(h: Home, place: str, text: str) needs { std.sys.Fs, std.sys.Random } fails { Trouble } {
+    let _ = h.replace(incoming(h, text)?, at(place), .None)?
+}
+
+priv fn read(h: Home, place: str) -> str needs { std.sys.Fs } {
+    (h.read_start(at(place), 1000) ?? std.bytes.Bytes.new()).into_str_lossy()
+}
+
+priv fn names(h: Home, folder: str) -> str needs { std.sys.Fs } fails { Trouble } {
+    let all: Vec<str> = []
+    for e in h.list(at(folder))? { all.push(e.name.clone()) }
+    all.sort()
+    std.text.join(all, "|")
+}
+
+test "a taken name gets a number and nothing is overwritten" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("venacava")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let h = home_in(dir)?
+        for i in 0..3 {
+            let _ = h.keep(incoming(h, "v$i")?, at(""), "a.txt", .None)?
+        }
+        assert names(h, "")? == "a (2).txt|a (3).txt|a.txt"
+        assert read(h, "a.txt") == "v0"
+        assert read(h, "a (3).txt") == "v2"
+    }
+}
+
+test "replacing keeps the name and tells whether there was one" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("venacava")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let h = home_in(dir)?
+        write(h, "a.txt", "one")?
+        assert h.replace(incoming(h, "two")?, at("a.txt"), .Some(std.time.Timestamp { ns: 1_000_000_000_000_000_000 }))?
+        assert read(h, "a.txt") == "two"
+        assert h.stat(at("a.txt"))?.modified.ns == 1_000_000_000_000_000_000
+        assert std.sys.Fs.list("${dir.path()}/users/ana/tmp")?.is_empty()
+    }
+}
+
+test "folders move, copy and refuse to go into themselves" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("venacava")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let h = home_in(dir)?
+        h.make_path(at("a/b"))?
+        h.make_folder(at("c"))?
+        write(h, "a/b/x.txt", "x")?
+        assert (try h.move_into(at("a"), at("a/b"))) is .Err(Trouble.IntoItself)
+        assert (try h.copy_into(at("a"), at("a"), "a")) is .Err(Trouble.IntoItself)
+        assert (try h.rename(at("a"), at("a/b/z"))) is .Err(Trouble.IntoItself)
+        assert (try h.rename(at("a"), at("c"))) is .Err(Trouble.Exists)
+        assert (try h.make_folder(at("c"))) is .Err(Trouble.Exists)
+        assert (try h.make_folder(at("nowhere/c"))) is .Err(Trouble.Missing)
+        assert h.copy_into(at("a"), at("c"), "a")?.text() == "c/a"
+        assert read(h, "c/a/b/x.txt") == "x"
+        assert h.move_into(at("a"), at("c"))?.text() == "c/a (2)"
+        assert names(h, "")? == "c"
+        assert read(h, "c/a (2)/b/x.txt") == "x"
+        assert h.copy_into(at("c/a/b/x.txt"), at("c/a/b"), "x.txt")?.text() == "c/a/b/x (2).txt"
+    }
+}
+
+test "the trash gives things back, also when their folder or name is gone" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("venacava")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let h = home_in(dir)?
+        h.make_path(at("a/b"))?
+        write(h, "a/b/x.txt", "x")?
+        let id = h.discard(at("a/b/x.txt"))?
+        assert names(h, "a/b")? == ""
+        assert h.discarded()?.len() == 1
+        write(h, "a/b/x.txt", "new")?
+        assert h.restore(id)?.text() == "a/b/x (2).txt"
+        assert h.discarded()?.is_empty()
+        let second = h.discard(at("a/b/x.txt"))?
+        let _ = h.discard(at("a"))?
+        assert h.restore(second)?.text() == "a/b/x.txt"
+        assert read(h, "a/b/x.txt") == "new"
+        assert (try h.restore("../../ana")) is .Err(Trouble.Missing)
+        assert (try h.destroy("..")) is .Err(Trouble.Missing)
+        assert (try h.discard(at(""))) is .Err(Trouble.NotAllowed)
+        h.empty_trash()?
+        assert h.discarded()?.is_empty()
+    }
+}
+
+test "search ignores case and accents and leaves hidden files out" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("venacava")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let h = home_in(dir)?
+        h.make_path(at("Vacaciones/.secret"))?
+        write(h, "Vacaciones/Camión rojo.JPG", "x")?
+        write(h, "Vacaciones/.secret/camion.txt", "x")?
+        write(h, "otro.txt", "x")?
+        assert h.search("camion", 10)?.len() == 1
+        assert h.search("ROJO cami", 10)?.len() == 1
+        assert h.search("vacaciones", 10)?.len() == 1
+        assert h.search("  ", 10)?.is_empty()
+        assert h.usage()?.files == 3
+    }
+}
+
+test "links don't lead the walk astray" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("venacava")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let h = home_in(dir)?
+        h.make_folder(at("a"))?
+        std.sys.Fs.symlink(h.files(), "${h.files()}/a/loop")?
+        write(h, "a/x.txt", "x")?
+        assert h.search("x", 10)?.len() == 1
+        assert h.usage()?.files == 1
+    }
+}

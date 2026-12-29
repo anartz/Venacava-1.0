@@ -1,0 +1,565 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 anartz
+/// Who may come in, and to what: accounts, sessions, passwords for devices and shared links.
+/// All of it is one JSON file, which is written anew whenever something changes.
+namespace venacava.store
+
+/// A password for one device or program, which can be taken back without changing the real one.
+@derive(std.Json)
+pub struct Key {
+    pub id: str
+    pub label: str
+    pub hash: str
+    pub made: i64
+    pub used: i64
+}
+
+@derive(std.Json)
+pub struct User {
+    pub name: str
+    pub password: str
+    pub admin: bool
+    pub made: i64
+    pub keys: Vec<Key>
+}
+
+/// Only a hash of what the browser holds is kept, so nobody can sign in with this file.
+@derive(std.Json)
+pub struct Session {
+    pub hash: str
+    pub user: str
+    pub made: i64
+    pub seen: i64
+    pub agent: str
+}
+
+/// A link that opens a file or folder to whoever has it.
+@derive(std.Json)
+pub struct Share {
+    pub token: str
+    pub user: str
+    pub place: str
+    /// Empty if there is none.
+    pub password: str
+    /// 0 if the link has no end.
+    pub until: i64
+    pub made: i64
+}
+
+@derive(std.Json)
+priv struct Saved {
+    version: u64
+    users: Vec<User>
+    sessions: Vec<Session>
+    shares: Vec<Share>
+}
+
+/// How often somebody failed to sign in, and until when they have to wait.
+priv struct Tries { who: str, failed: u64, until: u64 }
+
+/// A name and password that were right a moment ago. Programs that mount the files send them
+/// with every request, and checking them properly each time would take too long.
+priv struct Known { hash: str, user: str, until: u64 }
+
+priv struct Live {
+    saved: Saved
+    tries: Vec<Tries>
+    known: Vec<Known>
+}
+
+pub struct Store {
+    priv data: str
+    priv live: Mutex<Live>
+    priv writing: std.sync.Semaphore
+    /// Checking a password takes 19 MB. So many at once and no more.
+    priv checks: std.sync.Semaphore
+    /// Takes part in the hashes of `known`, and is another one each time the program starts.
+    priv boot: str
+}
+
+@derive(Copy, Eq, Show)
+pub enum Trouble {
+    BadName
+    NameTaken
+    ShortPassword
+    WrongPassword
+    /// Too many tries. So many seconds have to pass until the next one.
+    Wait { seconds: u64 }
+    Missing
+    /// There has to be one user who can manage the others.
+    LastAdmin
+    NotSaved
+}
+
+priv const VERSION: u64 = 1
+priv const DAY: i64 = 86_400
+/// How long a browser stays signed in without coming back, in seconds.
+pub const SESSION_TIME: i64 = 30 * DAY
+pub const MIN_PASSWORD: u64 = 8
+priv const SECOND: u64 = 1_000_000_000
+
+pub fn Store.open(data: str) -> Store
+    needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError, std.Malformed, std.json.Bad, venacava.files.Trouble } {
+    let path = "$data/venacava.json"
+    let saved = if std.sys.Fs.exists(path)? {
+        let text = std.sys.Fs.read_text(path)?
+        std.json.decode<Saved>(text)?
+    } else {
+        Saved { version: VERSION, users: [], sessions: [], shares: [] }
+    }
+    Store {
+        data: data.clone()
+        live: Mutex.new(Live { saved, tries: [], known: [] })
+        writing: std.sync.Semaphore.new(1)
+        checks: std.sync.Semaphore.new(2)
+        boot: venacava.files.token(32)?
+    }
+}
+
+/// Everything is saved already, so this only gives the memory back.
+pub fn Store.close(move s: Store) {
+    let Store { live, .. } = move s
+    let _ = Mutex.into_inner(move live)
+}
+
+priv fn now() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 1_000_000_000 }
+
+/// Changes what is saved. That counts only once it is on the disk, so that nobody is told that
+/// something was saved which is gone after the next start.
+priv fn Store.change<R>(s: Store, edit: (mut Saved) -> R fails E) -> R needs { std.sys.Fs } fails { Trouble, E } {
+    // One change at a time. Reading goes on meanwhile.
+    s.writing.acquire(1)
+    defer s.writing.release(1)
+    let next = s.live.with { mut live => live.saved.clone() }
+    let result = edit(mut next)?
+    std.sys.Fs.write_durable("${s.data}/venacava.json", std.json.encode(next), .Ordered) catch {
+        std.sys.IoError { .. } => fail Trouble.NotSaved
+    }
+    s.live.with { mut live => live.saved = next.clone() }
+    result
+}
+
+// Passwords
+
+priv const MEMORY: u32 = 19_456
+priv const ROUNDS: u32 = 2
+
+priv fn Store.hash_password(s: Store, password: str) -> str needs { std.sys.Random } fails { Trouble } {
+    let salt = std.sys.Random.bytes(16) catch { _ => fail Trouble.NotSaved }
+    let hash = s.checks.with_permit(1) { std.crypto.argon2id(password, salt, MEMORY, ROUNDS, 1, 32) ?? [] }
+    if hash.len() != 32 { fail Trouble.NotSaved }
+    "argon2id:$MEMORY:$ROUNDS:${std.enc.hex_str(salt)}:${std.enc.hex_str(hash)}"
+}
+
+/// Whether `password` is the one that `kept` was made of.
+priv fn Store.is_password(s: Store, password: str, kept: str) -> bool {
+    let parts = kept.split(":")
+    if parts.len() != 5 || parts[0] != "argon2id" { return false }
+    let memory = std.num.parse_u64(parts[1]) ?? 0
+    let rounds = std.num.parse_u64(parts[2]) ?? 0
+    let salt = std.enc.hex_decode_vec(parts[3]) ?? []
+    let want = std.enc.hex_decode_vec(parts[4]) ?? []
+    if want.len() != 32 || memory > 1_048_576 || rounds > 100 { return false }
+    let have = s.checks.with_permit(1) {
+        std.crypto.argon2id(password, salt, memory.to_u32(), rounds.to_u32(), 1, 32) ?? []
+    }
+    std.crypto.ct_eq(have, want)
+}
+
+/// How long to wait after so many failures: not at all for a few typing errors, and then twice
+/// as long each time, up to a minute.
+priv fn pause(failed: u64) -> u64 {
+    if failed < 5 { 0 } else { std.num.min(1u64 << std.num.min(failed - 4, 6), 60) }
+}
+
+priv fn Store.check_wait(s: Store, who: str) needs { std.sys.Clock } fails { Trouble } {
+    let time = std.sys.Clock.now()
+    let left = s.live.with { mut live =>
+        for t in live.tries {
+            if t.who == who && t.until > time { return (t.until - time) / SECOND + 1 }
+        }
+        0
+    }
+    if left > 0 { fail Trouble.Wait { seconds: left } }
+}
+
+priv fn Store.note_try(s: Store, who: str, right: bool) needs { std.sys.Clock } {
+    let time = std.sys.Clock.now()
+    s.live.with { mut live =>
+        for i in 0..live.tries.len() {
+            if live.tries[i].who != who { continue }
+            if right {
+                let _ = live.tries.swap_remove(i) ?? continue
+                return
+            }
+            let failed = live.tries[i].failed + 1
+            live.tries[i].failed = failed
+            live.tries[i].until = time + pause(failed) * SECOND
+            return
+        }
+        if !right { live.tries.push(Tries { who: who.clone(), failed: 1, until: 0 }) }
+    }
+}
+
+/// Whether that is the password of that user. `door` keeps the failures of programs apart from
+/// those of people, as a program with an old password would otherwise lock its owner out.
+priv fn Store.admit(s: Store, door: str, name: str, password: str) -> bool needs { std.sys.Clock } fails { Trouble } {
+    let kept = s.live.with { mut live =>
+        for u in live.saved.users {
+            if u.name == name { return u.password.clone() }
+        }
+        ""
+    }
+    // All names that don't exist share one count, so that they can't fill the memory.
+    let who = if kept.is_empty() { "$door:" } else { "$door:$name" }
+    s.check_wait(who)?
+    let right = if kept.is_empty() {
+        // Takes as long as for one that exists, so that the time doesn't tell which ones do.
+        let _ = s.is_password(password, "argon2id:$MEMORY:$ROUNDS:00000000000000000000000000000000:${"00".repeat(32)}")
+        false
+    } else {
+        s.is_password(password, kept)
+    }
+    s.note_try(who, right)
+    right
+}
+
+// Accounts
+
+/// What can be a user's name: it is also the name of a folder.
+pub fn is_user_name(name: str) -> bool {
+    if name.is_empty() || name.len() > 32 || !std.text.is_ascii_alnum(name.byte(0)) { return false }
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if !(std.text.is_ascii_lower(b) || std.text.is_ascii_digit(b) || b == '-' || b == '_' || b == '.') { return false }
+    }
+    true
+}
+
+pub fn Store.is_new(s: Store) -> bool { s.live.with { mut live => live.saved.users.is_empty() } }
+
+pub fn Store.users(s: Store) -> Vec<User> { s.live.with { mut live => live.saved.users.clone() } }
+
+pub fn Store.home(s: Store, user: str) -> venacava.files.Home { venacava.files.Home.of(s.data, user) }
+
+/// Makes an account. `first` is for the first one only, and fails once there is any.
+pub fn Store.add_user(s: Store, name: str, password: str, admin: bool, first: bool)
+    needs { std.sys.Fs, std.sys.Random, std.sys.Clock } fails { Trouble } {
+    if !is_user_name(name) { fail Trouble.BadName }
+    if password.char_count() < MIN_PASSWORD { fail Trouble.ShortPassword }
+    let hash = s.hash_password(password)?
+    let made = now()
+    s.home(name).prepare() catch { _ => fail Trouble.NotSaved }
+    s.change { mut saved =>
+        if first && !saved.users.is_empty() { fail Trouble.NameTaken }
+        for u in saved.users {
+            if u.name == name { fail Trouble.NameTaken }
+        }
+        saved.users.push(User { name: name.clone(), password: hash.clone(), admin, made, keys: [] })
+    }?
+}
+
+/// Closes an account. The files go aside and aren't deleted.
+pub fn Store.remove_user(s: Store, name: str) needs { std.sys.Fs, std.sys.Clock } fails { Trouble } {
+    s.change { mut saved =>
+        let admins: u64 = 0
+        let found = false
+        for u in saved.users {
+            if u.name == name { found = true } else if u.admin { admins += 1 }
+        }
+        if !found { fail Trouble.Missing }
+        if admins == 0 { fail Trouble.LastAdmin }
+        saved.users.retain { u => u.name != name }
+        saved.sessions.retain { x => x.user != name }
+        saved.shares.retain { x => x.user != name }
+    }?
+    s.forget(name)
+    std.sys.Fs.create_dir_mode("${s.data}/removed", 0o700) ?? ()
+    std.sys.Fs.rename("${s.data}/users/$name", "${s.data}/removed/$name-${now()}") catch { std.sys.IoError { .. } => fail Trouble.NotSaved }
+}
+
+priv fn Store.forget(s: Store, name: str) {
+    s.live.with { mut live => live.known.retain { k => k.user != name } }
+}
+
+/// Changes a password, and signs out all browsers of that user but the one with `keep`.
+pub fn Store.set_password(s: Store, name: str, password: str, keep: str)
+    needs { std.sys.Fs, std.sys.Random } fails { Trouble } {
+    if password.char_count() < MIN_PASSWORD { fail Trouble.ShortPassword }
+    let hash = s.hash_password(password)?
+    let kept = hash_of(keep)
+    s.change { mut saved =>
+        let found = false
+        for i in 0..saved.users.len() {
+            if saved.users[i].name == name {
+                saved.users[i].password = hash.clone()
+                found = true
+            }
+        }
+        if !found { fail Trouble.Missing }
+        saved.sessions.retain { x => x.user != name || x.hash == kept }
+    }?
+    s.forget(name)
+}
+
+/// Fails unless that is the user's password.
+pub fn Store.confirm(s: Store, name: str, password: str) needs { std.sys.Clock } fails { Trouble } {
+    if !s.admit("web", name, password)? { fail Trouble.WrongPassword }
+}
+
+// Sessions
+
+/// For texts that are too long and too random to be guessed. Those don't need a slow hash.
+priv fn hash_of(secret: str) -> str {
+    let hash = std.hash.blake3(secret)
+    std.enc.hex_str(hash)
+}
+
+/// Who a request comes from.
+pub struct Visitor {
+    pub name: str
+    pub admin: bool
+    /// Every form has to send this along. Other websites can't know it, so they can't make
+    /// the browser send a form in the user's name.
+    pub seal: str
+    /// What the browser holds.
+    pub token: str
+}
+
+/// Signs somebody in. The answer goes to the browser as a cookie.
+pub fn Store.sign_in(s: Store, name: str, password: str, agent: str) -> str
+    needs { std.sys.Fs, std.sys.Random, std.sys.Clock } fails { Trouble } {
+    s.confirm(name, password)?
+    let token = venacava.files.token(32) catch { _ => fail Trouble.NotSaved }
+    let hash = hash_of(token)
+    let time = now()
+    let short = agent[0..agent.floor_char_boundary(std.num.min(agent.len(), 200))].clone()
+    s.change { mut saved =>
+        saved.sessions.retain { x => x.seen + SESSION_TIME > time }
+        saved.sessions.push(Session { hash: hash.clone(), user: name.clone(), made: time, seen: time, agent: short.clone() })
+    }?
+    token
+}
+
+pub fn Store.visitor(s: Store, token: str) -> Option<Visitor> needs { std.sys.Fs, std.sys.Clock } {
+    if token.is_empty() { return .None }
+    let hash = hash_of(token)
+    let time = now()
+    let stale = false
+    let found = s.live.with { mut live =>
+        for x in live.saved.sessions {
+            if x.hash != hash || x.seen + SESSION_TIME <= time { continue }
+            stale = x.seen + DAY < time
+            for u in live.saved.users {
+                if u.name == x.user {
+                    return Option.Some(Visitor { name: u.name.clone(), admin: u.admin, seal: seal_of(token), token: token.clone() })
+                }
+            }
+        }
+        .None
+    }
+    if stale && found.is_some() {
+        // If that can't be saved, it is tried again next time.
+        s.change { mut saved =>
+            for i in 0..saved.sessions.len() {
+                if saved.sessions[i].hash == hash { saved.sessions[i].seen = time }
+            }
+        } ?? ()
+    }
+    found
+}
+
+priv fn seal_of(token: str) -> str {
+    let hash = std.hash.blake3_derive_key("venacava 2026 seal of forms", token)
+    std.enc.hex_str(hash[0..16])
+}
+
+pub fn Store.sign_out(s: Store, token: str) needs { std.sys.Fs } fails { Trouble } {
+    let hash = hash_of(token)
+    s.change { mut saved => saved.sessions.retain { x => x.hash != hash } }?
+}
+
+/// Signs out all browsers of a user but the one with `keep`.
+pub fn Store.sign_out_others(s: Store, name: str, keep: str) needs { std.sys.Fs } fails { Trouble } {
+    let hash = hash_of(keep)
+    s.change { mut saved => saved.sessions.retain { x => x.user != name || x.hash == hash } }?
+}
+
+pub fn Store.sessions(s: Store, name: str) -> u64 needs { std.sys.Clock } {
+    let time = now()
+    s.live.with { mut live =>
+        let n: u64 = 0
+        for x in live.saved.sessions {
+            if x.user == name && x.seen + SESSION_TIME > time { n += 1 }
+        }
+        n
+    }
+}
+
+// Devices
+
+/// Makes a password for a device. It can't be shown again later, as only its hash is kept.
+pub fn Store.add_key(s: Store, name: str, label: str) -> str
+    needs { std.sys.Fs, std.sys.Random, std.sys.Clock } fails { Trouble } {
+    let secret = readable_secret()?
+    let id = venacava.files.token(8) catch { _ => fail Trouble.NotSaved }
+    let key = Key { id, label: label.clone(), hash: hash_of(secret), made: now(), used: 0 }
+    s.change { mut saved =>
+        for i in 0..saved.users.len() {
+            if saved.users[i].name == name {
+                saved.users[i].keys.push(key.clone())
+                return
+            }
+        }
+        fail Trouble.Missing
+    }?
+    secret
+}
+
+/// Twenty letters and digits, in groups. Those that look alike aren't among them.
+priv fn readable_secret() -> str needs { std.sys.Random } fails { Trouble } {
+    let letters = "abcdefghjkmnpqrstuvwxyz23456789"
+    let out = ""
+    let n: u64 = 0
+    while n < 20 {
+        let raw = std.sys.Random.bytes(32) catch { _ => fail Trouble.NotSaved }
+        for b in raw {
+            // Above that, some letters would come up more often than others.
+            if b >= 248 || n >= 20 { continue }
+            if n > 0 && n % 5 == 0 { out.push("-") }
+            out.push_byte(letters.byte(b.to_u64() % letters.len()))
+            n += 1
+        }
+    }
+    out
+}
+
+pub fn Store.remove_key(s: Store, name: str, id: str) needs { std.sys.Fs } fails { Trouble } {
+    s.change { mut saved =>
+        for i in 0..saved.users.len() {
+            if saved.users[i].name == name { saved.users[i].keys.retain { k => k.id != id } }
+        }
+    }?
+    s.forget(name)
+}
+
+/// Whether a program may see that user's files, with the password of a device or the real one.
+pub fn Store.admit_device(s: Store, name: str, secret: str) -> bool needs { std.sys.Fs, std.sys.Clock } fails { Trouble } {
+    let time = now()
+    let hash = hash_of(secret)
+    let quick = hash_of("${s.boot}\n$name\n$secret")
+    let tick = std.sys.Clock.now()
+    let stale = false
+    let known = s.live.with { mut live =>
+        for k in live.known {
+            if k.hash == quick && k.user == name && k.until > tick { return true }
+        }
+        for u in live.saved.users {
+            if u.name != name { continue }
+            for k in u.keys {
+                if k.hash == hash {
+                    stale = k.used + DAY < time
+                    return true
+                }
+            }
+        }
+        false
+    }
+    if known {
+        if stale {
+            s.change { mut saved =>
+                for i in 0..saved.users.len() {
+                    if saved.users[i].name != name { continue }
+                    for j in 0..saved.users[i].keys.len() {
+                        if saved.users[i].keys[j].hash == hash { saved.users[i].keys[j].used = time }
+                    }
+                }
+            } ?? ()
+        }
+        return true
+    }
+    if !s.admit("device", name, secret)? { return false }
+    s.live.with { mut live =>
+        live.known.retain { k => k.until > tick }
+        live.known.push(Known { hash: quick.clone(), user: name.clone(), until: tick + 600 * SECOND })
+    }
+    true
+}
+
+// Shared links
+
+pub fn Store.add_share(s: Store, user: str, place: venacava.paths.Place, password: str, days: i64) -> str
+    needs { std.sys.Fs, std.sys.Random, std.sys.Clock } fails { Trouble } {
+    let hash = if password.is_empty() { "" } else { s.hash_password(password)? }
+    let token = venacava.files.token(12) catch { _ => fail Trouble.NotSaved }
+    let made = now()
+    let share = Share {
+        token: token.clone()
+        user: user.clone()
+        place: place.text().to_owned()
+        password: hash
+        until: if days > 0 { made + days * DAY } else { 0 }
+        made
+    }
+    s.change { mut saved =>
+        saved.shares.retain { x => x.until == 0 || x.until > made }
+        saved.shares.push(share.clone())
+    }?
+    token
+}
+
+pub fn Store.remove_share(s: Store, user: str, token: str) needs { std.sys.Fs } fails { Trouble } {
+    s.change { mut saved => saved.shares.retain { x => x.user != user || x.token != token } }?
+}
+
+/// The links of a user, the latest first. With a `place`, only those to it.
+pub fn Store.shares(s: Store, user: str, place: Option<venacava.paths.Place>) -> Vec<Share> needs { std.sys.Clock } {
+    let time = now()
+    let out: Vec<Share> = s.live.with { mut live => live.saved.shares.filter { x => x.user == user && (x.until == 0 || x.until > time) } }
+    if place is .Some(p) { out.retain { x => x.place == p.text() } }
+    out.reverse()
+    out
+}
+
+pub fn Store.share(s: Store, token: str) -> Option<Share> needs { std.sys.Clock } {
+    let time = now()
+    s.live.with { mut live =>
+        for x in live.saved.shares {
+            if x.token == token && (x.until == 0 || x.until > time) { return Option.Some(x.clone()) }
+        }
+        .None
+    }
+}
+
+/// Fails unless that is the password of the link.
+pub fn Store.open_share(s: Store, share: Share, password: str) needs { std.sys.Clock } fails { Trouble } {
+    let who = "share:${share.token}"
+    s.check_wait(who)?
+    let right = s.is_password(password, share.password)
+    s.note_try(who, right)
+    if !right { fail Trouble.WrongPassword }
+}
+
+/// What a browser holds once it gave the password of a link. It ends with the password.
+pub fn Share.pass(x: Share) -> str {
+    let hash = std.hash.blake3_derive_key("venacava 2026 pass of a shared link", "${x.token} ${x.password}")
+    std.enc.hex_str(hash)
+}
+
+/// Lets the links to something, or to what is in it, follow it to its new place.
+pub fn Store.follow(s: Store, user: str, from: venacava.paths.Place, to: venacava.paths.Place) needs { std.sys.Fs } fails { Trouble } {
+    let any = s.live.with { mut live =>
+        for x in live.saved.shares {
+            if x.user == user && (venacava.paths.Place.parse(x.place) ?? continue).is_within(from) { return true }
+        }
+        false
+    }
+    if !any { return }
+    s.change { mut saved =>
+        for i in 0..saved.shares.len() {
+            if saved.shares[i].user != user { continue }
+            let place = venacava.paths.Place.parse(saved.shares[i].place) ?? continue
+            if place.below(from) is .Some(rest) { saved.shares[i].place = rest.under(to).text().to_owned() }
+        }
+    }?
+}

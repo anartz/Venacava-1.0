@@ -1,0 +1,7 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 anartz
+Workspace {
+    members: [".", "pkg/mitral"]
+    toolchain: "0.0.23"
+    grants: [Grant { via: ["http", "schedule"], caps: [.Clock] }]
+}

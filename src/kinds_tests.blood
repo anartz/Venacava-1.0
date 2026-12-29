@@ -1,0 +1,18 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 anartz
+namespace venacava.kinds
+
+test "kinds go by the ending, whatever its case" {
+    assert of("Beach.JPG") is .Photo
+    assert of("film.mkv") is .Film
+    assert of("song.flac") is .Sound
+    assert of("notes.md") is .Text
+    assert !(of("archive.tar.gz") is .Text) && !(of("no ending") is .Photo)
+}
+
+test "what could run code is never shown as itself" {
+    for ending in ["html", "htm", "xhtml", "svg", "xml", "js"] {
+        let shown = shown_as(ending) ?? "application/octet-stream"
+        assert !shown.contains("html") && !shown.contains("svg") && !shown.contains("xml") && !shown.contains("javascript")
+    }
+}

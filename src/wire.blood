@@ -1,0 +1,407 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 anartz
+/// One HTTP/1.1 connection. Bodies go through it in pieces, both ways, so that a file of any
+/// size takes no more memory than a small one.
+namespace venacava.wire
+
+/// The client left, was too slow, or sent something that isn't HTTP. There is nobody to answer.
+@derive(Copy, Eq, Show)
+pub struct Hangup {}
+
+/// A request's first part, before its body.
+pub struct Request {
+    /// As the client sent it: `GET`, but also `PROPFIND` and the other verbs of WebDAV.
+    pub method: str
+    /// Still percent-encoded, with its leading `/`.
+    pub path: str
+    pub query: str
+    /// Whether it came encrypted, over a connection of this server's own.
+    pub secure: bool
+    priv head: http.RequestHead
+    priv raw: std.bytes.Bytes
+}
+
+/// The value of a header, or nothing if the client didn't send it.
+pub fn Request.header(r: Request, name: str) -> Option<str> {
+    let raw: [u8] = r.raw.view_of()
+    let span = http.header(raw, r.head, name) catch { std.NotFound {} => return .None }
+    let from = span.off.to_u64()
+    let text = std.text.from_utf8_slice(raw[from..from + span.len.to_u64()]) catch { std.Malformed { .. } => return .None }
+    .Some(text.trim())
+}
+
+/// A header's value, with `other` in place of one that is missing.
+pub fn Request.header_or(r: Request, name: str, other: str) -> str {
+    r.header(name) ?? other.clone()
+}
+
+/// Whether the client asked for the head of the answer only.
+pub fn Request.head_only(r: Request) -> bool { r.method == "HEAD" }
+
+/// A parameter of the query, or an empty text.
+pub fn Request.param(r: Request, name: str) -> str {
+    std.url.query_param(r.query, name) ?? ""
+}
+
+/// What is left to read of the body that belongs to the request being answered.
+@derive(Copy, Eq)
+priv enum Body {
+    None
+    Sized
+    Chunked
+}
+
+pub linear struct Conn {
+    priv socket: http.Socket
+    priv rx: std.bytes.Bytes
+    priv body: Body
+    priv left: u64
+    priv decoder: http.ChunkedDecoder
+    priv expects_continue: bool
+    priv keep: bool
+    /// Whether the client can unpack gzip.
+    priv unpacks: bool
+    priv started: bool
+    priv bare: bool
+    priv chunked: bool
+    priv owed: u64
+}
+
+const SECOND: u64 = 1_000_000_000
+/// How long a kept connection may stay silent. Short, as each one holds a worker.
+priv const IDLE: u64 = 15 * SECOND
+/// The same when many others want a worker.
+priv const IDLE_IN_A_CROWD: u64 = SECOND
+/// How long the head of a request may take once it has begun.
+priv const HEAD_TIME: u64 = 15 * SECOND
+/// How long one piece of a body may take, in either direction.
+priv const PIECE_TIME: u64 = 60 * SECOND
+/// How much one read asks for.
+pub const PIECE: u64 = 262_144
+/// An unread body up to this size is read to its end, so that the connection can go on.
+priv const DRAIN: u64 = 1_048_576
+
+/// Takes a connection through the door. Nothing comes back if it was no visit.
+pub fn Conn.open(move fd: std.os.Fd, door: mitral.Door) -> Option<Conn>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Hangup } {
+    Conn.met(door.greet(move fd, std.sys.Clock.now() + HEAD_TIME) catch { _ => fail Hangup {} })
+}
+
+priv fn Conn.met(move socket: Option<http.Socket>) -> Option<Conn> {
+    if move socket is .Some(s) { Option.Some(Conn.over(move s)) } else { Option.None }
+}
+
+priv fn Conn.over(move socket: http.Socket) -> Conn {
+    Conn {
+        socket
+        rx: std.bytes.Bytes.with_capacity(16_384)
+        body: .None
+        left: 0
+        decoder: http.ChunkedDecoder.new()
+        expects_continue: false
+        keep: true
+        unpacks: false
+        started: false
+        bare: false
+        chunked: false
+        owed: 0
+    }
+}
+
+pub fn Conn.close(move c: Conn) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let Conn { socket, .. } = move c
+    socket.close()
+}
+
+/// Whether another request may follow the one just answered.
+pub fn Conn.keeps(c: Conn) -> bool { c.keep }
+
+/// The verbs that `http` knows. It refuses others, so those are read as if they were a `POST`.
+priv fn is_plain_verb(v: str) -> bool {
+    v == "GET" || v == "HEAD" || v == "POST" || v == "PUT" || v == "DELETE" || v == "OPTIONS"
+}
+
+priv fn is_dav_verb(v: str) -> bool {
+    v == "PROPFIND" || v == "PROPPATCH" || v == "MKCOL" || v == "MOVE" || v == "COPY" || v == "LOCK" || v == "UNLOCK"
+}
+
+/// What reading a request's head came to.
+pub enum Next {
+    Got(Request)
+    /// The client closed the connection, or said nothing for too long.
+    End
+    /// Something that can't be served. It has to be told so, and then the connection ends.
+    Bad(u16)
+}
+
+priv struct Verb { text: str, end: u64 }
+
+/// The verb at the start of `rx`: letters up to a space. Nothing if it hasn't arrived yet.
+priv fn verb_of(rx: [u8]) -> Option<Verb> {
+    let text = ""
+    for i in 0..rx.len() {
+        let b = rx[i]
+        if b == ' ' { return .Some(Verb { text, end: i }) }
+        if !std.text.is_ascii_upper(b) || i >= 16 { return .Some(Verb { text: "?", end: i }) }
+        text.push_byte(b)
+    }
+    .None
+}
+
+/// Reads until a whole head is there, and takes it out of the buffer.
+pub fn Conn.next(mut c: Conn, crowded: bool) -> Next needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    c.body = .None
+    c.started = false
+    c.bare = false
+    c.chunked = false
+    c.owed = 0
+    c.expects_continue = false
+    let begun = !c.rx.is_empty()
+    let deadline = std.sys.Clock.now() + (if begun { HEAD_TIME } else if crowded { IDLE_IN_A_CROWD } else { IDLE })
+    while true {
+        // Some clients send an empty line after a body.
+        while c.rx.len() >= 2 && c.rx.byte(0) == '\r' && c.rx.byte(1) == '\n' { c.rx.consume(2) }
+        if verb_of(c.rx.view_of()) is .Some(verb) {
+            if !is_plain_verb(verb.text) && !is_dav_verb(verb.text) { return .Bad(if verb.text == "?" { 400 } else { 501 }) }
+            let head = std.bytes.Bytes.with_capacity(c.rx.len() + 8)
+            head.push_str(if is_plain_verb(verb.text) { verb.text } else { "POST" })
+            head.push_bytes(c.rx.view_of()[verb.end..])
+            let scanned: u64 = 0
+            match http.next_head(head.view_of(), mut scanned, http.ConnLimits {}) {
+                .Whole { head: found, end } => {
+                    let grown = head.len() - (c.rx.len() - verb.end)
+                    c.rx.consume(end - grown + verb.end)
+                    head.truncate(end)
+                    return .Got(c.begin(verb.text, found, move head))
+                }
+                .Refused { status, .. } => return .Bad(status)
+                .More => {}
+            }
+        }
+        if !begun && !c.rx.is_empty() {
+            begun = true
+            deadline = std.sys.Clock.now() + HEAD_TIME
+        }
+        let n = c.socket.read(mut c.rx, 16_384, deadline) ?? 0
+        if n == 0 { return .End }
+    }
+    .End
+}
+
+priv fn Conn.begin(mut c: Conn, method: str, head: http.RequestHead, move raw: std.bytes.Bytes) -> Request {
+    c.keep = head.keep_alive
+    c.bare = method == "HEAD"
+    c.expects_continue = head.expect_continue
+    c.left = head.content_length
+    c.body = if head.chunked {
+        c.decoder = http.ChunkedDecoder.new()
+        .Chunked
+    } else if c.left > 0 {
+        .Sized
+    } else {
+        .None
+    }
+    let r = Request {
+        method: method.clone()
+        path: http.path(raw.view_of(), head)
+        query: http.query_text(raw.view_of(), head)
+        secure: c.socket.is_tls()
+        head
+        raw
+    }
+    let packings = r.header_or("Accept-Encoding", "")
+    c.unpacks = packings.contains("gzip") && !packings.contains("gzip;q=0")
+    r
+}
+
+/// How long the body is, if the client said so beforehand.
+pub fn Conn.body_size(c: Conn) -> Option<u64> {
+    match c.body {
+        .None => .Some(0)
+        .Sized => .Some(c.left)
+        .Chunked => .None
+    }
+}
+
+/// Puts the next piece of the body at the end of `into`. The answer is how long it was, and 0 at
+/// the end of the body.
+pub fn Conn.read(mut c: Conn, mut into: std.bytes.Bytes) -> u64 needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Hangup } {
+    if c.body is .None { return 0 }
+    if c.expects_continue {
+        c.expects_continue = false
+        if c.rx.is_empty() { c.raw_send(b"HTTP/1.1 100 Continue\r\n\r\n")? }
+    }
+    if c.body is .Sized { c.read_sized(mut into)? } else { c.read_chunked(mut into)? }
+}
+
+priv fn Conn.read_sized(mut c: Conn, mut into: std.bytes.Bytes) -> u64
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Hangup } {
+    if c.left == 0 { return 0 }
+    let had = std.num.min(c.rx.len(), c.left)
+    let n = if had > 0 {
+        into.push_bytes(c.rx.view_range(0, had))
+        c.rx.consume(had)
+        had
+    } else {
+        c.socket.read(mut into, std.num.min(c.left, PIECE), std.sys.Clock.now() + PIECE_TIME) catch { _ => fail Hangup {} }
+    }
+    if n == 0 { fail Hangup {} }
+    c.left -= n
+    n
+}
+
+priv fn Conn.read_chunked(mut c: Conn, mut into: std.bytes.Bytes) -> u64
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Hangup } {
+    let before = into.len()
+    while true {
+        let used = c.decoder.feed(c.rx.view_of(), mut into) catch { _ => fail Hangup {} }
+        c.rx.consume(used)
+        if into.len() > before || c.decoder.is_done() { break }
+        let n = c.socket.read(mut c.rx, PIECE, std.sys.Clock.now() + PIECE_TIME) catch { _ => fail Hangup {} }
+        if n == 0 { fail Hangup {} }
+    }
+    into.len() - before
+}
+
+/// The whole body, or nothing if it is longer than `most`.
+pub fn Conn.read_all(mut c: Conn, most: u64) -> Option<std.bytes.Bytes> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Hangup } {
+    if (c.body_size() ?? 0) > most { return .None }
+    let all = std.bytes.Bytes.new()
+    while c.read(mut all)? > 0 {
+        if all.len() > most { return .None }
+    }
+    .Some(all)
+}
+
+/// Reads what the handler left of the body, so that the next request can follow. A long one isn't
+/// worth that, so then the connection ends.
+pub fn Conn.finish(mut c: Conn) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Hangup } {
+    if c.expects_continue {
+        // The client is still waiting to be asked for it, and may or may not send it now.
+        c.keep = false
+        return
+    }
+    let waste = std.bytes.Bytes.new()
+    let total: u64 = 0
+    while true {
+        waste.clear()
+        let n = c.read(mut waste)?
+        if n == 0 { break }
+        total += n
+        if total > DRAIN {
+            c.keep = false
+            break
+        }
+    }
+}
+
+priv fn Conn.raw_send(mut c: Conn, data: [u8]) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Hangup } {
+    c.socket.write_all(data, std.sys.Clock.now() + PIECE_TIME) catch { _ => fail Hangup {} }
+}
+
+/// The headers of an answer.
+pub struct Headers { priv text: std.bytes.Bytes }
+
+pub fn Headers.new() -> Headers { Headers { text: std.bytes.Bytes.new() } }
+
+/// Adds one. Line ends in `value` would let it add further ones, so they are left out.
+pub fn Headers.set(mut h: Headers, name: str, value: str) {
+    h.text.push_str(name)
+    h.text.push_str(": ")
+    for i in 0..value.len() {
+        let b = value.byte(i)
+        if b >= 32 && b != 127 { h.text.push_byte(b) }
+    }
+    h.text.push_str("\r\n")
+}
+
+/// Sends the head of an answer. After it come `length` bytes through `send`, or, if that is
+/// unknown, as many as there are, and then `done`.
+pub fn Conn.start(mut c: Conn, status: u16, headers: Headers, length: Option<u64>)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Hangup } {
+    let out = std.bytes.Bytes.with_capacity(1024)
+    out.push_str("HTTP/1.1 ")
+    out.push_u64(status.to_u64())
+    out.push_byte(' ')
+    out.push_str(http.reason(status))
+    out.push_str("\r\nDate: ")
+    out.push_str(http.format_date(std.sys.Clock.wall()))
+    out.push_str("\r\n")
+    out.push_bytes(headers.text.view_of())
+    let empty = status == 204 || status == 304
+    if length is .Some(n) {
+        if !empty {
+            out.push_str("Content-Length: ")
+            out.push_u64(n)
+            out.push_str("\r\n")
+        }
+        c.owed = n
+    } else {
+        out.push_str("Transfer-Encoding: chunked\r\n")
+        c.chunked = true
+    }
+    if !c.keep { out.push_str("Connection: close\r\n") }
+    out.push_str("\r\n")
+    c.bare = c.bare || empty
+    c.started = true
+    c.raw_send(out.view_of())?
+}
+
+/// Whether an answer has begun. From then on no other one can be given.
+pub fn Conn.has_started(c: Conn) -> bool { c.started }
+
+/// Whether only the head of the answer goes out.
+pub fn Conn.is_bare(c: Conn) -> bool { c.bare }
+
+pub fn Conn.send(mut c: Conn, data: [u8]) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Hangup } {
+    if c.bare || data.is_empty() { return }
+    if c.chunked {
+        let size = std.bytes.Bytes.new()
+        size.push_hex(data.len(), 1, .Lower)
+        size.push_str("\r\n")
+        c.raw_send(size.view_of())?
+        c.raw_send(data)?
+        c.raw_send(b"\r\n")?
+    } else {
+        // More than was announced would be taken for the next answer.
+        if data.len() > c.owed { fail Hangup {} }
+        c.owed -= data.len()
+        c.raw_send(data)?
+    }
+}
+
+/// Ends the answer. One that is shorter than announced can only be ended by cutting it off.
+pub fn Conn.done(mut c: Conn) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Hangup } {
+    if c.bare { return }
+    if c.chunked { c.raw_send(b"0\r\n\r\n")? } else if c.owed > 0 { fail Hangup {} }
+}
+
+/// Shorter bodies fit in one packet as they are.
+priv const WORTH_PACKING: u64 = 1200
+
+/// A whole answer at once, packed if that makes it shorter.
+pub fn Conn.reply(mut c: Conn, status: u16, headers: Headers, body: [u8]) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Hangup } {
+    if c.unpacks && body.len() > WORTH_PACKING {
+        let packed = std.compress.gzip.compress_level(body, 4)
+        if packed.len() < body.len() {
+            let h = headers.clone()
+            h.set("Content-Encoding", "gzip")
+            h.set("Vary", "Accept-Encoding")
+            c.start(status, h, .Some(packed.len()))?
+            c.send(packed)?
+            c.done()?
+            return
+        }
+    }
+    c.start(status, headers, .Some(body.len()))?
+    c.send(body)?
+    c.done()?
+}
+
+/// Tells the client that its request can't be read, and that this is the end.
+pub fn Conn.refuse(mut c: Conn, status: u16) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Hangup } {
+    c.keep = false
+    let headers = Headers.new()
+    headers.set("Content-Type", "text/plain; charset=utf-8")
+    c.reply(status, headers, "${http.reason(status)}\n")?
+}

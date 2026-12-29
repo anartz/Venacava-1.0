@@ -1,0 +1,113 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 anartz
+namespace venacava.store
+
+priv fn at(s: str) -> venacava.paths.Place { venacava.paths.Place.parse(s) ?? venacava.paths.Place.top() }
+
+test "accounts, sessions and what survives a restart" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("venacava")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        std.sys.Fs.make_dir_all("${dir.path()}/users")?
+        let s = Store.open(dir.path())?
+        defer Store.close(move s)
+        assert s.is_new()
+        assert (try s.add_user("Ana", "long enough", true, true)) is .Err(Trouble.BadName)
+        assert (try s.add_user("../ana", "long enough", true, true)) is .Err(Trouble.BadName)
+        assert (try s.add_user("ana", "short", true, true)) is .Err(Trouble.ShortPassword)
+        s.add_user("ana", "correct horse", true, true)?
+        assert (try s.add_user("eve", "long enough", true, true)) is .Err(Trouble.NameTaken)
+        s.add_user("bob", "battery staple", false, false)?
+        assert (try s.sign_in("ana", "battery staple", "")) is .Err(Trouble.WrongPassword)
+        assert (try s.sign_in("nobody", "correct horse", "")) is .Err(Trouble.WrongPassword)
+        let token = s.sign_in("ana", "correct horse", "Browser")?
+        let again = Store.open(dir.path())?
+        defer Store.close(move again)
+        let who = again.visitor(token) ?? fail std.NotFound {}
+        assert who.name == "ana" && who.admin && who.seal.len() == 32
+        assert again.visitor("").is_none() && again.visitor("${token}0").is_none()
+        // The file must not hold what lets somebody in.
+        let file = std.sys.Fs.read_text("${dir.path()}/venacava.json")?
+        assert !file.contains(token) && !file.contains("horse")
+        assert (try again.remove_user("ana")) is .Err(Trouble.LastAdmin)
+        again.remove_user("bob")?
+        assert again.users().len() == 1
+        assert !std.sys.Fs.exists("${dir.path()}/users/bob")?
+        assert std.sys.Fs.list("${dir.path()}/removed")?.len() == 1
+        again.sign_out(token)?
+        assert again.visitor(token).is_none()
+    }
+}
+
+test "a new password signs the other browsers out" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("venacava")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        std.sys.Fs.make_dir_all("${dir.path()}/users")?
+        let s = Store.open(dir.path())?
+        defer Store.close(move s)
+        s.add_user("ana", "correct horse", true, true)?
+        let one = s.sign_in("ana", "correct horse", "")?
+        let two = s.sign_in("ana", "correct horse", "")?
+        assert s.admit_device("ana", "correct horse")?
+        assert s.admit_device("ana", "correct horse")?
+        s.set_password("ana", "battery staple", one)?
+        assert s.visitor(one).is_some() && s.visitor(two).is_none()
+        // What was right a moment ago is remembered, but not beyond this.
+        assert !s.admit_device("ana", "correct horse")?
+        assert s.admit_device("ana", "battery staple")?
+        let key = s.add_key("ana", "Laptop")?
+        assert key.len() == 23
+        assert s.admit_device("ana", key)?
+        assert !s.admit_device("bob", key)?
+        s.remove_key("ana", s.users()[0].keys[0].id)?
+        assert !s.admit_device("ana", key)?
+    }
+}
+
+test "guessing gets slower, and programs don't lock people out" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("venacava")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        std.sys.Fs.make_dir_all("${dir.path()}/users")?
+        let s = Store.open(dir.path())?
+        defer Store.close(move s)
+        s.add_user("ana", "correct horse", true, true)?
+        for _ in 0..5 { assert !s.admit_device("ana", "wrong one")? }
+        assert (try s.admit_device("ana", "correct horse")) is .Err(Trouble.Wait { .. })
+        let _ = s.sign_in("ana", "correct horse", "")?
+    }
+}
+
+test "waiting grows and has an end" {
+    assert pause(0) == 0 && pause(4) == 0
+    assert pause(5) == 2 && pause(6) == 4
+    assert pause(1000) == 60
+}
+
+test "shared links follow what they lead to" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("venacava")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        std.sys.Fs.make_dir_all("${dir.path()}/users")?
+        let s = Store.open(dir.path())?
+        defer Store.close(move s)
+        s.add_user("ana", "correct horse", true, true)?
+        let t = s.add_share("ana", at("a/b.txt"), "", 0)?
+        let u = s.add_share("ana", at("a"), "open sesame", 1)?
+        s.follow("ana", at("a"), at("z/a"))?
+        s.follow("bob", at("z"), at("y"))?
+        let first = s.share(t) ?? fail std.NotFound {}
+        assert first.place == "z/a/b.txt" && first.password.is_empty()
+        let second = s.share(u) ?? fail std.NotFound {}
+        assert second.place == "z/a" && second.until > 0
+        assert (try s.open_share(second, "sesame")) is .Err(Trouble.WrongPassword)
+        s.open_share(second, "open sesame")?
+        assert s.shares("ana", .None).len() == 2
+        assert s.shares("ana", .Some(at("z/a"))).len() == 1
+        s.remove_share("bob", t)?
+        assert s.share(t).is_some()
+        s.remove_share("ana", t)?
+        assert s.share(t).is_none() && s.share("").is_none()
+    }
+}

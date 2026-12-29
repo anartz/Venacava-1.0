@@ -1,0 +1,63 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 anartz
+/// Names in the order in which people look for them.
+namespace venacava.sorting
+
+/// The letter without its accent, for those of the languages of western Europe.
+priv fn bare(c: u32) -> u32 {
+    match c {
+        0xe0 | 0xe1 | 0xe2 | 0xe3 | 0xe4 | 0xe5 => 'a'
+        0xe7 => 'c'
+        0xe8 | 0xe9 | 0xea | 0xeb => 'e'
+        0xec | 0xed | 0xee | 0xef => 'i'
+        0xf1 => 'n'
+        0xf2 | 0xf3 | 0xf4 | 0xf5 | 0xf6 | 0xf8 => 'o'
+        0xf9 | 0xfa | 0xfb | 0xfc => 'u'
+        0xfd | 0xff => 'y'
+        _ => c
+    }
+}
+
+/// `s` in lower case and without accents. A Mac sends an accent as a character of its own,
+/// behind its letter, so those are left out.
+pub fn plain(s: str) -> str {
+    let out = ""
+    for c in std.text.lower(s).chars() {
+        if c >= 0x300 && c < 0x370 { continue }
+        out.push_scalar(bare(c))
+    }
+    out
+}
+
+/// Compares two names whatever their case and accents.
+pub fn by_name(a: str, b: str) -> Ordering { compare(plain(a), plain(b)) }
+
+/// Compares two texts from `plain` with their numbers taken as numbers, so that `img 9` comes
+/// before `img 10`.
+priv fn compare(a: str, b: str) -> Ordering {
+    let i: u64 = 0
+    let j: u64 = 0
+    while i < a.len() && j < b.len() {
+        let x = a.byte(i)
+        let y = b.byte(j)
+        if std.text.is_ascii_digit(x) && std.text.is_ascii_digit(y) {
+            while i < a.len() && a.byte(i) == '0' { i += 1 }
+            while j < b.len() && b.byte(j) == '0' { j += 1 }
+            let from_i = i
+            let from_j = j
+            while i < a.len() && std.text.is_ascii_digit(a.byte(i)) { i += 1 }
+            while j < b.len() && std.text.is_ascii_digit(b.byte(j)) { j += 1 }
+            // Without zeros in front, the longer one is the greater.
+            if i - from_i != j - from_j { return (i - from_i).cmp(j - from_j) }
+            for k in 0..i - from_i {
+                if a.byte(from_i + k) != b.byte(from_j + k) { return a.byte(from_i + k).cmp(b.byte(from_j + k)) }
+            }
+            continue
+        }
+        if x != y { return x.cmp(y) }
+        i += 1
+        j += 1
+    }
+    let by_rest = (a.len() - i).cmp(b.len() - j)
+    if by_rest is .Equal { a.cmp(b) } else { by_rest }
+}

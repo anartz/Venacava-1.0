@@ -1,0 +1,300 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 anartz
+/// Vena Cava: your own cloud at home. This file starts it.
+namespace venacava
+
+priv const PORT: u16 = 8400
+/// How many connections are served at once. Each one has a thread, but only for as long as it
+/// lasts: a server that nobody uses has next to none.
+priv const GUESTS: u64 = 160
+/// From this many connections on, those that say nothing are soon let go to make room.
+priv const CROWD: u32 = 100
+
+priv fn help() -> str {
+    """
+    Vena Cava ${venacava.pages.VERSION}: your own cloud at home
+
+      venacava                    start the server
+      venacava password NAME      give NAME a new password, if it was forgotten
+
+      --data DIR    where everything is kept (default: venacava-data)
+      --port N      the port to listen on (default: $PORT)
+      --local       only for this computer, not for the network
+      --https NAMES use HTTPS, as these names or addresses (with commas between them);
+                    “home” stands for all that this computer has at home
+      --email MAIL  get certificates for these names from Let's Encrypt, which wants an address
+      --cert FILE --key FILE   use this certificate
+      --help        this text
+
+    """
+}
+
+priv struct Options {
+    data: str
+    port: u16
+    local: bool
+    /// The names to have certificates for. Without any there is no HTTPS.
+    names: Vec<str>
+    email: str
+    cert: str
+    key: str
+    words: Vec<str>
+}
+
+priv fn say(line: str) needs { std.sys.Host } { std.sys.Stdio.write_out("$line\n") ?? () }
+
+/// Something is wrong with how the program was called or with its folder.
+priv struct Wrong { text: str }
+
+priv fn read_options() -> Options needs { std.sys.Host } fails { Wrong } {
+    let o = Options { data: "venacava-data", port: PORT, local: false, names: [], email: "", cert: "", key: "", words: [] }
+    let i: u64 = 0
+    while std.sys.Env.arg(i) is .Some(word) {
+        i += 1
+        match word {
+            "--data" => {
+                o.data = std.sys.Env.arg(i) ?? fail Wrong { text: "--data needs a folder" }
+                i += 1
+            }
+            "--port" => {
+                let n = std.num.parse_u64(std.sys.Env.arg(i) ?? "") ?? 0
+                if n == 0 || n > 65_535 { fail Wrong { text: "--port needs a number from 1 to 65535" } }
+                o.port = n.to_u16()
+                i += 1
+            }
+            "--local" => o.local = true
+            "--https" | "--email" | "--cert" | "--key" => {
+                let value = std.sys.Env.arg(i) ?? ""
+                if value.is_empty() || value.starts_with("-") { fail Wrong { text: "$word needs something behind it. Try --help" } }
+                i += 1
+                match word {
+                    "--email" => o.email = value
+                    "--cert" => o.cert = value
+                    "--key" => o.key = value
+                    _ => {
+                        for name in value.split(",") {
+                            if name != "home" { o.names.push(name.trim().clone()) } else {
+                                for own in names_at_home() { o.names.push(own.clone()) }
+                            }
+                        }
+                    }
+                }
+            }
+            "--help" | "-h" => o.words = ["help"]
+            _ => {
+                if word.starts_with("-") { fail Wrong { text: "unknown option $word" } }
+                o.words.push(word)
+            }
+        }
+    }
+    if o.names.is_empty() && !(o.email.is_empty() && o.cert.is_empty() && o.key.is_empty()) { fail Wrong { text: "certificates are for names: say which with --https" } }
+    if o.cert.is_empty() != o.key.is_empty() { fail Wrong { text: "--cert and --key go together" } }
+    if !o.email.is_empty() && !o.cert.is_empty() { fail Wrong { text: "--email and --cert exclude each other" } }
+    o
+}
+
+/// What other devices at home may call this computer. Addresses go first, as browsers don't say
+/// which one they want and then get the certificate of the first name.
+priv fn names_at_home() -> Vec<str> needs { std.sys.Host } {
+    let names: Vec<str> = []
+    for ip in (std.sys.Net.local_addrs() ?? []) {
+        let text = "$ip"
+        if !text.starts_with("127.") { names.push(text) }
+    }
+    names.push("127.0.0.1")
+    names.push("localhost")
+    let own = std.text.ascii_lower_str((std.sys.Fs.read_text("/proc/sys/kernel/hostname") ?? "").trim())
+    if !own.is_empty() && own != "localhost" {
+        if !own.contains(".") { names.push("$own.local") }
+        names.push(own)
+    }
+    names
+}
+
+pub fn main() -> u8 needs { std.sys.Host } {
+    provide { std.tasks.PoolTasks } {
+        run() catch {
+            Wrong { text } => {
+                std.sys.Stdio.eprintln("venacava: $text")
+                return 1
+            },
+        }
+        0
+    }
+}
+
+priv fn run() needs { std.sys.Host, std.tasks.Tasks } fails { Wrong } {
+    let o = read_options()?
+    if !o.words.is_empty() && o.words[0] == "help" {
+        say(help())
+        return
+    }
+    if o.words.is_empty() { return start(o)? }
+    if o.words[0] == "password" && o.words.len() == 2 { return new_password(o, o.words[1])? }
+    fail Wrong { text: "I don't know “${o.words[0]}”. Try --help" }
+}
+
+/// Opens what is kept in the folder, or makes it.
+priv fn open(o: Options) -> venacava.app.App needs { std.sys.Host } fails { Wrong } {
+    let wrong = "can't use the folder ${o.data}"
+    for dir in [o.data.clone(), "${o.data}/users"] {
+        std.sys.Fs.create_dir_mode(dir, 0o700) catch {
+            std.sys.IoError { kind: .Exists, .. } => {},
+            e => fail Wrong { text: "$wrong: $e" },
+        }
+    }
+    let secret = venacava.files.token(5) catch { e => fail Wrong { text: "no random numbers: $e" } }
+    venacava.app.App.open(o.data, "${secret[0..5]}-${secret[5..10]}") catch {
+        std.sys.IoError { path, kind } => fail Wrong { text: "$wrong: ${std.sys.IoError { path, kind }}" },
+        std.Malformed { .. } => fail Wrong { text: "$wrong: venacava.json is damaged" },
+        std.json.Bad { .. } => fail Wrong { text: "$wrong: venacava.json is damaged" },
+        e => fail Wrong { text: "$wrong: $e" },
+    }
+}
+
+/// For somebody who can't sign in any more. Whoever may write to the folder may do that.
+priv fn new_password(o: Options, name: str) needs { std.sys.Host } fails { Wrong } {
+    if !(std.sys.Fs.exists("${o.data}/venacava.json") ?? false) { fail Wrong { text: "there are no accounts in ${o.data}" } }
+    let a = open(o)?
+    defer venacava.app.App.close(move a)
+    let secret = venacava.files.token(6) catch { e => fail Wrong { text: "no random numbers: $e" } }
+    a.store.set_password(name, secret, "") catch { e => fail Wrong { text: venacava.app.of_store(e).en } }
+    say("The new password of $name is: $secret")
+    say("Change it in the settings. If the server is running, start it again.")
+}
+
+priv fn start(o: Options) needs { std.sys.Host, std.tasks.Tasks } fails { Wrong } {
+    let a = open(o)?
+    defer venacava.app.App.close(move a)
+    let door = open_door(o)?
+    defer mitral.Door.close(move door)
+    let listener = http.listen_on(if o.local { http.LOOPBACK } else { http.ANY_ADDR }, o.port) catch { e => fail Wrong { text: "can't listen on port ${o.port}: $e" } }
+    defer std.sys.Net.close_quiet(move listener)
+    greet(a, o)
+    welcome(a, door, listener)
+}
+
+/// The door that all connections come through. It is a plain one unless there are names.
+priv fn open_door(o: Options) -> mitral.Door needs { std.sys.Host } fails { Wrong } {
+    let source: mitral.Source = if o.names.is_empty() {
+        .Plain
+    } else if !o.cert.is_empty() {
+        .Files { chain: o.cert.clone(), key: o.key.clone() }
+    } else if !o.email.is_empty() {
+        .Automatic { directory: "", contact: o.email.clone() }
+    } else {
+        .Local { title: "Vena Cava" }
+    }
+    mitral.Door.open(mitral.Settings { source, names: o.names.clone(), dir: "${o.data}/https" }) catch { e => fail Wrong { text: "no HTTPS: ${e.text()}" } }
+}
+
+/// Says where to go.
+priv fn greet(a: venacava.app.App, o: Options) needs { std.sys.Host } {
+    say("Vena Cava ${venacava.pages.VERSION}. Your files are in ${o.data}")
+    say("")
+    let end = if a.store.is_new() { "/setup?code=${a.code}" } else { "/" }
+    if !o.names.is_empty() {
+        for name in o.names { say("  https://${if name.contains(":") { "[$name]" } else { name }}${if o.port == 443 { "" } else { ":${o.port}" }}$end") }
+        if o.cert.is_empty() && o.email.is_empty() {
+            say("")
+            say("The certificates are from this server's own authority. Install ${o.data}/https/authority.pem")
+            say("on each device once, and browsers trust them. It is also at the address /authority.pem")
+        }
+    } else {
+        say("  On this computer:   http://localhost:${o.port}$end")
+    }
+    if !o.local && o.names.is_empty() {
+        for ip in (std.sys.Net.local_addrs() ?? []) {
+            let text = "$ip"
+            if !text.starts_with("127.") { say("  On your network:    http://$text:${o.port}$end") }
+        }
+    }
+    say("")
+    if a.store.is_new() {
+        say("Open one of these addresses to create the first account. The code is ${a.code}")
+    }
+}
+
+/// Waits for connections and starts a task for each.
+priv fn welcome(a: venacava.app.App, door: mitral.Door, listener: std.os.Fd) needs { std.sys.Host, std.tasks.Tasks } {
+    // A task can't take the connection with it, so it is handed over here.
+    let line: std.sync.Channel<std.os.Fd> = std.sync.Channel.new(GUESTS)
+    defer std.sync.Channel.close_drain(move line) { move fd => std.sys.Net.close_quiet(move fd) }
+    let left: std.sync.Channel<u64> = std.sync.Channel.new(GUESTS)
+    defer std.sync.Channel.release(move left)
+    scope {
+        let cleaner = fork { housekeeping(a) }
+        let keeper = fork { door.keep() }
+        let guests: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear()
+        // The numbers of `guests`, in the same order. A task tells its own when it ends.
+        let numbers: Vec<u64> = []
+        let number: u64 = 0
+        while true {
+            while left.try_recv() is .Ok(n) {
+                let i = numbers.index_of(n) ?? continue
+                let _ = numbers.swap_remove(i) ?? continue
+                if (try guests.swap_remove(i)) is .Ok(t) { t.join_ok() }
+            }
+            if guests.len() >= GUESTS {
+                std.sys.Clock.sleep(std.time.Duration { ns: 20_000_000 })
+                continue
+            }
+            let fd = std.sys.Net.accept(listener) catch {
+                std.sys.IoError { .. } => {
+                    // Too many files are open, most likely. That passes, but not at once.
+                    std.sys.Clock.sleep(std.time.Duration { ns: 50_000_000 })
+                    continue
+                },
+            }
+            match line.send(move fd) {
+                .Ok(_) => {
+                    number += 1
+                    let n = number
+                    numbers.push(n)
+                    guests.push(fork {
+                        next_guest(a, door, line)
+                        let _ = left.send(n)
+                    })
+                }
+                .Err(.Full { item } | .Closed { item }) => std.sys.Net.close_quiet(move item)
+            }
+        }
+        for t in move guests { t.join_ok() }
+        cleaner.join_ok()
+        keeper.join_ok()
+    }
+}
+
+priv fn next_guest(a: venacava.app.App, door: mitral.Door, line: std.sync.Channel<std.os.Fd>) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    let fd = line.recv() catch { _ => return }
+    converse(a, door, move fd) ?? ()
+}
+
+/// Answers all requests of a connection until the client leaves.
+priv fn converse(a: venacava.app.App, door: mitral.Door, move fd: std.os.Fd) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { venacava.wire.Hangup } {
+    let c = venacava.wire.Conn.open(move fd, door)? ?? return
+    defer venacava.wire.Conn.close(move c)
+    a.guests.fetch_add(1, .Relaxed)
+    defer a.guests.fetch_sub(1, .Relaxed)
+    while c.keeps() {
+        match c.next(a.guests.load(.Relaxed) >= CROWD) {
+            .End => return
+            .Bad(status) => return c.refuse(status)?
+            .Got(r) => {
+                a.serve(mut c, r)?
+                c.finish()?
+            }
+        }
+    }
+}
+
+/// Clears the trash and other leftovers, once an hour.
+priv fn housekeeping(a: venacava.app.App) needs { std.sys.Fs, std.sys.Clock } {
+    while true {
+        for u in a.store.users() {
+            // What can't be done now is tried again in an hour.
+            a.store.home(u.name).tidy(venacava.actions.TRASH_DAYS) ?? ()
+        }
+        std.sys.Clock.sleep(std.time.Duration { ns: 3_600_000_000_000 })
+    }
+}

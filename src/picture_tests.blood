@@ -1,0 +1,85 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 anartz
+namespace venacava.picture
+
+/// A JPEG's beginning with notes in it.
+priv fn sample(turn: u16) -> std.bytes.Bytes {
+    let tiff = std.bytes.Bytes.new()
+    tiff.push_str("MM")
+    tiff.push_u16_be(42)
+    tiff.push_u32_be(8)
+    tiff.push_u16_be(2)
+    tiff.push_u16_be(0x0112)
+    tiff.push_u16_be(3)
+    tiff.push_u32_be(1)
+    tiff.push_u16_be(turn)
+    tiff.push_u16_be(0)
+    tiff.push_u16_be(0x8769)
+    tiff.push_u16_be(4)
+    tiff.push_u32_be(1)
+    tiff.push_u32_be(38)
+    tiff.push_u32_be(0)
+    tiff.push_u16_be(1)
+    tiff.push_u16_be(0x9003)
+    tiff.push_u16_be(2)
+    tiff.push_u32_be(20)
+    tiff.push_u32_be(56)
+    tiff.push_u32_be(0)
+    tiff.push_str("2026:08:14 18:30:05\x00")
+    let out = std.bytes.Bytes.new()
+    out.push_byte(0xff)
+    out.push_byte(0xd8)
+    out.push_byte(0xff)
+    out.push_byte(0xe1)
+    out.push_u16_be((tiff.len() + 8).to_u16())
+    out.push_str("Exif\x00\x00")
+    out.push_bytes(tiff.view_of())
+    out
+}
+
+test "the notes of a camera" {
+    let n = notes(sample(6).view_of())
+    assert n.turn == 6
+    assert n.taken == .Some("2026:08:14 18:30:05")
+    let utc = venacava.zone.Zone.utc()
+    assert time_of("2026:08:14 18:30:05", utc) == .Some(std.time.parse_rfc3339("2026-08-14T18:30:05Z")?)
+    assert time_of("0000:00:00 00:00:00", utc) == .None
+    assert time_of("not a date at all!!", utc) == .None
+}
+
+test "broken notes do no harm" (seed: u64) {
+    let whole = sample(6)
+    // Cut off everywhere, and with each byte changed.
+    for n in 0..whole.len() { let _ = notes(whole.view_range(0, n)) }
+    for i in 0..whole.len() {
+        let bad = sample(6)
+        bad.set(i, ((seed * 37 + i * 11 + 255) % 256).to_u8())
+        let _ = notes(bad.view_of())
+    }
+}
+
+priv fn picture(w: u32, h: u32) -> image.Image {
+    let pixels = Vec.filled((w * h * 4).to_u64(), 255u8)
+    // The left upper pixel is black.
+    for i in 0..3 { pixels[i] = 0 }
+    image.Image { w, h, pixels }
+}
+
+test "turning puts the corner where it belongs" {
+    let source = picture(3, 2)
+    let corners: Vec<(u16, u64)> = [(1, 0), (2, 2), (3, 5), (4, 3), (5, 0), (6, 1), (7, 5), (8, 4)]
+    for pair in corners {
+        let out = turn(source, pair.0)
+        assert out.w == (if pair.0 >= 5 { 2 } else { 3 })
+        for i in 0..6 { assert (out.pixels[i * 4] == 0) == (i == pair.1) }
+    }
+}
+
+test "small copies fit, and nonsense gives none" {
+    let png = image.png_encode(picture(300, 100))?
+    let small = shrink(png, 64) ?? []
+    let head = image.inspect(small, image.Caps {})?
+    assert head.w == 64 && head.h == 21 && head.format is .Jpeg
+    assert shrink("not a picture", 64) == .None
+    assert shrink(png.view_of()[0..40], 64) == .None
+}

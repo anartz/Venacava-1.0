@@ -1,0 +1,14 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 anartz
+namespace venacava.sorting
+
+test "numbers count as numbers" {
+    let names: Vec<str> = ["img 10", "img 9", "img 010", "img", "Ábaco", "Zeta", "img 1b", "img 1", "acta", "img 99999999999999999999999", "img 0"]
+    names.sort_by { a, b => by_name(a, b) }
+    assert std.text.join(names, "|") == "Ábaco|acta|img|img 0|img 1|img 1b|img 9|img 010|img 10|img 99999999999999999999999|Zeta"
+}
+
+test "accents go, also those that a Mac writes apart" {
+    assert plain("CAMIÓN Ñandú") == "camion nandu"
+    assert plain("Camio\u{301}n") == "camion"
+}

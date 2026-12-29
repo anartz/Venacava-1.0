@@ -1,0 +1,83 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 anartz
+/// What a file is, going by the ending of its name.
+namespace venacava.kinds
+
+@derive(Copy, Eq, Show)
+pub enum Kind {
+    Folder
+    Photo
+    Film
+    Sound
+    Paper
+    Text
+    Pack
+    Other
+}
+
+/// What a browser may show in a page. Anything that could run a script isn't among it, and is
+/// only offered as a download, as it would run with the rights of the person who opens it.
+pub fn shown_as(ending: str) -> Option<str> {
+    match ending {
+        "jpg" | "jpeg" => .Some("image/jpeg")
+        "png" => .Some("image/png")
+        "gif" => .Some("image/gif")
+        "webp" => .Some("image/webp")
+        "avif" => .Some("image/avif")
+        "bmp" => .Some("image/bmp")
+        "ico" => .Some("image/x-icon")
+        // Films of iPhones are the same inside, and other browsers refuse them by their name.
+        "mp4" | "m4v" | "mov" => .Some("video/mp4")
+        "webm" => .Some("video/webm")
+        "ogv" => .Some("video/ogg")
+        "mp3" => .Some("audio/mpeg")
+        "m4a" | "aac" => .Some("audio/mp4")
+        "ogg" | "oga" | "opus" => .Some("audio/ogg")
+        "wav" => .Some("audio/wav")
+        "flac" => .Some("audio/flac")
+        "pdf" => .Some("application/pdf")
+        _ => if is_text(ending) { .Some("text/plain; charset=utf-8") } else { .None }
+    }
+}
+
+priv const TEXTS: str = " txt text md markdown log csv tsv json jsonl yaml yml toml ini conf cfg env xml html htm css js mjs ts tsx jsx py rb rs go c h cc cpp hpp cs java kt swift php sh bash zsh fish ps1 bat cmd sql blood lua r tex srt vtt ics vcf diff patch gitignore dockerfile makefile "
+
+/// Whether it is text that can be read as it is, and changed here.
+pub fn is_text(ending: str) -> bool { !ending.is_empty() && TEXTS.contains(" $ending ") }
+
+pub fn of(name: str) -> Kind {
+    let ending = venacava.paths.ending_of(name)
+    match ending {
+        "jpg" | "jpeg" | "png" | "gif" | "webp" | "avif" | "bmp" | "ico" | "heic" | "heif" | "svg" | "tif" | "tiff" => .Photo
+        "mp4" | "m4v" | "mov" | "webm" | "ogv" | "mkv" | "avi" => .Film
+        "mp3" | "m4a" | "aac" | "ogg" | "oga" | "opus" | "wav" | "flac" => .Sound
+        "pdf" | "doc" | "docx" | "odt" | "rtf" | "xls" | "xlsx" | "ods" | "ppt" | "pptx" | "odp" | "epub" => .Paper
+        "zip" | "rar" | "7z" | "tar" | "gz" | "xz" | "bz2" | "zst" => .Pack
+        _ => if is_text(ending) || is_text(std.text.ascii_lower_str(name)) { .Text } else { .Other }
+    }
+}
+
+pub fn Kind.icon(k: Kind) -> venacava.look.Icon {
+    match k {
+        .Folder => .Folder
+        .Photo => .Photo
+        .Film => .Film
+        .Sound => .Sound
+        .Paper => .Paper
+        .Text => .Text
+        .Pack => .Pack
+        .Other => .File
+    }
+}
+
+/// The class that gives it its colour.
+pub fn Kind.class(k: Kind) -> str {
+    match k {
+        .Folder | .Photo | .Paper => ""
+        .Film => "video"
+        .Sound => "audio"
+        .Text => "words"
+        .Pack => "pack"
+        .Other => "other"
+    }
+}

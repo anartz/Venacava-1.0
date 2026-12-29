@@ -1,0 +1,549 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 anartz
+/// A user's files on the disk. They are kept as they are, under their own names, so that they
+/// can be read, copied and backed up without this program.
+///
+///     data/users/ana/files/...    what Ana sees
+///     data/users/ana/trash/ID/    `item` is what was thrown away, `from` says where it was
+///     data/users/ana/tmp/         uploads that aren't complete yet
+///     data/users/ana/thumbs/      small copies of photos, which can be made again
+namespace venacava.files
+
+pub struct Home { priv root: str }
+
+/// Why something can't be done.
+@derive(Copy, Eq, Show)
+pub enum Trouble {
+    Missing
+    /// There is already something with that name.
+    Exists
+    /// No file can be called that.
+    BadName
+    /// A folder can't go into itself.
+    IntoItself
+    /// The disk is full.
+    Full
+    NotAllowed
+    Broken
+}
+
+pub struct Entry {
+    pub place: venacava.paths.Place
+    pub name: str
+    pub folder: bool
+    pub size: u64
+    pub modified: std.time.Timestamp
+}
+
+priv fn why(e: std.sys.IoError) -> Trouble {
+    match e.kind {
+        .NotFound | .NotDir => .Missing
+        .Exists | .NotEmpty | .IsDir => .Exists
+        .Denied => .NotAllowed
+        .Other { code } if code == std.os.EPERM => .NotAllowed
+        .Other { code } if code == std.os.ENOSPC => .Full
+        .Other { code } if code == std.os.ENAMETOOLONG => .BadName
+        .Other { code } if code == std.os.EROFS => .NotAllowed
+        _ => .Broken
+    }
+}
+
+pub fn Home.of(data: str, user: str) -> Home { Home { root: "$data/users/$user" } }
+
+pub fn Home.files(h: Home) -> str { "${h.root}/files" }
+priv fn Home.trash(h: Home) -> str { "${h.root}/trash" }
+priv fn Home.tmp(h: Home) -> str { "${h.root}/tmp" }
+pub fn Home.thumbs(h: Home) -> str { "${h.root}/thumbs" }
+priv fn Home.disk(h: Home, place: venacava.paths.Place) -> str { place.on_disk(h.files()) }
+
+/// Makes the folders of a new user. Nobody else on the computer may look into them.
+pub fn Home.prepare(h: Home) needs { std.sys.Fs } fails { Trouble } {
+    let dirs: Vec<str> = [h.root.clone(), h.files(), h.trash(), h.tmp(), h.thumbs()]
+    for dir in dirs {
+        std.sys.Fs.create_dir_mode(dir, 0o700) catch {
+            std.sys.IoError { kind: .Exists, .. } => {},
+            e => fail why(e),
+        }
+    }
+}
+
+/// A short text that nobody can guess.
+pub fn token(bytes: u64) -> str needs { std.sys.Random } fails { Trouble } {
+    let raw = std.sys.Random.bytes(bytes) catch { _ => fail Trouble.Broken }
+    std.enc.hex_str(raw.view_of())
+}
+
+// Looking
+
+pub fn Home.stat(h: Home, place: venacava.paths.Place) -> Entry needs { std.sys.Fs } fails { Trouble } {
+    let s = std.sys.Fs.stat(h.disk(place)) catch { e => fail why(e) }
+    Entry { name: place.name(), place: place.clone(), folder: s.kind is .Dir, size: s.len, modified: s.modified }
+}
+
+/// What changes whenever the file does. Its time is exact enough that a download which broke
+/// off can go on where it was.
+pub fn Entry.etag(e: Entry) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_byte('"')
+    out.push_hex(e.size, 1, .Lower)
+    out.push_byte('-')
+    out.push_hex(e.modified.ns.to_u64(), 1, .Lower)
+    out.push_byte('"')
+    out.into_str_lossy()
+}
+
+/// Whether it is usually left out: files that programs keep for themselves begin with a dot.
+pub fn Entry.is_hidden(e: Entry) -> bool { e.name.starts_with(".") }
+
+/// What is in a folder, in no particular order. Names that aren't UTF-8 have no address, and
+/// what is neither a file nor a folder has nothing to show, so both are left out.
+pub fn Home.list(h: Home, folder: venacava.paths.Place) -> Vec<Entry> needs { std.sys.Fs } fails { Trouble } {
+    let found = std.sys.Fs.list_lossless(h.disk(folder)) catch { e => fail why(e) }
+    let out: Vec<Entry> = []
+    for item in found.entries {
+        let place = folder.join(item.name) ?? continue
+        // It may have gone in the meantime.
+        let s = std.sys.Fs.stat(h.disk(place)) catch { std.sys.IoError { .. } => continue }
+        if !(s.kind is .Dir | .File) { continue }
+        out.push(Entry { name: item.name.clone(), place, folder: s.kind is .Dir, size: s.len, modified: s.modified })
+    }
+    out
+}
+
+/// Goes through all that is in `folder`, folders before what is in them. `see` tells whether to
+/// go into a folder. Links aren't followed, as they could lead round in circles.
+pub fn Home.walk(h: Home, folder: venacava.paths.Place, see: (venacava.paths.Place, bool) -> bool)
+    needs { std.sys.Fs } fails { Trouble } {
+    let waiting: Vec<venacava.paths.Place> = [folder.clone()]
+    let first = true
+    while (try waiting.pop()).ok() is .Some(dir) {
+        let found = std.sys.Fs.list_lossless(h.disk(dir)) catch {
+            e => {
+                if first { fail why(e) }
+                continue
+            }
+        }
+        first = false
+        found.entries.sort_by { a, b => b.name.cmp(a.name) }
+        for item in found.entries {
+            let place = dir.join(item.name) ?? continue
+            match item.kind {
+                .Dir => if see(place, true) { waiting.push(place) }
+                .File => { let _ = see(place, false) }
+                _ => {}
+            }
+        }
+    }
+}
+
+@derive(Copy)
+pub struct Usage { pub bytes: u64, pub files: u64 }
+
+pub fn Home.usage(h: Home) -> Usage needs { std.sys.Fs } fails { Trouble } {
+    let all: Vec<venacava.paths.Place> = []
+    h.walk(venacava.paths.Place.top()) { place, folder =>
+        if !folder { all.push(place.clone()) }
+        true
+    }?
+    let sum = Usage { bytes: 0, files: all.len() }
+    for place in all {
+        let s = std.sys.Fs.stat(h.disk(place)) catch { std.sys.IoError { .. } => continue }
+        sum.bytes += s.len
+    }
+    sum
+}
+
+/// The files and folders whose name has all the words of `query` in it, whatever their case and
+/// accents. Not more than `most`.
+pub fn Home.search(h: Home, query: str, most: u64) -> Vec<Entry> needs { std.sys.Fs } fails { Trouble } {
+    let words = venacava.sorting.plain(query).split_whitespace()
+    let hits: Vec<venacava.paths.Place> = []
+    if words.is_empty() { return [] }
+    h.walk(venacava.paths.Place.top()) { place, folder =>
+        let name = place.name()
+        if name.starts_with(".") || hits.len() >= most { return false }
+        let plain = venacava.sorting.plain(name)
+        let all = true
+        for w in words {
+            if !plain.contains(w) { all = false }
+        }
+        if all { hits.push(place.clone()) }
+        folder
+    }?
+    let out: Vec<Entry> = []
+    for place in hits {
+        out.push(h.stat(place) ?? continue)
+    }
+    out
+}
+
+// Changing
+
+/// Gives `from` the name `to`, unless there is something with that name.
+priv fn put(from: str, to: str, folder: bool) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if folder {
+        // This never replaces a file, nor a folder that has something in it.
+        std.sys.Fs.rename(from, to)?
+        return
+    }
+    let linked = try {
+        std.sys.Fs.link_os(std.path.OsPath.from_str(from), std.path.OsPath.from_str(to))?
+        true
+    } catch {
+        // Not every file system has links, and none has them to another disk.
+        e => if e.kind is .Exists | .NotFound { fail e } else { false }
+    }
+    if linked {
+        std.sys.Fs.remove(from)?
+        return
+    }
+    if std.sys.Fs.exists(to)? { fail std.sys.IoError { kind: .Exists, path: to.clone() } }
+    std.sys.Fs.rename(from, to)?
+}
+
+priv fn is_other_disk(e: std.sys.IoError) -> bool {
+    match e.kind {
+        .Other { code } => code == std.os.EXDEV
+        _ => false
+    }
+}
+
+/// `put`, also from one disk to another.
+priv fn Home.bring(h: Home, from: str, to: str, folder: bool) needs { std.sys.Fs } fails { Trouble } {
+    let result = try put(from, to, folder)
+    let .Err(e) = result else { return }
+    if !is_other_disk(e) { fail why(e) }
+    if std.sys.Fs.exists(to) ?? true { fail Trouble.Exists }
+    errdefer { std.sys.Fs.remove_tree(to) ?? () }
+    copy_tree(from, to, folder)?
+    std.sys.Fs.remove_tree(from) catch { e => fail why(e) }
+}
+
+/// Copies a file, or a folder with all that is in it. The times stay as they were.
+priv fn copy_tree(from: str, to: str, folder: bool) needs { std.sys.Fs } fails { Trouble } {
+    let waiting: Vec<(str, str, bool)> = [(from.clone(), to.clone(), folder)]
+    while (try waiting.pop()).ok() is .Some(job) {
+        let (source, target, is_folder) = move job
+        if is_folder {
+            std.sys.Fs.create_dir(target) catch { e => fail why(e) }
+            let inside = std.sys.Fs.list_lossless(source) catch { e => fail why(e) }
+            for item in inside.entries {
+                if item.kind is .Dir | .File {
+                    waiting.push(("$source/${item.name}", "$target/${item.name}", item.kind is .Dir))
+                }
+            }
+        } else {
+            let was = std.sys.Fs.stat(source) catch { e => fail why(e) }
+            let _ = std.sys.Fs.copy_file(source, target) catch { e => fail why(e) }
+            std.sys.Fs.set_times(target, .Omit, .At(was.modified)) ?? ()
+        }
+    }
+}
+
+/// Puts `from` into `folder` as `name`, or as `name (2)` and so on if that is taken.
+priv fn Home.settle(h: Home, from: str, folder: venacava.paths.Place, name: str, is_folder: bool) -> venacava.paths.Place
+    needs { std.sys.Fs } fails { Trouble } {
+    for n in 1..10_000 {
+        let place = folder.join(venacava.paths.numbered(name, n)) ?? fail Trouble.BadName
+        let to = h.disk(place)
+        // An empty folder would be replaced without a word.
+        if is_folder && (std.sys.Fs.exists(to) ?? false) { continue }
+        let there = try {
+            h.bring(from, to, is_folder)?
+            true
+        } catch {
+            Trouble.Exists => false,
+            _ => ?,
+        }
+        if there { return place }
+    }
+    fail Trouble.Exists
+}
+
+pub fn Home.make_folder(h: Home, place: venacava.paths.Place) needs { std.sys.Fs } fails { Trouble } {
+    if place.is_top() { fail Trouble.Exists }
+    std.sys.Fs.create_dir(h.disk(place)) catch { e => fail why(e) }
+}
+
+/// Makes `folder` and those above it, as far as they are missing.
+pub fn Home.make_path(h: Home, folder: venacava.paths.Place) needs { std.sys.Fs } fails { Trouble } {
+    let at = venacava.paths.Place.top()
+    for name in folder.names() {
+        at = at.join(name) ?? fail Trouble.BadName
+        std.sys.Fs.create_dir(h.disk(at)) catch {
+            std.sys.IoError { kind: .Exists, .. } => {},
+            e => fail why(e),
+        }
+    }
+}
+
+/// A new name for something, in the same folder or in another one.
+pub fn Home.rename(h: Home, from: venacava.paths.Place, to: venacava.paths.Place) needs { std.sys.Fs } fails { Trouble } {
+    if from.is_top() || to.is_top() { fail Trouble.NotAllowed }
+    if from == to { return }
+    let entry = h.stat(from)?
+    if entry.folder && to.is_within(from) { fail Trouble.IntoItself }
+    if std.sys.Fs.exists(h.disk(to)) ?? false {
+        // On disks that don't tell `a` from `A`, that is the file itself.
+        if std.text.eq_fold(from.text(), to.text()) && is_same_file(h.disk(from), h.disk(to)) {
+            std.sys.Fs.rename(h.disk(from), h.disk(to)) catch { e => fail why(e) }
+            return
+        }
+        fail Trouble.Exists
+    }
+    h.bring(h.disk(from), h.disk(to), entry.folder)?
+}
+
+priv fn is_same_file(a: str, b: str) -> bool needs { std.sys.Fs } {
+    try {
+        let x = std.sys.Fs.stat(a)?
+        let y = std.sys.Fs.stat(b)?
+        x.inode == y.inode && x.dev == y.dev && x.inode != 0
+    } catch { std.sys.IoError { .. } => false }
+}
+
+/// Moves something into `folder`. The answer is where it is now.
+pub fn Home.move_into(h: Home, from: venacava.paths.Place, folder: venacava.paths.Place) -> venacava.paths.Place
+    needs { std.sys.Fs } fails { Trouble } {
+    if from.is_top() { fail Trouble.NotAllowed }
+    let entry = h.stat(from)?
+    if !h.stat(folder)?.folder { fail Trouble.Missing }
+    if entry.folder && folder.is_within(from) { fail Trouble.IntoItself }
+    if from.parent() == folder { return from.clone() }
+    h.settle(h.disk(from), folder, entry.name, entry.folder)?
+}
+
+/// Copies something into `folder`. The answer is where the copy is.
+pub fn Home.copy_into(h: Home, from: venacava.paths.Place, folder: venacava.paths.Place, name: str) -> venacava.paths.Place
+    needs { std.sys.Fs, std.sys.Random } fails { Trouble } {
+    if from.is_top() { fail Trouble.NotAllowed }
+    let entry = h.stat(from)?
+    if entry.folder && folder.is_within(from) { fail Trouble.IntoItself }
+    // It is complete before it shows up.
+    let tmp = "${h.tmp()}/${token(16)?}"
+    errdefer { std.sys.Fs.remove_tree(tmp) ?? () }
+    copy_tree(h.disk(from), tmp, entry.folder)?
+    h.settle(tmp, folder, name, entry.folder)?
+}
+
+// Writing
+
+/// A file that is on its way in. It gets its name when it is complete.
+pub linear struct Incoming {
+    priv fd: std.os.Fd
+    priv path: str
+    priv size: u64
+}
+
+pub fn Home.receive(h: Home) -> Incoming needs { std.sys.Fs, std.sys.Random } fails { Trouble } {
+    let path = "${h.tmp()}/${token(16)?}"
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 0o600) catch { e => fail why(e) }
+    Incoming { fd, path, size: 0 }
+}
+
+pub fn Incoming.write(mut f: Incoming, data: [u8]) needs { std.sys.Fs } fails { Trouble } {
+    std.sys.Fs.write_all(f.fd, data) catch { e => fail why(e) }
+    f.size += data.len()
+}
+
+pub fn Incoming.size(f: Incoming) -> u64 { f.size }
+
+/// Where it is until it is complete.
+pub fn Incoming.path(f: Incoming) -> str { f.path.clone() }
+
+/// Forgets about it.
+pub fn Incoming.drop(move f: Incoming) needs { std.sys.Fs } {
+    let Incoming { fd, path, .. } = move f
+    std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.remove(path) ?? ()
+}
+
+/// Closes it once all of it is on the disk, so that a power cut can't take away what was
+/// reported as saved.
+priv fn Incoming.seal(move f: Incoming) -> str needs { std.sys.Fs } fails { Trouble } {
+    let Incoming { fd, path, .. } = move f
+    let synced = try std.sys.Fs.sync(fd, .Ordered)
+    let closed = try std.sys.Fs.close(move fd)
+    if synced is .Err(e) {
+        std.sys.Fs.remove(path) ?? ()
+        fail why(e)
+    }
+    if closed is .Err(e) {
+        std.sys.Fs.remove(path) ?? ()
+        fail why(e)
+    }
+    path
+}
+
+/// Gives a complete file its place in `folder`, under another name if `name` is taken.
+pub fn Home.keep(h: Home, move f: Incoming, folder: venacava.paths.Place, name: str, modified: Option<std.time.Timestamp>) -> venacava.paths.Place
+    needs { std.sys.Fs } fails { Trouble } {
+    let path = Incoming.seal(move f)?
+    errdefer { std.sys.Fs.remove(path) ?? () }
+    if modified is .Some(t) { std.sys.Fs.set_times(path, .Omit, .At(t)) ?? () }
+    h.settle(path, folder, name, false)?
+}
+
+/// Gives a complete file the place of an older one. Whether there was one is the answer.
+pub fn Home.replace(h: Home, move f: Incoming, place: venacava.paths.Place, modified: Option<std.time.Timestamp>) -> bool
+    needs { std.sys.Fs } fails { Trouble } {
+    let path = Incoming.seal(move f)?
+    errdefer { std.sys.Fs.remove(path) ?? () }
+    if place.is_top() { fail Trouble.NotAllowed }
+    if modified is .Some(t) { std.sys.Fs.set_times(path, .Omit, .At(t)) ?? () }
+    let to = h.disk(place)
+    let old = (try std.sys.Fs.stat(to)).ok()
+    if old is .Some(s) && s.kind is .Dir { fail Trouble.Exists }
+    let renamed = try std.sys.Fs.rename(path, to)
+    if renamed is .Err(e) {
+        if !is_other_disk(e) { fail why(e) }
+        let _ = std.sys.Fs.copy_file(path, to) catch { e => fail why(e) }
+        std.sys.Fs.remove(path) ?? ()
+    }
+    old.is_some()
+}
+
+pub fn Home.set_time(h: Home, place: venacava.paths.Place, t: std.time.Timestamp) needs { std.sys.Fs } fails { Trouble } {
+    std.sys.Fs.set_times(h.disk(place), .Omit, .At(t)) catch { e => fail why(e) }
+}
+
+/// Opens a file to read it.
+pub fn Home.open(h: Home, place: venacava.paths.Place) -> std.os.Fd needs { std.sys.Fs } fails { Trouble } {
+    std.sys.Fs.open(h.disk(place), .Read) catch { e => fail why(e) }
+}
+
+/// The beginning of a file, up to `most` bytes.
+pub fn Home.read_start(h: Home, place: venacava.paths.Place, most: u64) -> std.bytes.Bytes needs { std.sys.Fs } fails { Trouble } {
+    let fd = h.open(place)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let out = std.bytes.Bytes.new()
+    while out.len() < most {
+        let n = std.sys.Fs.read_at(fd, out.len(), std.num.min(most - out.len(), 1_048_576), mut out) catch { e => fail why(e) }
+        if n == 0 { break }
+    }
+    out
+}
+
+// Small pictures
+
+/// The file with the small copy of a picture. Another version of the picture gets another one.
+priv fn Home.thumb_path(h: Home, e: Entry) -> str {
+    let hash = std.hash.blake3("${e.place.text().to_owned()}\n${e.modified.ns}\n${e.size}")
+    "${h.thumbs()}/${std.enc.hex_str(hash[0..16])}"
+}
+
+/// The small copy, if there is one. An empty one says that none can be made.
+pub fn Home.thumb(h: Home, e: Entry) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    (try std.sys.Fs.read(h.thumb_path(e))).ok()
+}
+
+pub fn Home.keep_thumb(h: Home, e: Entry, data: Vec<u8>) needs { std.sys.Fs, std.sys.Random } fails { Trouble } {
+    // It gets its name when it is complete, so that nobody is given half of it.
+    let tmp = "${h.tmp()}/${token(16)?}"
+    std.sys.Fs.write(tmp, data) catch { x => fail why(x) }
+    std.sys.Fs.rename(tmp, h.thumb_path(e)) catch { x => fail why(x) }
+}
+
+// The trash
+
+pub struct Discarded {
+    pub id: str
+    pub from: venacava.paths.Place
+    pub folder: bool
+    pub size: u64
+    pub at: std.time.Timestamp
+}
+
+priv fn is_trash_id(id: str) -> bool {
+    if id.is_empty() || id.len() > 64 { return false }
+    for i in 0..id.len() {
+        let b = id.byte(i)
+        if !(std.text.is_ascii_hexdigit(b) || b == '-') { return false }
+    }
+    true
+}
+
+/// Puts something into the trash. The answer is what brings it back.
+pub fn Home.discard(h: Home, place: venacava.paths.Place) -> str
+    needs { std.sys.Fs, std.sys.Random, std.sys.Clock } fails { Trouble } {
+    if place.is_top() { fail Trouble.NotAllowed }
+    let entry = h.stat(place)?
+    let id = "${std.sys.Clock.wall().ns / 1_000_000_000}-${token(8)?}"
+    let dir = "${h.trash()}/$id"
+    std.sys.Fs.create_dir(dir) catch { e => fail why(e) }
+    errdefer { std.sys.Fs.remove_tree(dir) ?? () }
+    std.sys.write_text("$dir/from", place.text()) catch { e => fail why(e) }
+    h.bring(h.disk(place), "$dir/item", entry.folder)?
+    id
+}
+
+priv fn Home.look_up(h: Home, id: str) -> Discarded needs { std.sys.Fs } fails { Trouble } {
+    if !is_trash_id(id) { fail Trouble.Missing }
+    let dir = "${h.trash()}/$id"
+    let from = std.sys.Fs.read_text("$dir/from") catch {
+        std.sys.IoError { path, kind } => fail why(std.sys.IoError { path, kind }),
+        std.Malformed { .. } => fail Trouble.Broken,
+    }
+    let s = std.sys.Fs.stat("$dir/item") catch { e => fail why(e) }
+    let seconds = std.num.parse_i64(id.split("-")[0]) ?? 0
+    Discarded {
+        id: id.clone()
+        from: venacava.paths.Place.parse(from) ?? fail Trouble.Broken
+        folder: s.kind is .Dir
+        size: s.len
+        at: std.time.Timestamp { ns: std.num.clamp(seconds, 0, 9_000_000_000) * 1_000_000_000 }
+    }
+}
+
+/// What is in the trash, the latest first.
+pub fn Home.discarded(h: Home) -> Vec<Discarded> needs { std.sys.Fs } fails { Trouble } {
+    let found = std.sys.Fs.list(h.trash()) catch { e => fail why(e) }
+    let out: Vec<Discarded> = []
+    for item in found {
+        out.push(h.look_up(item.name) ?? continue)
+    }
+    out.sort_by { a, b => b.at.ns.cmp(a.at.ns) }
+    out
+}
+
+/// Puts something back where it was, with its folder if that is gone too.
+pub fn Home.restore(h: Home, id: str) -> venacava.paths.Place needs { std.sys.Fs } fails { Trouble } {
+    let item = h.look_up(id)?
+    let dir = "${h.trash()}/$id"
+    h.make_path(item.from.parent())?
+    let place = h.settle("$dir/item", item.from.parent(), item.from.name(), item.folder)?
+    std.sys.Fs.remove_tree(dir) ?? ()
+    place
+}
+
+/// Deletes something in the trash for good.
+pub fn Home.destroy(h: Home, id: str) needs { std.sys.Fs } fails { Trouble } {
+    if !is_trash_id(id) { fail Trouble.Missing }
+    std.sys.Fs.remove_tree("${h.trash()}/$id") catch { e => fail why(e) }
+}
+
+pub fn Home.empty_trash(h: Home) needs { std.sys.Fs } fails { Trouble } {
+    for item in (std.sys.Fs.list(h.trash()) catch { e => fail why(e) }) {
+        if is_trash_id(item.name) { h.destroy(item.name)? }
+    }
+}
+
+/// Deletes what has been in the trash for `days`, and uploads that never ended.
+/// Small pictures go after three months. They are made again when somebody looks at them.
+pub fn Home.tidy(h: Home, days: i64) needs { std.sys.Fs, std.sys.Clock } fails { Trouble } {
+    let day: i64 = 86_400_000_000_000
+    let now = std.sys.Clock.wall().ns
+    for item in h.discarded()? {
+        if now - item.at.ns > days * day { h.destroy(item.id)? }
+    }
+    for item in (std.sys.Fs.list(h.tmp()) catch { e => fail why(e) }) {
+        let path = "${h.tmp()}/${item.name}"
+        let s = std.sys.Fs.stat(path) catch { std.sys.IoError { .. } => continue }
+        if now - s.modified.ns > day { std.sys.Fs.remove_tree(path) ?? () }
+    }
+    for item in (std.sys.Fs.list(h.thumbs()) catch { e => fail why(e) }) {
+        let path = "${h.thumbs()}/${item.name}"
+        let s = std.sys.Fs.stat(path) catch { std.sys.IoError { .. } => continue }
+        if now - s.modified.ns > 90 * day { std.sys.Fs.remove(path) ?? () }
+    }
+}

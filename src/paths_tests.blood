@@ -1,0 +1,76 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 anartz
+namespace venacava.paths
+
+priv fn at(s: str) -> Place { Place.parse(s) ?? Place.top() }
+
+test "nothing leads out of the folder" {
+    let bad: Vec<str> = ["..", "../x", "a/../../b", "a/..", ".", "a/./b", "a\\b", "a\nb", "a\x00b", "a/\x7f"]
+    for s in bad {
+        assert Place.parse(s).is_none()
+    }
+    let bad_urls: Vec<str> = ["/..", "/%2e%2e/x", "/%2E%2e", "/a%2fb", "/a%5Cb", "/%00", "/a/%2e./b", "/%", "/%zz", "/%ff"]
+    for s in bad_urls {
+        assert Place.from_url(s).is_none()
+    }
+}
+
+test "slashes at the ends do no harm" {
+    assert at("/a//b/").text() == "a/b"
+    assert at("///").is_top()
+    assert at("a/b").on_disk("/data") == "/data/a/b"
+    assert Place.top().on_disk("/data") == "/data"
+}
+
+test "addresses and places translate both ways" {
+    let p = at("Fotos de Ana/día 1 #2?.jpg")
+    assert p.url() == "Fotos%20de%20Ana/d%C3%ADa%201%20%232%3F.jpg"
+    assert (Place.from_url("/${p.url()}") ?? Place.top()) == p
+    assert (Place.from_url("/a+b") ?? Place.top()).text() == "a+b"
+}
+
+test "parents, names and what lies within" {
+    let p = at("a/b/c.txt")
+    assert p.name() == "c.txt"
+    assert p.parent() == at("a/b")
+    assert at("a").parent().is_top()
+    assert p.is_within(at("a"))
+    assert p.is_within(p)
+    assert !at("ab").is_within(at("a"))
+    assert !at("a").is_within(p)
+    assert (p.below(at("a")) ?? Place.top()) == at("b/c.txt")
+    assert p.below(at("x")).is_none()
+    assert at("x/y").under(at("a")) == at("a/x/y")
+    assert Place.top().under(at("a")) == at("a")
+}
+
+test "numbers go before the ending" {
+    assert numbered("a.jpg", 1) == "a.jpg"
+    assert numbered("a.jpg", 2) == "a (2).jpg"
+    assert numbered(".env", 3) == ".env (3)"
+    assert numbered("folder", 2) == "folder (2)"
+    let long = "ñ".repeat(127)
+    let next = numbered(long, 2)
+    assert is_name(next)
+    assert next.ends_with(" (2)")
+}
+
+test "uploaded names are made safe" {
+    assert from_upload("photo.jpg").text() == "photo.jpg"
+    assert from_upload("../../etc/passwd").text() == "etc/passwd"
+    assert from_upload("trip/day 1/a.jpg").text() == "trip/day 1/a.jpg"
+    assert from_upload("C:\\x\\a.txt").text() == "C:_x_a.txt"
+    assert from_upload("").text() == "file"
+    assert from_upload("..").text() == "file"
+    assert is_name(tidy_name("é".repeat(400)))
+    assert is_name(tidy_name("${"é".repeat(400)}.jpeg"))
+}
+
+test "endings in lower case" {
+    assert ending_of("A.JPG") == "jpg"
+    assert ending_of("a.tar.gz") == "gz"
+    assert ending_of("README") == ""
+    assert ending_of(".env") == ""
+    assert ending_of("a.") == ""
+    assert ending_of("a.ñ") == ""
+}

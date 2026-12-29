@@ -1,0 +1,328 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 anartz
+/// What the forms do.
+namespace venacava.actions
+
+/// How long things stay in the trash.
+pub const TRASH_DAYS: i64 = 30
+
+priv fn sealed(here: venacava.app.Here, seal: str) fails { venacava.app.Stop } {
+    if seal != here.view.seal {
+        fail venacava.app.Stop { status: 403, en: "This form is too old. Go back, load the page again and repeat it.", es: "Este formulario es demasiado antiguo. Vuelve atrás, recarga la página y repítelo." }
+    }
+}
+
+priv fn place(text: str) -> venacava.paths.Place fails { venacava.app.Stop } {
+    venacava.paths.Place.parse(text) ?? fail venacava.app.of_files(.Missing)
+}
+
+/// Does what a form without files asks for.
+pub fn act(a: venacava.app.App, here: venacava.app.Here, mut c: venacava.wire.Conn, r: venacava.wire.Request)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { venacava.wire.Hangup, venacava.app.Stop } {
+    let f = venacava.app.read_form(mut c, r)?
+    sealed(here, f.get("seal"))?
+    let name = here.view.name
+    match r.path {
+        "/do/folder" => {
+            let into = place(f.get("in"))?
+            let made = into.join(f.get("name").trim().clone()) ?? fail venacava.app.of_files(.BadName)
+            here.home.make_folder(made) catch { e => fail venacava.app.of_files(e) }
+            venacava.app.go(mut c, "/files/${into.url()}?ok=made")?
+        }
+        "/do/note" => note(here, mut c, f)?
+        "/do/save" => save(here, mut c, f)?
+        "/do/pick" => pick(a, here, mut c, f)?
+        "/do/place" => put(a, here, mut c, f)?
+        "/do/rename" => {
+            let from = place(f.get("at"))?
+            let to = from.parent().join(f.get("name").trim().clone()) ?? fail venacava.app.of_files(.BadName)
+            let old = here.home.stat(from) catch { e => fail venacava.app.of_files(e) }
+            here.home.rename(from, to) catch { e => fail venacava.app.of_files(e) }
+            a.store.follow(name, from, to) catch { e => fail venacava.app.of_store(e) }
+            venacava.app.go(mut c, "${if old.folder { "/about/" } else { "/files/" }}${to.url()}?ok=renamed")?
+        }
+        "/do/restore" => {
+            let at = venacava.paths.Place.top()
+            for id in f.every("id") { at = here.home.restore(id) catch { e => fail venacava.app.of_files(e) } }
+            venacava.app.go(mut c, "/files/${at.parent().url()}?ok=restored")?
+        }
+        "/do/trashed" => {
+            let back = f.get("what") == "restore"
+            let ids = f.every("id")
+            for id in ids {
+                if back {
+                    let _ = here.home.restore(id) catch { e => fail venacava.app.of_files(e) }
+                } else {
+                    here.home.destroy(id) catch { e => fail venacava.app.of_files(e) }
+                }
+            }
+            venacava.app.go(mut c, if ids.is_empty() { "/trash" } else if back { "/trash?ok=restored" } else { "/trash?ok=gone" })?
+        }
+        "/do/empty" => {
+            here.home.empty_trash() catch { e => fail venacava.app.of_files(e) }
+            venacava.app.go(mut c, "/trash?ok=gone")?
+        }
+        "/do/share" => {
+            let at = place(f.get("at"))?
+            let e = here.home.stat(at) catch { x => fail venacava.app.of_files(x) }
+            let days = std.num.clamp(std.num.parse_i64(f.get("days")) ?? 7, 0, 3650)
+            let _ = a.store.add_share(name, at, f.get("password"), days) catch { x => fail venacava.app.of_store(x) }
+            venacava.app.go(mut c, "${if e.folder { "/about/" } else { "/files/" }}${at.url()}?ok=shared#share")?
+        }
+        "/do/unshare" => {
+            a.store.remove_share(name, f.get("token")) catch { e => fail venacava.app.of_store(e) }
+            venacava.app.go(mut c, "/links?ok=unshared")?
+        }
+        "/do/out" => a.leave(here, mut c, r)?
+        "/do/others" => {
+            a.store.sign_out_others(name, here.token) catch { e => fail venacava.app.of_store(e) }
+            venacava.app.go(mut c, "/settings?ok=others")?
+        }
+        "/do/password" => {
+            let changed = try {
+                a.store.confirm(name, f.get("old"))?
+                a.store.set_password(name, f.get("new"), here.token)?
+            }
+            match changed {
+                .Ok(_) => venacava.app.go(mut c, "/settings?ok=password")?
+                .Err(e) => {
+                    let stop = if e is .WrongPassword { venacava.app.Stop { status: 403, en: "The current password isn't right.", es: "La contraseña actual no es correcta." } } else { venacava.app.of_store(e) }
+                    a.settings(here, mut c, r, "", .Some(stop))?
+                }
+            }
+        }
+        "/do/key" => {
+            let label = f.get("label").trim().clone()
+            let secret = a.store.add_key(name, if label.is_empty() { "?" } else { label }) catch { e => fail venacava.app.of_store(e) }
+            a.settings(here, mut c, r, secret, .None)?
+        }
+        "/do/unkey" => {
+            a.store.remove_key(name, f.get("id")) catch { e => fail venacava.app.of_store(e) }
+            venacava.app.go(mut c, "/settings?ok=unkeyed#devices")?
+        }
+        "/do/user" | "/do/unuser" => {
+            if !here.view.admin { fail venacava.app.Stop { status: 403, en: "Only those who manage the accounts can do that.", es: "Eso solo lo pueden hacer quienes gestionan las cuentas." } }
+            let whom = std.text.ascii_lower_str(f.get("name").trim())
+            let add = r.path == "/do/user"
+            let done = try {
+                if add { a.store.add_user(whom, f.get("password"), f.get("admin") == "1", false)? } else { a.store.remove_user(whom)? }
+            }
+            match done {
+                .Ok(_) => venacava.app.go(mut c, if add { "/settings?ok=user#people" } else { "/settings?ok=unuser#people" })?
+                .Err(e) => a.settings(here, mut c, r, "", .Some(venacava.app.of_store(e)))?
+            }
+        }
+        _ => fail venacava.app.of_files(.Missing)
+    }
+}
+
+/// Puts a text on the disk, still without a name.
+priv fn text_file(home: venacava.files.Home, text: str) -> venacava.files.Incoming needs { std.sys.Fs, std.sys.Random } fails { venacava.app.Stop } {
+    let file = home.receive() catch { e => fail venacava.app.of_files(e) }
+    let written = try file.write(text)
+    if written is .Err(e) {
+        venacava.files.Incoming.drop(move file)
+        fail venacava.app.of_files(e)
+    }
+    file
+}
+
+/// Begins a new text file.
+priv fn note(here: venacava.app.Here, mut c: venacava.wire.Conn, f: venacava.form.Fields) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { venacava.wire.Hangup, venacava.app.Stop } {
+    let into = place(f.get("in"))?
+    let name = f.get("name").trim().clone()
+    if !venacava.paths.is_name(name) { fail venacava.app.of_files(.BadName) }
+    // Anything else could be made here, but not changed.
+    if !(venacava.kinds.of(name) is .Text) { name = "$name.txt" }
+    let file = text_file(here.home, "")?
+    let made = here.home.keep(move file, into, name, .None) catch { e => fail venacava.app.of_files(e) }
+    venacava.app.go(mut c, "/edit/${made.url()}")?
+}
+
+priv fn save(here: venacava.app.Here, mut c: venacava.wire.Conn, f: venacava.form.Fields) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { venacava.wire.Hangup, venacava.app.Stop } {
+    let at = place(f.get("at"))?
+    let e = here.home.stat(at) catch { x => fail venacava.app.of_files(x) }
+    if e.etag() != f.get("etag") {
+        // Nobody's text is lost: it stays in the page, and saving again puts it in place.
+        let text = here.view.lang.say("This file was changed elsewhere in the meantime. Save again to replace it with what is here.", "Mientras tanto, este archivo ha cambiado en otro sitio. Guarda otra vez para sustituirlo por lo que hay aquí.")
+        return venacava.app.show(mut c, 409, here.view.editor(e, f.get("text"), e.etag(), .Some(text)))?
+    }
+    // Browsers send the line ends of Windows, whatever the file had.
+    let old = here.home.read_start(at, 1_000_000) catch { x => fail venacava.app.of_files(x) }
+    let text = f.get("text")
+    if !old.into_str_lossy().contains("\r\n") { text = text.replace("\r\n", "\n") }
+    let file = text_file(here.home, text)?
+    let _ = here.home.replace(move file, at, .None) catch { x => fail venacava.app.of_files(x) }
+    venacava.app.go(mut c, "/files/${at.url()}?ok=saved")?
+}
+
+/// Does something with what was ticked, or asks where it should go.
+priv fn pick(a: venacava.app.App, here: venacava.app.Here, mut c: venacava.wire.Conn, f: venacava.form.Fields) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { venacava.wire.Hangup, venacava.app.Stop } {
+    let picks: Vec<venacava.paths.Place> = []
+    for text in f.every("pick") { picks.push(place(text)?) }
+    let folder = place(f.get("in"))?
+    if picks.is_empty() { return venacava.app.go(mut c, "/files/${folder.url()}")? }
+    if folder.is_top() { folder = picks[0].parent() }
+    match f.get("what") {
+        "zip" => {
+            let name = if picks.len() == 1 { picks[0].name() } else if folder.is_top() { "Vena Cava" } else { folder.name() }
+            venacava.sending.zip(mut c, here.home, picks, name, a.zone) catch {
+                venacava.wire.Hangup {} => fail venacava.wire.Hangup {},
+                e => fail venacava.app.of_files(e),
+            }
+        }
+        "move" | "copy" => choose(here, mut c, f.get("what") == "copy", picks, folder)?
+        "trash" => {
+            let url = "/files/${folder.url()}?ok=trashed"
+            for p in picks {
+                let id = here.home.discard(p) catch { e => fail venacava.app.of_files(e) }
+                // For more than that, the way back is the trash.
+                if picks.len() <= 60 { url.push("&undo=$id") }
+            }
+            venacava.app.go(mut c, url)?
+        }
+        _ => fail venacava.app.of_files(.Missing)
+    }
+}
+
+/// Shows the folders in `at`, to choose where something goes.
+priv fn choose(here: venacava.app.Here, mut c: venacava.wire.Conn, copy: bool, picks: Vec<venacava.paths.Place>, at: venacava.paths.Place) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { venacava.wire.Hangup, venacava.app.Stop } {
+    let folders = here.home.list(at) catch { e => fail venacava.app.of_files(e) }
+    // A folder can't go into itself, so that one isn't offered.
+    folders.retain { x => x.folder && !x.is_hidden() && !picks.any { p => p == x.place } }
+    folders.sort_by { x, y => venacava.sorting.by_name(x.name, y.name) }
+    let texts: Vec<str> = []
+    for p in picks { texts.push(p.text().to_owned()) }
+    venacava.app.show(mut c, 200, here.view.chooser(copy, texts, at, folders))?
+}
+
+/// Moves or copies to the folder that was chosen, or goes on choosing.
+priv fn put(a: venacava.app.App, here: venacava.app.Here, mut c: venacava.wire.Conn, f: venacava.form.Fields) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { venacava.wire.Hangup, venacava.app.Stop } {
+    let picks: Vec<venacava.paths.Place> = []
+    for text in f.every("pick") { picks.push(place(text)?) }
+    let copy = f.get("what") == "copy"
+    if f.get("here") != "1" { return choose(here, mut c, copy, picks, place(f.get("go"))?)? }
+    let to = place(f.get("to"))?
+    for p in picks {
+        if copy {
+            let _ = here.home.copy_into(p, to, p.name()) catch { e => fail venacava.app.of_files(e) }
+        } else {
+            let now = here.home.move_into(p, to) catch { e => fail venacava.app.of_files(e) }
+            a.store.follow(here.view.name, p, now) catch { e => fail venacava.app.of_store(e) }
+        }
+    }
+    venacava.app.go(mut c, "/files/${to.url()}?ok=${if copy { "copied" } else { "moved" }}")?
+}
+
+// Uploads
+
+/// The next step of a form with files. It reads on as far as it has to.
+priv fn step(mut c: venacava.wire.Conn, mut reader: venacava.form.Reader, mut out: std.bytes.Bytes) -> venacava.form.Step needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { venacava.wire.Hangup } {
+    let piece = std.bytes.Bytes.new()
+    while true {
+        let s = reader.step(mut out)
+        if !(s is .More) { return s }
+        piece.clear()
+        if c.read(mut piece)? == 0 { return .Broken }
+        reader.feed(piece.view_of())
+    }
+    .Broken
+}
+
+priv fn cut_off() -> venacava.app.Stop {
+    venacava.app.Stop { status: 400, en: "The upload arrived incomplete. Try again.", es: "La subida ha llegado incompleta. Inténtalo de nuevo." }
+}
+
+/// So much of a photo is kept at hand to read when it was taken.
+priv const START: u64 = 131_072
+
+/// Receives the files of a form, one after the other, straight to the disk.
+pub fn upload(here: venacava.app.Here, mut c: venacava.wire.Conn, r: venacava.wire.Request) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { venacava.wire.Hangup, venacava.app.Stop } {
+    let folder = venacava.app.place_of(r, "/upload/")?
+    let into = here.home.stat(folder) catch { e => fail venacava.app.of_files(e) }
+    if !into.folder { fail venacava.app.of_files(.Missing) }
+    let reader = venacava.form.Reader.of(r.header_or("Content-Type", "")) ?? fail cut_off()
+    let trusted = false
+    let count: u64 = 0
+    let name = ""
+    let value = std.bytes.Bytes.new()
+    while true {
+        match step(mut c, mut reader, mut value)? {
+            .Begin { part } => {
+                name = part.name.clone()
+                value.clear()
+                if part.filename is .Some(filename) {
+                    // The proof stands before the files, so that nothing is written without it.
+                    if !trusted { sealed(here, "")? }
+                    if receive(here, mut c, mut reader, folder, filename)? { count += 1 }
+                }
+            }
+            .Data => if value.len() > 4096 { fail cut_off() }
+            .Finish => if name == "seal" {
+                sealed(here, venacava.app.text_of(value))?
+                trusted = true
+            }
+            .End => break
+            .More | .Broken => fail cut_off()
+        }
+    }
+    venacava.app.go(mut c, "/files/${folder.url()}${if count > 0 { "?ok=up" } else { "" }}")?
+}
+
+/// Receives one file. The answer is whether there was one: a form without a choice sends an
+/// empty one without a name.
+priv fn receive(here: venacava.app.Here, mut c: venacava.wire.Conn, mut reader: venacava.form.Reader, folder: venacava.paths.Place, filename: str) -> bool
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { venacava.wire.Hangup, venacava.app.Stop } {
+    let file = here.home.receive() catch { e => fail venacava.app.of_files(e) }
+    let start = std.bytes.Bytes.new()
+    let filled = try fill(mut c, mut reader, mut file, mut start)
+    match filled {
+        .Ok(_) => {}
+        .Err(e) => {
+            venacava.files.Incoming.drop(move file)
+            // Told apart by whether the client is still there.
+            if e.status == 0 { fail venacava.wire.Hangup {} }
+            fail e
+        }
+    }
+    if filename.is_empty() && file.size() == 0 {
+        venacava.files.Incoming.drop(move file)
+        return false
+    }
+    let path = venacava.paths.from_upload(filename)
+    let into = path.parent().under(folder)
+    let made = try here.home.make_path(into)
+    if made is .Err(e) {
+        venacava.files.Incoming.drop(move file)
+        fail venacava.app.of_files(e)
+    }
+    // A photo goes by the day it was taken, not by that of its upload.
+    let ending = venacava.paths.ending_of(path.name())
+    let taken: Option<std.time.Timestamp> = if ending == "jpg" || ending == "jpeg" {
+        match venacava.picture.notes(start.view_of()).taken {
+            .Some(text) => venacava.picture.time_of(text, here.view.zone)
+            .None => .None
+        }
+    } else {
+        .None
+    }
+    let _ = here.home.keep(move file, into, path.name(), taken) catch { e => fail venacava.app.of_files(e) }
+    true
+}
+
+/// Writes the content of the field that has just begun. A status of 0 means that nobody is left
+/// to be told.
+priv fn fill(mut c: venacava.wire.Conn, mut reader: venacava.form.Reader, mut file: venacava.files.Incoming, mut start: std.bytes.Bytes) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { venacava.app.Stop } {
+    let out = std.bytes.Bytes.new()
+    while true {
+        out.clear()
+        match step(mut c, mut reader, mut out) catch { _ => fail venacava.app.Stop { status: 0, en: "", es: "" } } {
+            .Data => {
+                if start.len() < START { start.push_bytes(out.view_range(0, std.num.min(out.len(), START - start.len()))) }
+                file.write(out.view_of()) catch { e => fail venacava.app.of_files(e) }
+            }
+            .Finish => return
+            _ => fail cut_off()
+        }
+    }
+}

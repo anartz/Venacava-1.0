@@ -1,0 +1,215 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 anartz
+/// Makes a `.zip` while it is being sent, so that a folder of any size needs no room of its own.
+///
+/// The files go in as they are: what takes much room, such as photos and films, is compressed
+/// already. They are wrapped as Deflate blocks without compression, as those tell where a file
+/// ends, which plain ones can't when their checksum is only known at the end. That also makes
+/// the length of the whole known from the start, so browsers can show how much is left.
+namespace venacava.zipper
+
+/// Something to go into the archive.
+pub struct Item {
+    /// Where it is in the archive.
+    pub path: str
+    pub folder: bool
+    pub size: u64
+    pub modified: std.time.Timestamp
+}
+
+/// The most that a Deflate block without compression can hold.
+pub const BLOCK: u64 = 65_535
+priv const LIMIT: u64 = 0xffff_ffff
+
+pub struct Writer {
+    priv at: u64
+    priv count: u64
+    /// The list at the end of the archive, as far as it is known.
+    priv index: std.bytes.Bytes
+    priv crc: u32
+    priv left: u64
+    /// The old times in archives are those of the clock on the wall.
+    priv zone: venacava.zone.Zone
+}
+
+pub fn Writer.new(zone: venacava.zone.Zone) -> Writer {
+    Writer { at: 0, count: 0, index: std.bytes.Bytes.new(), crc: 0, left: 0, zone: zone.clone() }
+}
+
+priv fn blocks(size: u64) -> u64 { if size == 0 { 1 } else { (size - 1) / BLOCK + 1 } }
+/// How much a file of `size` takes in the archive.
+priv fn wrapped(size: u64) -> u64 { size + 5 * blocks(size) }
+priv fn is_long(size: u64) -> bool { wrapped(size) >= LIMIT }
+
+/// Times in archives count from 1980 and in steps of two seconds.
+priv fn dos_time(t: std.time.Timestamp, zone: venacava.zone.Zone) -> (u16, u16) {
+    let d = zone.at(t)
+    if d.date.year < 1980 { return (0, 33) }
+    if d.date.year > 2107 { return (0, 0xff9f) }
+    let date = ((d.date.year - 1980).to_u32() << 9) | (d.date.month.to_u32() << 5) | d.date.day.to_u32()
+    let time = (d.time.hour.to_u32() << 11) | (d.time.minute.to_u32() << 5) | (d.time.second.to_u32() / 2)
+    (time.to_u16(), date.to_u16())
+}
+
+/// What the entries at the beginning of a file and in the index have in common.
+priv fn push_common(mut out: std.bytes.Bytes, item: Item, long: bool, zone: venacava.zone.Zone) {
+    out.push_u16_le(if long { 45 } else { 20 })
+    // The name is UTF-8. For files, checksum and lengths come behind the content.
+    out.push_u16_le(if item.folder { 0x0800 } else { 0x0808 })
+    out.push_u16_le(if item.folder { 0 } else { 8 })
+    let (time, date) = dos_time(item.modified, zone)
+    out.push_u16_le(time)
+    out.push_u16_le(date)
+}
+
+/// The exact time, in UTC.
+priv fn push_exact_time(mut out: std.bytes.Bytes, t: std.time.Timestamp) {
+    out.push_u16_le(0x5455)
+    out.push_u16_le(5)
+    out.push_byte(1)
+    out.push_u32_le(std.num.clamp(t.ns / 1_000_000_000, 0, 0x7fff_ffff).to_u32())
+}
+
+priv fn path_of(item: Item) -> str { if item.folder { "${item.path}/" } else { item.path.clone() } }
+
+/// Begins an entry. A file's content has to follow through `data`.
+pub fn Writer.begin(mut w: Writer, mut out: std.bytes.Bytes, item: Item) {
+    let before = out.len()
+    let start = w.at
+    let path = path_of(item)
+    let long = !item.folder && is_long(item.size)
+    out.push_u32_le(0x0403_4b50)
+    push_common(mut out, item, long, w.zone)
+    out.push_u32_le(0)
+    out.push_u32_le(if long { 0xffff_ffff } else { 0 })
+    out.push_u32_le(if long { 0xffff_ffff } else { 0 })
+    out.push_u16_le(path.len().to_u16())
+    out.push_u16_le(if long { 29 } else { 9 })
+    out.push_str(path)
+    push_exact_time(mut out, item.modified)
+    if long {
+        out.push_u16_le(1)
+        out.push_u16_le(16)
+        out.push_u64_le(0)
+        out.push_u64_le(0)
+    }
+    w.at += out.len() - before
+    w.left = item.size
+    w.crc = 0
+    if item.folder { w.note(item, start) }
+}
+
+/// Adds the next piece of the file that was begun: `BLOCK` bytes, or all that is left of it.
+pub fn Writer.data(mut w: Writer, mut out: std.bytes.Bytes, piece: [u8]) requires piece.len() <= 65_535 {
+    let before = out.len()
+    w.left -= piece.len()
+    let size = piece.len().to_u16()
+    out.push_byte(if w.left == 0 { 1 } else { 0 })
+    out.push_u16_le(size)
+    out.push_u16_le(size ^ 0xffff)
+    out.push_bytes(piece)
+    w.crc = std.hash.crc32_from(w.crc, piece)
+    w.at += out.len() - before
+}
+
+/// How much of the file that was begun is still missing.
+pub fn Writer.missing(w: Writer) -> u64 { w.left }
+
+/// Ends the file `item`, which was begun and whose content is complete.
+pub fn Writer.end(mut w: Writer, mut out: std.bytes.Bytes, item: Item) {
+    let before = out.len()
+    out.push_u32_le(0x0807_4b50)
+    out.push_u32_le(w.crc)
+    if is_long(item.size) {
+        out.push_u64_le(wrapped(item.size))
+        out.push_u64_le(item.size)
+    } else {
+        out.push_u32_le(wrapped(item.size).to_u32())
+        out.push_u32_le(item.size.to_u32())
+    }
+    w.at += out.len() - before
+    w.note(item, w.at - entry_size(item))
+}
+
+/// Writes an entry down for the index.
+priv fn Writer.note(mut w: Writer, item: Item, start: u64) {
+    let path = path_of(item)
+    let packed = if item.folder { 0 } else { wrapped(item.size) }
+    let size = if item.folder { 0 } else { item.size }
+    let long = packed >= LIMIT || start >= LIMIT
+    w.index.push_u32_le(0x0201_4b50)
+    // Made on Unix, so that the rights below mean something.
+    w.index.push_u16_le(0x032d)
+    push_common(mut w.index, item, long, w.zone)
+    w.index.push_u32_le(w.crc)
+    w.index.push_u32_le(if long { 0xffff_ffff } else { packed.to_u32() })
+    w.index.push_u32_le(if long { 0xffff_ffff } else { size.to_u32() })
+    w.index.push_u16_le(path.len().to_u16())
+    w.index.push_u16_le(if long { 37 } else { 9 })
+    w.index.push_u16_le(0)
+    w.index.push_u16_le(0)
+    w.index.push_u16_le(0)
+    w.index.push_u32_le(if item.folder { 0x41ed_0010 } else { 0x81a4_0000 })
+    w.index.push_u32_le(if long { 0xffff_ffff } else { start.to_u32() })
+    w.index.push_str(path)
+    push_exact_time(mut w.index, item.modified)
+    if long {
+        w.index.push_u16_le(1)
+        w.index.push_u16_le(24)
+        w.index.push_u64_le(size)
+        w.index.push_u64_le(packed)
+        w.index.push_u64_le(start)
+    }
+    w.count += 1
+}
+
+/// Ends the archive.
+pub fn Writer.finish(mut w: Writer, mut out: std.bytes.Bytes) {
+    let start = w.at
+    let size = w.index.len()
+    out.push_bytes(w.index.view_of())
+    if needs_long_end(w.count, start, size) {
+        out.push_u32_le(0x0606_4b50)
+        out.push_u64_le(44)
+        out.push_u16_le(0x032d)
+        out.push_u16_le(45)
+        out.push_u32_le(0)
+        out.push_u32_le(0)
+        out.push_u64_le(w.count)
+        out.push_u64_le(w.count)
+        out.push_u64_le(size)
+        out.push_u64_le(start)
+        out.push_u32_le(0x0706_4b50)
+        out.push_u32_le(0)
+        out.push_u64_le(start + size)
+        out.push_u32_le(1)
+    }
+    out.push_u32_le(0x0605_4b50)
+    out.push_u32_le(0)
+    out.push_u16_le(std.num.min(w.count, 0xffff).to_u16())
+    out.push_u16_le(std.num.min(w.count, 0xffff).to_u16())
+    out.push_u32_le(std.num.min(size, LIMIT).to_u32())
+    out.push_u32_le(std.num.min(start, LIMIT).to_u32())
+    out.push_u16_le(0)
+}
+
+priv fn needs_long_end(count: u64, start: u64, size: u64) -> bool { count >= 0xffff || start >= LIMIT || size >= LIMIT }
+
+/// What an entry takes, without its part of the index.
+priv fn entry_size(item: Item) -> u64 {
+    let path = path_of(item).len()
+    if item.folder { return 30 + path + 9 }
+    if is_long(item.size) { 30 + path + 29 + wrapped(item.size) + 24 } else { 30 + path + 9 + wrapped(item.size) + 16 }
+}
+
+/// How long the archive will be.
+pub fn length(items: Vec<Item>) -> u64 {
+    let at: u64 = 0
+    let index: u64 = 0
+    for item in items {
+        let long = !item.folder && wrapped(item.size) >= LIMIT || at >= LIMIT
+        index += 46 + path_of(item).len() + (if long { 37 } else { 9 })
+        at += entry_size(item)
+    }
+    at + index + 22 + (if needs_long_end(items.len(), at, index) { 76 } else { 0 })
+}

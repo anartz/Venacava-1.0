@@ -1,0 +1,587 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 anartz
+/// Which address does what.
+namespace venacava.app
+
+/// What all requests share.
+pub struct App {
+    pub store: venacava.store.Store
+    pub zone: venacava.zone.Zone
+    /// What the first user has to type in, so that nobody else in the network can be first.
+    pub code: str
+    /// How many small pictures are made at once.
+    pub busy: std.sync.Semaphore
+    /// How many connections are open.
+    pub guests: std.sync.Atomic<u32>
+    pub locks: venacava.dav.Locks
+}
+
+pub fn App.open(data: str, code: str) -> App
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { std.sys.IoError, std.Malformed, std.json.Bad, venacava.files.Trouble } {
+    App {
+        store: venacava.store.Store.open(data)?
+        zone: venacava.zone.Zone.load()
+        code: code.clone()
+        busy: std.sync.Semaphore.new(2)
+        guests: std.sync.Atomic.new(0u32)
+        locks: venacava.dav.Locks.new()
+    }
+}
+
+pub fn App.close(move a: App) {
+    let App { store, locks, .. } = move a
+    venacava.store.Store.close(move store)
+    venacava.dav.Locks.close(move locks)
+}
+
+/// Something that can't be done, and what to tell about it.
+pub struct Stop {
+    pub status: u16
+    pub en: str
+    pub es: str
+}
+
+priv fn no_page() -> Stop {
+    Stop { status: 404, en: "There is nothing at this address. It may have been moved or deleted.", es: "Aquí no hay nada. Puede que se haya movido o borrado." }
+}
+
+/// Somebody who is signed in.
+pub struct Here {
+    pub view: venacava.pages.View
+    pub home: venacava.files.Home
+    pub token: str
+}
+
+const COOKIE: str = "venacava"
+/// The most that a form without files may take.
+priv const MOST_IN_FORM: u64 = 8 * 1024 * 1024
+
+/// English, unless this browser was set to something else.
+pub fn lang_of(r: venacava.wire.Request) -> venacava.lang.Lang { venacava.lang.from_code(cookie(r, "venacava_lang")) }
+
+pub fn cookie(r: venacava.wire.Request, name: str) -> str {
+    venacava.form.parameter(";${r.header_or("Cookie", "")}", name) ?? ""
+}
+
+/// Whether the browser came with https, straight here or through a proxy.
+priv fn is_secure(r: venacava.wire.Request) -> bool { r.secure || r.header_or("X-Forwarded-Proto", "") == "https" }
+
+pub fn origin_of(r: venacava.wire.Request) -> str { "${if is_secure(r) { "https" } else { "http" }}://${r.header_or("Host", "localhost")}" }
+
+/// The headers of every page. There are no scripts here, so browsers are told not to run any.
+pub fn page_headers() -> venacava.wire.Headers {
+    let h = venacava.wire.Headers.new()
+    h.set("Content-Type", "text/html; charset=utf-8")
+    h.set("Content-Security-Policy", "default-src 'none'; img-src 'self'; media-src 'self'; style-src 'self'; frame-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'")
+    h.set("X-Content-Type-Options", "nosniff")
+    h.set("Referrer-Policy", "same-origin")
+    h.set("Cross-Origin-Opener-Policy", "same-origin")
+    h.set("Cache-Control", "private, no-store")
+    h
+}
+
+pub fn show(mut c: venacava.wire.Conn, status: u16, page: html.Html) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { venacava.wire.Hangup } {
+    c.reply(status, page_headers(), page.as_str())?
+}
+
+/// Sends the browser on to another page. After a form this keeps it from being sent twice.
+pub fn go(mut c: venacava.wire.Conn, url: str) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { venacava.wire.Hangup } {
+    let h = page_headers()
+    h.set("Location", url)
+    c.reply(303, h, "")?
+}
+
+/// Adds a parameter to an address.
+pub fn with_param(url: str, name: str, value: str) -> str {
+    let out = "$url${if url.contains("?") { "&" } else { "?" }}$name="
+    std.url.encode_component(mut out, value)
+    out
+}
+
+priv fn cookie_text(r: venacava.wire.Request, name: str, value: str, path: str, seconds: i64) -> str {
+    "$name=$value; Path=$path; Max-Age=$seconds; HttpOnly; SameSite=Lax${if is_secure(r) { "; Secure" } else { "" }}"
+}
+
+/// Answers one request, whatever comes of it.
+pub fn App.serve(a: App, mut c: venacava.wire.Conn, r: venacava.wire.Request) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { venacava.wire.Hangup } {
+    if r.path == "/dav" || r.path.starts_with("/dav/") {
+        venacava.dav.serve(a, mut c, r)?
+        return
+    }
+    a.route(mut c, r) catch {
+        Stop { status, en, es } => {
+            // Once an answer has begun, all that can be done is to break it off.
+            if c.has_started() { fail venacava.wire.Hangup {} }
+            let lang = lang_of(r)
+            let title = if status == 404 { lang.say("Not found", "No encontrado") } else { lang.say("That didn't work", "No se ha podido hacer") }
+            show(mut c, status, venacava.pages.message(lang, title, lang.say(en, es), back_of(r)))?
+        },
+        _ => ?,
+    }
+}
+
+/// The page that the browser came from, if it is one of these. What a form led to can't be
+/// opened again.
+priv fn back_of(r: venacava.wire.Request) -> str {
+    let from = r.header_or("Referer", "")
+    let origin = origin_of(r)
+    if from.starts_with("$origin/") && !from.starts_with("$origin/do/") { from[origin.len()..].clone() } else { "/files/" }
+}
+
+/// What to tell about troubles with files.
+pub fn of_files(t: venacava.files.Trouble) -> Stop {
+    match t {
+        .Missing => no_page()
+        .Exists => Stop { status: 409, en: "There is already something with that name.", es: "Ya hay algo con ese nombre." }
+        .BadName => Stop { status: 400, en: "Files can't be called that. Names can't be empty, too long or contain “/”.", es: "Ese nombre no vale. No puede estar vacío, ser demasiado largo ni llevar «/»." }
+        .IntoItself => Stop { status: 409, en: "A folder can't go into itself.", es: "Una carpeta no se puede meter dentro de sí misma." }
+        .Full => Stop { status: 507, en: "The disk of the server is full.", es: "El disco del servidor está lleno." }
+        .NotAllowed => Stop { status: 403, en: "The server isn't allowed to change that.", es: "El servidor no tiene permiso para cambiar eso." }
+        .Broken => Stop { status: 500, en: "The disk of the server reported an error.", es: "El disco del servidor ha dado un error." }
+    }
+}
+
+/// What to tell about troubles with accounts.
+pub fn of_store(t: venacava.store.Trouble) -> Stop {
+    match t {
+        .BadName => Stop { status: 400, en: "User names have small letters, digits, dots and dashes, and begin with a letter or digit.", es: "El usuario lleva letras minúsculas sin acentos, cifras, puntos y guiones, y empieza por letra o cifra." }
+        .NameTaken => Stop { status: 409, en: "There is already an account with that name.", es: "Ya hay una cuenta con ese nombre." }
+        .ShortPassword => Stop { status: 400, en: "The password needs 8 characters or more.", es: "La contraseña necesita 8 caracteres o más." }
+        .WrongPassword => Stop { status: 403, en: "That user name or password isn't right.", es: "El usuario o la contraseña no son correctos." }
+        .Wait { seconds } => Stop { status: 429, en: "Too many tries. Wait $seconds seconds.", es: "Demasiados intentos. Espera $seconds segundos." }
+        .Missing => Stop { status: 404, en: "There is no such account.", es: "Esa cuenta no existe." }
+        .LastAdmin => Stop { status: 409, en: "Somebody has to manage the accounts, and this is the last one who can.", es: "Alguien tiene que gestionar las cuentas, y esta es la última que puede." }
+        .NotSaved => Stop { status: 500, en: "That could not be saved on the server.", es: "El servidor no ha podido guardarlo." }
+    }
+}
+
+/// Whether a form was sent by another website. Browsers tell, each in its own way.
+priv fn is_foreign(r: venacava.wire.Request) -> bool {
+    if r.header("Sec-Fetch-Site") is .Some(from) { return from != "same-origin" && from != "none" }
+    let origin = r.header("Origin") ?? return false
+    let host = r.header_or("Host", "")
+    origin != "null" && origin != "http://$host" && origin != "https://$host"
+}
+
+priv fn App.route(a: App, mut c: venacava.wire.Conn, r: venacava.wire.Request) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { venacava.wire.Hangup, Stop } {
+    let get = r.method == "GET" || r.method == "HEAD"
+    let post = r.method == "POST"
+    if !get && !post { fail Stop { status: 405, en: "That can't be done here.", es: "Eso no se puede hacer aquí." } }
+    if post && is_foreign(r) { fail Stop { status: 403, en: "That form came from another website.", es: "Ese formulario venía de otra web." } }
+    if get && a.fixed(mut c, r)? { return }
+    if get && r.path == "/lang" {
+        let h = page_headers()
+        h.set("Set-Cookie", cookie_text(r, "venacava_lang", venacava.lang.from_code(r.param("to")).code(), "/", 31_536_000))
+        h.set("Location", back_of(r))
+        c.reply(303, h, "")?
+        return
+    }
+    if r.path.starts_with("/s/") {
+        a.shared(mut c, r)?
+        return
+    }
+    if a.store.is_new() {
+        if r.path == "/setup" { a.set_up(mut c, r)? } else { go(mut c, "/setup")? }
+        return
+    }
+    if r.path == "/login" {
+        a.sign_in(mut c, r)?
+        return
+    }
+    let who = a.store.visitor(cookie(r, COOKIE)) ?? {
+        if post { fail Stop { status: 401, en: "You were signed out. Sign in and try again.", es: "Se ha cerrado la sesión. Entra y vuelve a intentarlo." } }
+        let next = if r.path == "/" { "/files/" } else if r.query.is_empty() { r.path.clone() } else { "${r.path}?${r.query}" }
+        go(mut c, if next == "/files/" { "/login" } else { with_param("/login", "next", next) })?
+        return
+    }
+    let home = a.store.home(who.name)
+    let here = Here {
+        view: venacava.pages.View { lang: lang_of(r), name: who.name, admin: who.admin, seal: who.seal, zone: a.zone.clone(), now: std.sys.Clock.wall() }
+        home
+        token: who.token
+    }
+    if post {
+        if r.path.starts_with("/upload/") { venacava.actions.upload(here, mut c, r)? } else { venacava.actions.act(a, here, mut c, r)? }
+        return
+    }
+    match r.path {
+        "/" | "/login" | "/setup" => go(mut c, "/files/")?
+        "/photos" => photos(here, mut c, r)?
+        "/search" => search(here, mut c, r)?
+        "/links" => show(mut c, 200, here.view.links(a.store.shares(here.view.name, .None), origin_of(r), here.view.notice(r.param("ok"), [])))?
+        "/trash" => show(mut c, 200, here.view.trash(here.home.discarded() catch { e => fail of_files(e) }, venacava.actions.TRASH_DAYS, here.view.notice(r.param("ok"), [])))?
+        "/settings" => a.settings(here, mut c, r, "", .None)?
+        _ => {
+            if r.path.starts_with("/files/") { a.browse(here, mut c, r)? }
+            else if r.path.starts_with("/about/") { a.about(here, mut c, r)? }
+            else if r.path.starts_with("/edit/") { edit(here, mut c, r)? }
+            else { fail no_page() }
+        }
+    }
+}
+
+/// What is the same for everybody.
+priv fn App.fixed(a: App, mut c: venacava.wire.Conn, r: venacava.wire.Request) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { venacava.wire.Hangup } {
+    let h = venacava.wire.Headers.new()
+    h.set("X-Content-Type-Options", "nosniff")
+    h.set("Cache-Control", "public, max-age=31536000, immutable")
+    match r.path {
+        "/style.css" => {
+            h.set("Content-Type", "text/css; charset=utf-8")
+            c.reply(200, h, venacava.look.STYLE)?
+        }
+        "/icon.svg" | "/favicon.ico" => {
+            h.set("Content-Type", "image/svg+xml")
+            c.reply(200, h, venacava.look.favicon())?
+        }
+        "/robots.txt" => {
+            h.set("Content-Type", "text/plain; charset=utf-8")
+            c.reply(200, h, "User-agent: *\nDisallow: /\n")?
+        }
+        _ => return false
+    }
+    true
+}
+
+pub fn text_of(data: std.bytes.Bytes) -> str { data.clone().into_str_lossy() }
+
+/// Reads a form without files.
+pub fn read_form(mut c: venacava.wire.Conn, r: venacava.wire.Request) -> venacava.form.Fields needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { venacava.wire.Hangup, Stop } {
+    let body = c.read_all(MOST_IN_FORM)? ?? fail Stop { status: 413, en: "That is too much text for one form.", es: "Es demasiado texto para un formulario." }
+    let kind = r.header_or("Content-Type", "")
+    let reader = venacava.form.Reader.of(kind) ?? return venacava.form.Fields.parse(body.into_str_lossy())
+    reader.feed(body.view_of())
+    let fields = venacava.form.Fields.new()
+    let value = std.bytes.Bytes.new()
+    let name = ""
+    while true {
+        match reader.step(mut value) {
+            .Begin { part } => {
+                name = part.name.clone()
+                value.clear()
+            }
+            .Data => {}
+            .Finish => fields.add(name, text_of(value))
+            .End => return fields
+            .More | .Broken => fail Stop { status: 400, en: "The form arrived incomplete.", es: "El formulario ha llegado incompleto." }
+        }
+    }
+    fields
+}
+
+// Entering
+
+priv fn App.enter(a: App, mut c: venacava.wire.Conn, r: venacava.wire.Request, name: str, password: str, next: str)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { venacava.wire.Hangup, venacava.store.Trouble } {
+    let token = a.store.sign_in(name, password, r.header_or("User-Agent", ""))?
+    let h = page_headers()
+    h.set("Set-Cookie", cookie_text(r, COOKIE, token, "/", venacava.store.SESSION_TIME))
+    // Only to addresses here, so that nobody can use the page to lead people elsewhere.
+    h.set("Location", if next.starts_with("/") && !next.starts_with("//") && !next.contains("\\") { next } else { "/files/" })
+    c.reply(303, h, "")?
+}
+
+priv fn App.set_up(a: App, mut c: venacava.wire.Conn, r: venacava.wire.Request) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { venacava.wire.Hangup, Stop } {
+    let lang = lang_of(r)
+    if r.method != "POST" {
+        show(mut c, 200, venacava.pages.set_up(lang, .None, r.param("code"), ""))?
+        return
+    }
+    let f = read_form(mut c, r)?
+    let code = f.get("code").trim().clone()
+    let name = std.text.ascii_lower_str(f.get("name").trim())
+    if std.hash.blake3(code) != std.hash.blake3(a.code) {
+        let text = lang.say("That isn't the code that the server shows.", "Ese no es el código que muestra el servidor.")
+        show(mut c, 403, venacava.pages.set_up(lang, .Some(text), "", name))?
+        return
+    }
+    let made = try a.store.add_user(name, f.get("password"), true, true)
+    if made is .Err(e) {
+        let stop = of_store(e)
+        show(mut c, stop.status, venacava.pages.set_up(lang, .Some(lang.say(stop.en, stop.es)), code, name))?
+        return
+    }
+    a.enter(mut c, r, name, f.get("password"), "/files/") catch {
+        venacava.wire.Hangup {} => fail venacava.wire.Hangup {},
+        e => fail of_store(e),
+    }
+}
+
+priv fn App.sign_in(a: App, mut c: venacava.wire.Conn, r: venacava.wire.Request) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { venacava.wire.Hangup, Stop } {
+    let lang = lang_of(r)
+    if r.method != "POST" {
+        if a.store.visitor(cookie(r, COOKIE)).is_some() { go(mut c, "/files/")? } else { show(mut c, 200, venacava.pages.sign_in(lang, .None, "", r.param("next")))? }
+        return
+    }
+    let f = read_form(mut c, r)?
+    let name = std.text.ascii_lower_str(f.get("name").trim())
+    a.enter(mut c, r, name, f.get("password"), f.get("next")) catch {
+        venacava.wire.Hangup {} => fail venacava.wire.Hangup {},
+        e => {
+            let stop = of_store(e)
+            show(mut c, stop.status, venacava.pages.sign_in(lang, .Some(lang.say(stop.en, stop.es)), name, f.get("next")))?
+        },
+    }
+}
+
+/// Signs out this browser.
+pub fn App.leave(a: App, here: Here, mut c: venacava.wire.Conn, r: venacava.wire.Request) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { venacava.wire.Hangup, Stop } {
+    a.store.sign_out(here.token) catch { e => fail of_store(e) }
+    let h = page_headers()
+    h.set("Set-Cookie", cookie_text(r, COOKIE, "", "/", 0))
+    h.set("Location", "/login")
+    c.reply(303, h, "")?
+}
+
+// Files
+
+/// The rest of the path behind `start`, as a place.
+pub fn place_of(r: venacava.wire.Request, start: str) -> venacava.paths.Place fails { Stop } {
+    venacava.paths.Place.from_url(r.path[start.len()..]) ?? fail no_page()
+}
+
+/// Sorts a list: folders first, and then as asked for.
+priv fn sorted(move entries: Vec<venacava.files.Entry>, order: venacava.pages.Order, reverse: bool) -> Vec<venacava.files.Entry> {
+    entries.sort_by { a, b =>
+        if a.folder != b.folder { return if a.folder { Ordering.Less } else { Ordering.Greater } }
+        let by_name = venacava.sorting.by_name(a.name, b.name)
+        let by = match order {
+            .Name => by_name
+            .Date => a.modified.ns.cmp(b.modified.ns)
+            .Size => if a.folder { by_name } else { a.size.cmp(b.size) }
+        }
+        let whole = if by is .Equal { by_name } else { by }
+        if reverse { whole.reverse() } else { whole }
+    }
+    entries
+}
+
+/// A list of a folder. The order stays as it was last chosen.
+priv fn listing(home: venacava.files.Home, place: venacava.paths.Place, r: venacava.wire.Request, all: bool) -> venacava.pages.Listing needs { std.sys.Fs } fails { Stop } {
+    let asked = r.param("sort")
+    let kept = cookie(r, "venacava_sort")
+    let order: venacava.pages.Order = match if asked.is_empty() { kept.split("-")[0].clone() } else { asked } {
+        "date" => .Date
+        "size" => .Size
+        _ => .Name
+    }
+    let reverse = if asked.is_empty() { kept.ends_with("-r") } else { r.param("reverse") == "1" }
+    let entries = home.list(place) catch { e => fail of_files(e) }
+    let hidden: u64 = 0
+    if !all {
+        let before = entries.len()
+        entries.retain { e => !e.is_hidden() }
+        hidden = before - entries.len()
+    }
+    let rows: Vec<venacava.pages.Row> = []
+    for e in sorted(move entries, order, reverse) { rows.push(venacava.pages.Row { entry: e.clone(), inside: "" }) }
+    venacava.pages.Listing { place: place.clone(), rows, order, reverse, hidden, all, page: std.num.parse_u64(r.param("page")) ?? 0 }
+}
+
+/// Sends the content of a file or folder, if the address asks for that and not for a page.
+priv fn App.content(a: App, mut c: venacava.wire.Conn, r: venacava.wire.Request, home: venacava.files.Home, e: venacava.files.Entry) -> bool
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { venacava.wire.Hangup, venacava.files.Trouble } {
+    if e.folder {
+        if r.param("zip") != "1" { return false }
+        venacava.sending.zip(mut c, home, [e.place.clone()], if e.place.is_top() { lang_of(r).say("My files", "Mis archivos") } else { e.name }, a.zone)?
+        return true
+    }
+    if !r.param("thumb").is_empty() {
+        venacava.sending.thumb(mut c, r, home, e, a.busy)?
+    } else if !r.param("raw").is_empty() {
+        venacava.sending.file(mut c, r, home, e, .Show, r.param("raw") == "${e.modified.ns}")?
+    } else if r.param("download") == "1" {
+        venacava.sending.file(mut c, r, home, e, .Save, false)?
+    } else {
+        return false
+    }
+    true
+}
+
+/// How much of a text is shown.
+priv const TEXT_SHOWN: u64 = 400_000
+
+/// Gathers what the page of a file shows, but for its neighbours.
+priv fn showing(home: venacava.files.Home, e: venacava.files.Entry, r: venacava.wire.Request) -> venacava.pages.Showing needs { std.sys.Fs } fails { Stop } {
+    let s = venacava.pages.Showing { entry: e.clone(), before: .None, after: .None, text: .None, cut: false, editable: false, shares: [], origin: origin_of(r) }
+    if !e.folder && venacava.kinds.of(e.name) is .Text {
+        let data = home.read_start(e.place, TEXT_SHOWN) catch { x => fail of_files(x) }
+        s.cut = e.size > TEXT_SHOWN
+        s.editable = !s.cut && (try std.text.from_utf8_slice(data.view_of())).is_ok()
+        s.text = .Some(data.into_str_lossy())
+    }
+    s
+}
+
+/// Finds the files before and after this one, to go through a folder one by one.
+priv fn neighbours(mut s: venacava.pages.Showing, rows: Vec<venacava.pages.Row>) {
+    let at: Option<u64> = .None
+    for i in 0..rows.len() {
+        if rows[i].entry.place == s.entry.place { at = .Some(i) }
+    }
+    let i = at ?? return
+    if i > 0 && !rows[i - 1].entry.folder { s.before = .Some(rows[i - 1].entry.place.clone()) }
+    if i + 1 < rows.len() { s.after = .Some(rows[i + 1].entry.place.clone()) }
+}
+
+priv fn App.browse(a: App, here: Here, mut c: venacava.wire.Conn, r: venacava.wire.Request) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { venacava.wire.Hangup, Stop } {
+    let place = place_of(r, "/files/")?
+    let e = here.home.stat(place) catch { x => fail of_files(x) }
+    let sent = a.content(mut c, r, here.home, e) catch {
+        venacava.wire.Hangup {} => fail venacava.wire.Hangup {},
+        x => fail of_files(x),
+    }
+    if sent { return }
+    let undo = venacava.form.Fields.parse(r.query).every("undo")
+    let notice = here.view.notice(r.param("ok"), undo)
+    let l = listing(here.home, if e.folder { place } else { place.parent() }, r, r.param("all") == "1" || (!e.folder && e.is_hidden()))?
+    if !e.folder {
+        let s = showing(here.home, e, r)?
+        neighbours(mut s, l.rows)
+        s.shares = a.store.shares(here.view.name, .Some(place))
+        show(mut c, 200, here.view.file(s, notice))?
+        return
+    }
+    let h = page_headers()
+    if !r.param("sort").is_empty() {
+        let order = match l.order { .Name => "name", .Date => "date", .Size => "size" }
+        h.set("Set-Cookie", cookie_text(r, "venacava_sort", "$order${if l.reverse { "-r" } else { "" }}", "/", 31_536_000))
+    }
+    let page = here.view.folder(l, notice)
+    c.reply(200, h, page.as_str())?
+}
+
+priv fn App.about(a: App, here: Here, mut c: venacava.wire.Conn, r: venacava.wire.Request) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { venacava.wire.Hangup, Stop } {
+    let place = place_of(r, "/about/")?
+    if place.is_top() { return go(mut c, "/files/")? }
+    let e = here.home.stat(place) catch { x => fail of_files(x) }
+    if !e.folder { return go(mut c, "/files/${place.url()}")? }
+    let s = showing(here.home, e, r)?
+    s.shares = a.store.shares(here.view.name, .Some(place))
+    show(mut c, 200, here.view.about(s, here.view.notice(r.param("ok"), [])))?
+}
+
+priv fn edit(here: Here, mut c: venacava.wire.Conn, r: venacava.wire.Request) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { venacava.wire.Hangup, Stop } {
+    let place = place_of(r, "/edit/")?
+    let e = here.home.stat(place) catch { x => fail of_files(x) }
+    let s = showing(here.home, e, r)?
+    if !s.editable { fail Stop { status: 409, en: "Only texts of up to 400 KB can be changed here.", es: "Aquí solo se pueden editar textos de hasta 400 KB." } }
+    show(mut c, 200, here.view.editor(e, s.text ?? "", e.etag(), .None))?
+}
+
+// Other pages
+
+priv const FOUND: u64 = 200
+
+priv fn search(here: Here, mut c: venacava.wire.Conn, r: venacava.wire.Request) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { venacava.wire.Hangup, Stop } {
+    let query = r.param("q").trim().clone()
+    if query.is_empty() { return go(mut c, "/files/")? }
+    let hits = here.home.search(query, FOUND + 1) catch { e => fail of_files(e) }
+    let cut = hits.len() > FOUND
+    if cut { hits.truncate(FOUND) }
+    let rows: Vec<venacava.pages.Row> = []
+    for e in sorted(move hits, .Name, false) {
+        let above = e.place.parent()
+        rows.push(venacava.pages.Row { entry: e.clone(), inside: if above.is_top() { here.view.lang.say("My files", "Mis archivos") } else { above.text().to_owned() } })
+    }
+    show(mut c, 200, here.view.found(query, rows, cut))?
+}
+
+priv const PHOTOS: u64 = 120
+
+priv fn photos(here: Here, mut c: venacava.wire.Conn, r: venacava.wire.Request) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { venacava.wire.Hangup, Stop } {
+    let places: Vec<venacava.paths.Place> = []
+    here.home.walk(venacava.paths.Place.top()) { place, folder =>
+        let name = place.name()
+        if name.starts_with(".") { return false }
+        if !folder && venacava.kinds.of(name) is .Photo | .Film { places.push(place.clone()) }
+        true
+    } catch { e => fail of_files(e) }
+    let all: Vec<venacava.files.Entry> = []
+    for place in places {
+        all.push(here.home.stat(place) catch { venacava.files.Trouble.Missing => continue, e => fail of_files(e) })
+    }
+    all.sort_by { a, b => b.modified.ns.cmp(a.modified.ns) }
+    let page = std.num.min(std.num.parse_u64(r.param("page")) ?? 0, all.len() / PHOTOS)
+    let months: Vec<venacava.pages.Month> = []
+    for i in page * PHOTOS..std.num.min((page + 1) * PHOTOS, all.len()) {
+        let d = here.view.zone.at(all[i].modified).date
+        let title = here.view.lang.month(d.year.to_i64(), d.month.to_u64())
+        if months.is_empty() || months[months.len() - 1].title != title { months.push(venacava.pages.Month { title, entries: [] }) }
+        let last = months.len() - 1
+        months[last].entries.push(all[i].clone())
+    }
+    show(mut c, 200, here.view.photos(months, page, all.len() > (page + 1) * PHOTOS))?
+}
+
+pub fn App.settings(a: App, here: Here, mut c: venacava.wire.Conn, r: venacava.wire.Request, secret: str, problem: Option<Stop>)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { venacava.wire.Hangup, Stop } {
+    let s = venacava.pages.Settings {
+        users: a.store.users()
+        sessions: a.store.sessions(here.view.name)
+        usage: here.home.usage() catch { e => fail of_files(e) }
+        origin: origin_of(r)
+        secret: secret.clone()
+        problem: match problem { .Some(p) => .Some(here.view.lang.say(p.en, p.es)), .None => .None }
+    }
+    let status = match problem { .Some(p) => p.status, .None => 200 }
+    show(mut c, status, here.view.settings(s, here.view.notice(r.param("ok"), [])))?
+}
+
+// Shared links
+
+priv fn App.shared(a: App, mut c: venacava.wire.Conn, r: venacava.wire.Request) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { venacava.wire.Hangup, Stop } {
+    let lang = lang_of(r)
+    let rest: view str = r.path["/s/".len()..]
+    let slash = rest.find("/") ?? rest.len()
+    let token = rest[0..slash].clone()
+    let base = "/s/$token"
+    let gone = Stop { status: 404, en: "This link doesn't work any more. Ask whoever sent it for a new one.", es: "Este enlace ya no funciona. Pide otro a quien te lo envió." }
+    let share = a.store.share(token) ?? fail gone
+    if !share.password.is_empty() {
+        if r.method == "POST" {
+            let f = read_form(mut c, r)?
+            a.store.open_share(share, f.get("password")) catch {
+                e => {
+                    let stop = if e is .WrongPassword { Stop { status: 403, en: "That isn't the password.", es: "Esa no es la contraseña." } } else { of_store(e) }
+                    return show(mut c, stop.status, venacava.pages.shared_door(lang, token, .Some(lang.say(stop.en, stop.es))))?
+                },
+            }
+            let h = page_headers()
+            h.set("Set-Cookie", cookie_text(r, "venacava_link", share.pass(), base, 86_400))
+            h.set("Location", "$base/")
+            return c.reply(303, h, "")?
+        }
+        if cookie(r, "venacava_link") != share.pass() { return show(mut c, 200, venacava.pages.shared_door(lang, token, .None))? }
+    }
+    if r.method == "POST" { fail no_page() }
+    let home = a.store.home(share.user)
+    let root = venacava.paths.Place.parse(share.place) ?? fail gone
+    let top = home.stat(root) catch { _ => fail gone }
+    let asked = venacava.paths.Place.from_url(if slash < rest.len() { rest[slash + 1..] } else { "" }) ?? fail no_page()
+    // Visitors see nothing of what lies above the shared folder, not even its name.
+    let real = if top.folder { asked.under(root) } else {
+        if !asked.is_top() && asked.text() != top.name { fail no_page() }
+        root.clone()
+    }
+    let e = home.stat(real) catch { x => fail of_files(x) }
+    let sent = a.content(mut c, r, home, e) catch {
+        venacava.wire.Hangup {} => fail venacava.wire.Hangup {},
+        x => fail of_files(x),
+    }
+    if sent { return }
+    let v = venacava.pages.View { lang, name: "", admin: false, seal: "", zone: a.zone.clone(), now: std.sys.Clock.wall() }
+    if e.folder {
+        let l = listing(home, real, r, false)?
+        l.place = asked.clone()
+        l.hidden = 0
+        for i in 0..l.rows.len() { l.rows[i].entry.place = l.rows[i].entry.place.below(root) ?? continue }
+        let name = if root.is_top() { lang.say("Files", "Archivos") } else { top.name }
+        show(mut c, 200, v.shared_folder(base, name, l))?
+        return
+    }
+    let s = showing(home, e, r)?
+    s.entry.place = if top.folder { asked.clone() } else { venacava.paths.Place.top().join(top.name) ?? fail no_page() }
+    let up = if top.folder { "$base/${asked.parent().url()}" } else { "" }
+    show(mut c, 200, v.shared_file(base, up, s))?
+}

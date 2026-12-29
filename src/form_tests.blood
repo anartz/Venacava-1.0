@@ -1,0 +1,80 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 anartz
+namespace venacava.form
+
+/// Reads `body` in pieces of the lengths that `cut` gives, and writes down what comes out.
+priv fn read(content_type: str, body: [u8], cut: u64 -> u64) -> str {
+    let r = Reader.of(content_type) ?? return "no form"
+    let log = std.bytes.Bytes.new()
+    let out = std.bytes.Bytes.new()
+    let at: u64 = 0
+    let n: u64 = 0
+    while true {
+        match r.step(mut out) {
+            .More => {
+                if at == body.len() { log.push_str("cut off"); break }
+                let end = std.num.min(at + std.num.max(cut(n), 1), body.len())
+                r.feed(body[at..end])
+                at = end
+                n += 1
+            }
+            .Begin { part } => {
+                log.push_str("${part.name}")
+                if part.filename is .Some(f) { log.push_str("<$f>") }
+                log.push_str("=")
+            }
+            .Data => {
+                log.push_bytes(out.view_of())
+                out.clear()
+            }
+            .Finish => log.push_str("|")
+            .End => { log.push_str("end"); break }
+            .Broken => { log.push_str("broken"); break }
+        }
+    }
+    log.into_str_lossy()
+}
+
+const TYPE: str = "multipart/form-data; boundary=----X"
+const BODY: str = "------X\r\nContent-Disposition: form-data; name=\"seal\"\r\n\r\nabc\r\n------X\r\nContent-Disposition: form-data; name=\"f\"; filename=\"día 1.txt\"\r\nContent-Type: text/plain\r\n\r\none\r\n\r\n------Y\r\n------X\r\ncontent-disposition: form-data; name=empty; filename=\"\"\r\n\r\n\r\n------X--\r\n"
+const WANT: str = "seal=abc|f<día 1.txt>=one\r\n\r\n------Y|empty<>=|end"
+
+test "a form comes apart the same however it arrives" {
+    for size in 1..BODY.len() + 1 {
+        assert read(TYPE, BODY) { _ => size } == WANT
+    }
+}
+
+test "random pieces" (seed: u64) {
+    let x = seed * 7919 + 13
+    assert read(TYPE, BODY) { n => (x * (n + 3) * 31) % 17 } == WANT
+}
+
+test "forms that are cut off or no forms" {
+    // The end of what arrived could be the beginning of the line, so it is held back.
+    assert read(TYPE, "------X\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\n0123456789") { _ => 5 } == "a=01cut off"
+    assert read(TYPE, "") { _ => 1 } == "cut off"
+    assert read("text/plain", "x") { _ => 1 } == "no form"
+    assert read(TYPE, "------Xjunk\r\n\r\n") { _ => 100 } == "broken"
+}
+
+test "a line in the middle of the file isn't the end" {
+    let body = "------X\r\nContent-Disposition: form-data; name=\"f\"; filename=\"a\"\r\n\r\n\r\n----\r\n------\r\n------x\r\n------X--"
+    for size in 1..40 {
+        assert read(TYPE, body) { _ => size } == "f<a>=\r\n----\r\n------\r\n------x|end"
+    }
+}
+
+test "names with quotes" {
+    assert parameter("form-data; name=\"a%22b\"", "name") == .Some("a\"b")
+    assert parameter("form-data; name=\"a\\\"b\"; filename=\"c;d=e.txt\"", "filename") == .Some("c;d=e.txt")
+    assert parameter("form-data; name=x", "name") == .Some("x")
+    assert parameter("form-data; filename=\"name=no\"", "name") == .None
+    assert parameter("form-data", "name") == .None
+}
+
+test "short forms" {
+    let f = Fields.parse("a=1&b=x+y%C3%B1&a=2&bad=%zz")
+    assert f.get("a") == "1" && f.get("b") == "x yñ" && f.get("c") == ""
+    assert f.every("a").len() == 2
+}
