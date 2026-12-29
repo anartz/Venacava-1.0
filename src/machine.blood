@@ -34,6 +34,9 @@ pub service Machine {
     /// The address of this computer in the network with the router, if the system can tell. Others
     /// can belong to virtual networks, which no other device is in.
     fn main_address() -> Option<str>
+    /// What Windows calls the time zone here, such as `Romance Standard Time` for Madrid and Paris.
+    /// Elsewhere that is found in files, see `venacava.moments.name_here`.
+    fn zone_name() -> str
     /// Whether the window with the text closes as soon as this program ends, as it does after a
     /// double click. Nobody could read then why it ended.
     fn has_own_window() -> bool
@@ -63,6 +66,12 @@ pub layer Here: Machine needs { std.sys.Fs, std.os.Libc, Kernel } {
         if std.os.target() is .Windows { make_own(path)? } else { std.sys.Fs.create_dir_mode(path, 0o700)? }
     }
     fn main_address() -> Option<str> { if std.os.target() is .Windows { address_outwards() } else { .None } }
+    fn zone_name() -> str {
+        if !(std.os.target() is .Windows) { return "" }
+        let all: Vec<u8> = Vec.filled(432, 0)
+        if Kernel.time_zone(mut all) == 0xFFFF_FFFF { return "" }
+        zone_in(all)
+    }
     fn has_own_window() -> bool {
         if !(std.os.target() is .Windows) { return false }
         let list: Vec<u32> = [0, 0]
@@ -109,6 +118,7 @@ pub shareable extern service Kernel {
     priv fn read_rules(@ptr text: [u16], revision: u32, mut descriptor: u64, size: u64) -> i32 = "ConvertStringSecurityDescriptorToSecurityDescriptorW"
     priv fn best_interface(address: u32, mut index: u32) -> u32 = "GetBestInterface"
     priv fn address_table(@ptr mut into: [u8], mut size: u32, sorted: i32) -> u32 = "GetIpAddrTable"
+    priv fn time_zone(@ptr mut into: [u8]) -> u32 = "GetDynamicTimeZoneInformation"
 }
 
 /// What `CreateDirectoryW` takes to know who may do what in a new folder.
@@ -197,4 +207,19 @@ priv fn address_of(table: [u8], index: u32) -> Option<str> {
         return .Some("${table[at]}.${table[at + 1]}.${table[at + 2]}.${table[at + 3]}")
     }
     .None
+}
+
+/// Reads the name in what `GetDynamicTimeZoneInformation` tells. Up to 128 letters are at 172, and
+/// behind them whether somebody turned the changes between summer and winter time off. The name
+/// would tell other programs something else then, so it is better to do without.
+priv fn zone_in(all: [u8]) -> str {
+    if all.len() < 432 || all[428] != 0 { return "" }
+    let name = std.bytes.Bytes.new()
+    for i in 0..128 {
+        let b = all[172 + i * 2]
+        if b == 0 && all[173 + i * 2] == 0 { break }
+        if all[173 + i * 2] != 0 || b < ' ' || b > '~' || b == '"' || b == ':' || b == ';' || b == ',' { return "" }
+        name.push_byte(b)
+    }
+    name.into_str_lossy()
 }

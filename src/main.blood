@@ -51,7 +51,7 @@ priv fn say(line: str) needs { std.sys.Host } { std.sys.Stdio.write_out("$line\n
 priv struct Wrong { text: str }
 
 priv fn read_options() -> Options needs { std.sys.Host, venacava.machine.Machine } fails { Wrong } {
-    let o = Options { data: "venacava-data", port: PORT, local: false, names: [], email: "", cert: "", key: "", words: [] }
+    let o = Options { data: "", port: PORT, local: false, names: [], email: "", cert: "", key: "", words: [] }
     let i: u64 = 0
     while std.sys.Env.arg(i) is .Some(word) {
         i += 1
@@ -87,6 +87,12 @@ priv fn read_options() -> Options needs { std.sys.Host, venacava.machine.Machine
             }
         }
     }
+    if o.data.is_empty() {
+        // Whoever opens the program inside the .zip has it in a folder that Windows clears later.
+        // Files must not end up there.
+        if o.words.is_empty() && is_only_for_now() { fail Wrong { text: "unpack the .zip first, and then open the program in the folder that comes out of it. Your files are kept next to it" } }
+        o.data = "venacava-data"
+    }
     // Only now is it known whether others in the network can come in.
     if o.names.contains("home") {
         let names: Vec<str> = []
@@ -101,6 +107,20 @@ priv fn read_options() -> Options needs { std.sys.Host, venacava.machine.Machine
     if o.cert.is_empty() != o.key.is_empty() { fail Wrong { text: "--cert and --key go together" } }
     if !o.email.is_empty() && !o.cert.is_empty() { fail Wrong { text: "--email and --cert exclude each other" } }
     o
+}
+
+/// Whether this program is in the folder that Windows has for what isn't needed for long.
+priv fn is_only_for_now() -> bool needs { std.sys.Host } {
+    if !(std.os.target() is .Windows) { return false }
+    let temporary = std.sys.Fs.stat(std.sys.Env.var("TEMP") ?? return false) ?? return false
+    let at = std.sys.Process.self_path() ?? return false
+    loop {
+        let cut = at.replace("\\", "/").rfind("/") ?? 0
+        if cut < 3 { return false }
+        at = at[0..cut].clone()
+        let s = std.sys.Fs.stat(at) ?? continue
+        if s.inode == temporary.inode && s.dev == temporary.dev && s.inode != 0 { return true }
+    }
 }
 
 /// What other devices at home may call this computer, or what it calls itself if nobody else can
@@ -251,7 +271,7 @@ priv fn new_password(o: Options, name: str) needs { std.sys.Host, venacava.machi
 priv fn start(o: Options) needs { std.sys.Host, venacava.machine.Machine, std.tasks.Tasks } fails { Wrong } {
     let a = open(o, door_of(o))?
     defer venacava.app.App.close(move a)
-    let listener = http.listen_on(if o.local { http.LOOPBACK } else { http.ANY_ADDR }, o.port) catch { e => fail Wrong { text: "can't listen on port ${o.port}: $e" } }
+    let listener = http.listen_on(if o.local { http.LOOPBACK } else { http.ANY_ADDR }, o.port) catch { e => fail Wrong { text: "can't listen on port ${o.port}: $e. Vena Cava may be running already. If not, choose another one with --port" } }
     defer std.sys.Net.close_quiet(move listener)
     greet(a, o)
     welcome(a, listener)

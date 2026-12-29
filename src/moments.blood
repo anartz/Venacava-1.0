@@ -301,7 +301,12 @@ pub fn Zones.instant_here(z: Zones, clock: i64) -> i64 { Rules.instant(.Here, z.
 
 /// The name of the time zone that this computer is set to, such as `Europe/Madrid`. `hint` is
 /// what the environment says. A name whose clocks are different from ours isn't the right one.
-pub fn name_here(hint: str, here: venacava.zone.Zone) -> str needs { std.sys.Fs } {
+///
+/// Windows has names of its own. Other programs know them, and what they mean is written into each
+/// calendar file as well.
+pub fn name_here(hint: str, here: venacava.zone.Zone) -> str needs { std.sys.Fs, venacava.machine.Machine } {
+    let own = venacava.machine.Machine.zone_name()
+    if !own.is_empty() { return own }
     let tries: Vec<str> = [if hint.starts_with(":") { hint[1..].clone() } else { hint.clone() }]
     if hint.is_empty() {
         let link = std.sys.Fs.read_link("/etc/localtime") ?? ""

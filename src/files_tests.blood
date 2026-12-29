@@ -180,6 +180,7 @@ priv layer Holding(count: std.sync.Shared<Mutex<i64>>, taken: bool): venacava.ma
     }
     fn make_private(_path: str) fails { std.sys.IoError } {}
     fn main_address() -> Option<str> { .None }
+    fn zone_name() -> str { "" }
     fn has_own_window() -> bool { false }
 }
 

@@ -23,3 +23,18 @@ test "the address of the right card" {
     // One row less than it says.
     assert address_of(table[..52], 13).is_none()
 }
+
+test "the name of the time zone" {
+    let all: Vec<u8> = Vec.filled(432, 0)
+    assert zone_in(all) == ""
+    let name = "Romance Standard Time"
+    for i in 0..name.len() { all[172 + i * 2] = name.byte(i) }
+    assert zone_in(all) == name
+    all[173] = 1
+    assert zone_in(all) == ""
+    all[173] = 0
+    // Somebody turned the changes between summer and winter time off.
+    all[428] = 1
+    assert zone_in(all) == ""
+    assert zone_in(all[..400]) == ""
+}

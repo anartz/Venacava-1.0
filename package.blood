@@ -11,7 +11,7 @@ Package {
         symbols: [
             "CreateFileW", "CloseHandle", "GetLastError", "GetConsoleProcessList", "CreateDirectoryW", "LocalFree", "GetCurrentProcess"
             "OpenProcessToken", "GetTokenInformation", "ConvertStringSecurityDescriptorToSecurityDescriptorW"
-            "GetBestInterface", "GetIpAddrTable"
+            "GetBestInterface", "GetIpAddrTable", "GetDynamicTimeZoneInformation"
         ]
         windows: Link { libs: ["advapi32", "iphlpapi"] }
     }

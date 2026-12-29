@@ -20,7 +20,7 @@ class Server:
             time.sleep(.5)
     def text(s): return "".join(s.out)
     def end(s): s.p.kill(); s.p.wait(20); time.sleep(.3)
-u=f"http://localhost:{port}"; v=f"http://127.0.0.1:{port}"
+u=v=f"http://127.0.0.1:{port}"
 def client():
     o=urllib.request.build_opener(urllib.request.ProxyHandler({}),urllib.request.HTTPCookieProcessor(http.cookiejar.CookieJar())); o.addheaders=[("Origin",u)]; return o
 def ask(method,path,body=None,**h):
@@ -28,6 +28,8 @@ def ask(method,path,body=None,**h):
     for k,v in h.items(): head[k.replace("_","-")]=v
     c.request(method,path,body,head); r=c.getresponse(); d=r.read(); c.close(); r.data=d; return r
 q=urllib.parse.quote
+if real: subprocess.run(["tzutil","/s","Romance Standard Time"],check=True)
+else: os.environ["TZ"]="Europe/Madrid"
 srv=Server(); ok("starts",srv.p.poll() is None,srv.text()); print(srv.text())
 code=re.search(r"code=([\w-]+)",srv.text()).group(1)
 o=client(); r=o.open(u+"/setup",urllib.parse.urlencode({"code":code,"name":"emma","password":"long enough 1"}).encode(),timeout=60); page=r.read().decode()
@@ -124,6 +126,11 @@ if cals:
     r=ask("PUT",cals[0]+"u1.ics",ev,Content_Type="text/calendar"); ok("put an event",r.status==201,r.status); ok("get it",b"Dentist" in ask("GET",cals[0]+"u1.ics").data)
     r=ask("PUT",cals[0]+q("u1:x.ics"),ev.replace(b"u1@x",b"u1:x"),Content_Type="text/calendar"); print("an event with a colon in its name:",r.status,r.data[:200])
     ok("shown",b"Dentist" in o.open(u+"/calendar?day=2026-01-05",timeout=60).read() or b"Dentist" in o.open(u+"/calendar?d=2026-01-05",timeout=60).read())
+    # every week at 10:00, before and after the clocks change on 29 March
+    s,_=do("event",title="Swimming",from_day="2026-03-20",from_time="10:00",to_day="2026-03-20",to_time="11:00",repeats="week",interval="1",ends="count",count="4",cal="personal")
+    r=ask("REPORT",cals[0],b'<C:calendar-query xmlns:D="DAV:" xmlns:C="urn:ietf:params:xml:ns:caldav"><D:prop><C:calendar-data/></D:prop><C:filter><C:comp-filter name="VCALENDAR"/></C:filter></C:calendar-query>',Depth="1",Content_Type="application/xml"); mine=[x for x in r.data.decode().split("<D:response>") if "Swimming" in x]
+    zone=re.search(r"DTSTART;TZID=\"?([^:\"]+)\"?:20260320T100000",mine[0]) if mine else None; ok("in the time of here",zone and "TZID:"+zone.group(1) in mine[0] and "BEGIN:DAYLIGHT" in mine[0] and "FREQ=YEARLY" in mine[0],(s,mine[:1])); print("time zone:",zone and zone.group(1))
+    page=o.open(u+"/calendar/list?from=2026-03-20",timeout=60).read().decode(); print(len(page),re.findall(r"\d\d:\d\d",page)[:12]); open(top+"/list.html","w",encoding="utf8").write(page)
 vc=b"BEGIN:VCARD\r\nVERSION:3.0\r\nUID:c1\r\nFN:Zoe Lopez\r\nN:Lopez;Zoe;;;\r\nEND:VCARD\r\n"
 r=ask("PROPFIND","/my/emma/contacts/",Depth="1"); books=[x for x in re.findall(r"<D:href>([^<]+)</D:href>",r.data.decode()) if x.startswith('/my/emma/contacts/') and x!='/my/emma/contacts/']; print(books)
 if books: ok("put a contact",ask("PUT",books[0]+"c1.vcf",vc,Content_Type="text/vcard").status==201); ok("contacts page",b"Zoe" in o.open(u+"/contacts",timeout=60).read())
@@ -159,6 +166,8 @@ ok("killed four times, nothing lost",not lost,lost[:5]); ok("starts again",srv.p
 def run(*a):
     r=subprocess.run([*exe,*a],cwd=top,stdout=subprocess.PIPE,stderr=subprocess.STDOUT,stdin=subprocess.DEVNULL,timeout=60); return r.returncode,r.stdout.decode("utf8","replace")
 r=run("--data","other","--port",str(port)); print(r); ok("port in use",r[0]==1 and "port" in r[1],r)
+if real:
+    a=os.path.join(os.environ["TEMP"],"1_venacava.zip.c5f","venacava"); os.makedirs(a,exist_ok=True); shutil.copy(exe[0],a); r=subprocess.run([a+"\\venacava.exe","--port",str(port+5)],cwd=a,capture_output=True,text=True,timeout=20); print(r); ok("not from inside a zip",r.returncode==1 and "unpack" in r.stderr and os.listdir(a)==["venacava.exe"],os.listdir(a)); shutil.rmtree(os.path.dirname(a))
 r=run("sync","--help"); print(r); ok("no sync yet",r[0]==1 and "Linux" in r[1],r)
 srv.end(); r=run("password","emma","--data","data"); print(r); ok("new password",r[0]==0,r); pw=re.search(r"emma is: (\S+)",r[1])
 # https
