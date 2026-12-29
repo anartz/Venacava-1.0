@@ -16,6 +16,8 @@ priv const PAUSE_MIN: i64 = 3_600_000_000_000
 priv const PAUSE_MAX: i64 = 24 * 3_600_000_000_000
 /// How long the authority may take for one step.
 priv const STEP_TIME: u64 = 180_000_000_000
+/// How many milliseconds it may take for one answer, and how long that may be.
+priv const ANSWER_TIME: u64 = 30_000
 priv const ANSWER_MAX: u64 = 262_144
 
 /// Names that only mean something at home. No public authority vouches for them.
@@ -50,27 +52,19 @@ priv fn office_close(move o: Office) {
     std.crypto.Wipe.wipe_in_place(mut key)
 }
 
-/// Whom to trust when the authority itself is asked: those that this system trusts, or others that
-/// somebody chose.
-priv layer Trusted(source: std.sys.RootSource): std.sys.TlsRoots {
-    fn system_roots() -> std.sys.RootSource fails { std.sys.IoError } {
-        match source {
-            .Pem { bytes } => .Pem { bytes: bytes.clone() }
-            .Der { certs, ca_only, denied } => .Der { certs: certs.clone(), ca_only, denied: denied.clone() }
-        }
-    }
+/// The certificates by which to recognize the authority.
+priv layer Known(source: std.sys.RootSource): std.sys.TlsRoots {
+    fn system_roots() -> std.sys.RootSource fails { std.sys.IoError } { source.clone() }
 }
 
-/// Reads whom to trust from the file `roots`, or asks the system if there is none.
-priv fn trusted_by(roots: str) -> std.sys.RootSource needs { std.sys.Fs, std.sys.TlsRoots } fails { Trouble } {
+/// Those in the file `roots`, or else the ones that this system trusts.
+priv fn known_roots(roots: str) -> std.sys.RootSource needs { std.sys.Fs, std.sys.TlsRoots } fails { Trouble } {
     if roots.is_empty() {
         return std.sys.TlsRoots.system_roots() catch { _ => fail Trouble.Refused { text: "this system has no list of authorities to trust" } }
     }
     let pem = std.sys.Fs.read(roots) catch { e => fail Trouble.Disk { error: e } }
     let _ = tls.TrustStore.from_pem(pem) catch { _ => fail Trouble.Damaged { path: roots.clone() } }
-    let bytes = std.bytes.Bytes.with_capacity(pem.len())
-    bytes.push_bytes(pem)
-    .Pem { bytes }
+    .Pem { bytes: std.bytes.Bytes.from_vec(move pem) }
 }
 
 priv fn url_text(data: [u8]) -> str { std.enc.base64_str(data, .UrlNoPad) }
@@ -78,7 +72,7 @@ priv fn url_text(data: [u8]) -> str { std.enc.base64_str(data, .UrlNoPad) }
 priv fn quoted(text: str) -> str { std.json.encode(text) }
 
 /// The value of a header, or an empty text.
-priv fn header_of(r: http.ClientResponse, name: str) -> str { (r.header(name) ?? "").trim().clone() }
+priv fn header_of(r: http.ClientResponse, name: str) -> str { r.headers.get(name) ?? "" }
 
 /// The public half of the account's key, as the authority wants it. The order of the fields is
 /// given by RFC 7638, as its digest names the account.
@@ -133,13 +127,17 @@ priv fn plain_words(text: str) -> str {
 
 priv fn Office.fetch(mut o: Office, url: str, method: http.Method, body: str) -> http.ClientResponse
     needs { http.Client } fails { Trouble } {
-    let request = http.ClientRequest.new(method, url)
-        .with_timeout(http.ClientTimeout { total_ms: 30_000 })
-        .with_max_response_bytes(ANSWER_MAX)
-    try {
-        request = (move request).with_header("User-Agent", "MitralS")?
-        if !body.is_empty() { request = (move request).with_header("Content-Type", "application/jose+json")?.with_text_body(body) }
-    } catch { e => fail Trouble.Refused { text: "$e" } }
+    let headers = http.ClientHeaders.new()
+    headers.set("User-Agent", "MitralS") ?? ()
+    if !body.is_empty() { headers.set("Content-Type", "application/jose+json") ?? () }
+    let request = http.ClientRequest {
+        method
+        url: url.clone()
+        headers
+        body: if body.is_empty() { .Empty } else { .Text { data: body.clone() } }
+        timeout: http.ClientTimeout { connect_ms: ANSWER_TIME, headers_ms: ANSWER_TIME, total_ms: ANSWER_TIME, idle_ms: ANSWER_TIME }
+        max_response_bytes: ANSWER_MAX
+    }
     let reply = http.Client.execute(request) catch { e => fail Trouble.Refused { text: "the authority can't be reached: ${plain_words("$e")}" } }
     let nonce = header_of(reply, "replay-nonce")
     if !nonce.is_empty() { o.nonce = nonce }
@@ -181,8 +179,7 @@ priv fn text_in(c: std.json.Cursor, name: str) -> str fails { Trouble } {
 }
 
 /// Gets to know the authority, and shows it the account's key. It makes an account if there is none.
-priv fn office_open(directory: str, contact: str, key: [u8; 32]) -> Office
-    needs { http.Client } fails { Trouble } {
+priv fn office_open(directory: str, contact: str, key: [u8; 32]) -> Office needs { http.Client } fails { Trouble } {
     let o = Office { key, account: "", nonce: "", new_nonce: "", new_account: "", new_order: "", patience: 0 }
     match move (try introduce(mut o, directory_or_default(directory), contact)) {
         .Ok(_) => o
@@ -285,7 +282,7 @@ priv fn Door.forget_trials(d: Door) {
 
 /// Everything from the order to the certificate.
 priv fn Door.order(d: Door, mut o: Office, kind: str) -> Gain
-    needs { std.sys.Fs, http.Client, std.sys.Clock, std.sys.Random } fails { Trouble } {
+    needs { http.Client, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Trouble } {
     if d.take_up(mut o)? is .Some(g) { return g }
     let wanted: Vec<str> = []
     for name in d.settings.names { wanted.push("{\"type\":\"dns\",\"value\":${quoted(name)}}") }
@@ -312,7 +309,7 @@ priv fn Door.order(d: Door, mut o: Office, kind: str) -> Gain
 
 /// Goes on with an order from before the program ended, if there is one that can be used.
 priv fn Door.take_up(d: Door, mut o: Office) -> Option<Gain>
-    needs { std.sys.Fs, http.Client, std.sys.Clock } fails { Trouble } {
+    needs { http.Client, std.sys.Fs, std.sys.Clock } fails { Trouble } {
     let path = "${d.settings.dir}/order.pem"
     let text = std.sys.Fs.read_text(path) catch { _ => return .None }
     // It is tried only once.
@@ -341,11 +338,11 @@ priv fn attempt(d: Door, directory: str, contact: str) -> Batch
     let past = past_attempts(d, directory)
     let failures = past.failures + 1
     d.note_attempt(directory, failures, pause_after(failures))?
+    let key = d.account_key(directory)?
+    let source = known_roots(d.settings.roots)?
     // An address at home is only for authorities that somebody chose.
-    let rules = http.ClientFetchConfig { allow_private_ips: !directory.is_empty() }
-    let roots = trusted_by(d.settings.roots)?
-    provide { http.DnsLookup, Trusted(roots), http.ClientFetch(rules) } {
-        let key = d.account_key(directory)?
+    let config = http.ClientFetchConfig { allow_private_ips: !directory.is_empty() }
+    provide { http.DnsLookup, Known(source), http.ClientFetch(config) } {
         let o = office_open(directory, contact, key)?
         let got = try d.order(mut o, BY_TLS)
         if got is .Err(_) && d.settings.port_80 {
