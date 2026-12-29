@@ -42,7 +42,7 @@ Measured on 64-bit Linux:
 
 | | |
 |---|---|
-| The program | One file of about 4.9 MB, with nothing to install and no database |
+| The program | One file of about 4.6 MB, with nothing to install and no database |
 | Memory when nobody uses it | 6 MB |
 | Memory in use | About 25 MB, and up to 50 MB for a moment while people sign in |
 | Processor when nobody uses it | None to speak of |
@@ -67,6 +67,27 @@ on an ARM computer such as a Raspberry Pi with a 64-bit system.
 | Safari | WebKitGTK 2.52, which has the same engine. Not on a Mac or an iPhone |
 
 The ARM program was tested in an emulator that behaves like a Raspberry Pi 3, not on a real one.
+
+## Download
+
+There is a program ready to run, for Linux. You don't need Blood for it.
+
+| Computer | File |
+|---|---|
+| PC, from 2013 or later | [venacava-linux-x64.tar.gz](https://github.com/anartz/Venacava-1.0/releases/latest/download/venacava-linux-x64.tar.gz) |
+| Older PC | [venacava-linux-x64-old.tar.gz](https://github.com/anartz/Venacava-1.0/releases/latest/download/venacava-linux-x64-old.tar.gz) |
+| ARM, such as a Raspberry Pi with a 64-bit system | [venacava-linux-arm64.tar.gz](https://github.com/anartz/Venacava-1.0/releases/latest/download/venacava-linux-arm64.tar.gz) |
+
+On a PC, for example:
+
+```sh
+curl -L https://github.com/anartz/Venacava-1.0/releases/latest/download/venacava-linux-x64.tar.gz | tar xz
+cd venacava
+./venacava
+```
+
+If it stops with "Illegal instruction", take the one for older PCs. To update, stop it, unpack the newer
+version over the old one and start it again. Your files stay.
 
 ## Starting it
 
@@ -213,7 +234,7 @@ HTTPS, also at home.
 
 ## Building it
 
-With Blood 0.0.23:
+With Blood 0.0.26:
 
 ```sh
 blood test

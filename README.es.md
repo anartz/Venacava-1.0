@@ -45,7 +45,7 @@ Medido en Linux de 64 bits:
 
 | | |
 |---|---|
-| El programa | Un archivo de unos 4,9 MB, sin nada que instalar y sin base de datos |
+| El programa | Un archivo de unos 4,6 MB, sin nada que instalar y sin base de datos |
 | Memoria cuando nadie la usa | 6 MB |
 | Memoria en uso | Unos 25 MB, y hasta 50 MB un momento mientras alguien entra |
 | Procesador cuando nadie la usa | Prácticamente nada |
@@ -71,6 +71,27 @@ un PC o en un ordenador ARM, como una Raspberry Pi con un sistema de 64 bits.
 
 El programa para ARM se ha probado en un emulador que se comporta como una Raspberry Pi 3, no en una de
 verdad.
+
+## Descargarla
+
+Hay un programa listo para usar, para Linux. No hace falta tener Blood.
+
+| Ordenador | Archivo |
+|---|---|
+| PC, de 2013 en adelante | [venacava-linux-x64.tar.gz](https://github.com/anartz/Venacava-1.0/releases/latest/download/venacava-linux-x64.tar.gz) |
+| PC más antiguo | [venacava-linux-x64-old.tar.gz](https://github.com/anartz/Venacava-1.0/releases/latest/download/venacava-linux-x64-old.tar.gz) |
+| ARM, como una Raspberry Pi con un sistema de 64 bits | [venacava-linux-arm64.tar.gz](https://github.com/anartz/Venacava-1.0/releases/latest/download/venacava-linux-arm64.tar.gz) |
+
+En un PC, por ejemplo:
+
+```sh
+curl -L https://github.com/anartz/Venacava-1.0/releases/latest/download/venacava-linux-x64.tar.gz | tar xz
+cd venacava
+./venacava
+```
+
+Si se para con «Illegal instruction», usa la de PC más antiguos. Para actualizar, párala, descomprime la
+versión nueva encima de la anterior y vuelve a arrancarla. Tus archivos se quedan.
 
 ## Ponerla en marcha
 
@@ -220,7 +241,7 @@ con HTTPS, también en casa.
 
 ## Compilarla
 
-Con Blood 0.0.23:
+Con Blood 0.0.26:
 
 ```sh
 blood test
