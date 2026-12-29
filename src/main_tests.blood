@@ -18,9 +18,7 @@ priv fn ask(a: venacava.app.App, door: std.os.Fd, request: str) -> Reply needs {
     let client = std.sys.Net.connect(std.sys.SocketAddr.localhost(std.sys.Net.local_port(door)?), .None)?
     defer std.sys.Net.close_quiet(move client)
     std.sys.Net.send(client, request)?
-    let plain = mitral.Door.open(mitral.Settings { source: .Plain, names: [], dir: "" }) catch { _ => fail std.sys.io(.Invalid, "door") }
-    defer mitral.Door.close(move plain)
-    converse(a, plain, std.sys.Net.accept(door)?) ?? ()
+    converse(a, std.sys.Net.accept(door)?) ?? ()
     let got = std.bytes.Bytes.new()
     while std.sys.Net.recv(client, mut got)? > 0 {}
     let text = got.into_str_lossy()
@@ -40,7 +38,7 @@ test "from the first account to files on a page and on a disk" {
         let dir = std.r#test.TempDir.with_prefix("venacava")?
         defer std.r#test.TempDir.close_quiet(move dir)
         std.sys.Fs.make_dir_all("${dir.path()}/users")?
-        let a = venacava.app.App.open(dir.path(), "the-code")?
+        let a = venacava.app.App.open(dir.path(), "the-code", "", MitralS.Settings { source: .Plain, names: [], dir: "" })?
         defer venacava.app.App.close(move a)
         let door = http.listen_on(http.LOOPBACK, 0)?
         defer std.sys.Net.close_quiet(move door)
@@ -84,7 +82,7 @@ test "what is no request is turned away" {
         let dir = std.r#test.TempDir.with_prefix("venacava")?
         defer std.r#test.TempDir.close_quiet(move dir)
         std.sys.Fs.make_dir_all("${dir.path()}/users")?
-        let a = venacava.app.App.open(dir.path(), "the-code")?
+        let a = venacava.app.App.open(dir.path(), "the-code", "", MitralS.Settings { source: .Plain, names: [], dir: "" })?
         defer venacava.app.App.close(move a)
         let door = http.listen_on(http.LOOPBACK, 0)?
         defer std.sys.Net.close_quiet(move door)
@@ -93,4 +91,13 @@ test "what is no request is turned away" {
         assert ask(a, door, "POST /login HTTP/1.1\r\nHost: cloud\r\nContent-Length: 5\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n")?.status == "400"
         assert a.guests.load(.Relaxed) == 0
     }
+}
+
+test "the address in the network of the router comes first, and only one is told" {
+    // The router is 192.168.1.1; 172.17.0.0 belongs to a virtual network.
+    let routes = "Iface\tDestination\tGateway \tFlags\tRefCnt\tUse\tMetric\tMask\t\tMTU\tWindow\tIRTT\ndocker0\t000011AC\t00000000\t0001\t0\t0\t0\t0000FFFF\t0\t0\t0\neth0\t00000000\t0101A8C0\t0003\t0\t0\t100\t00000000\t0\t0\t0\neth0\t0001A8C0\t00000000\t0001\t0\t0\t100\t00FFFFFF\t0\t0\t0\n"
+    let found = by_route(["172.17.0.1", "192.168.1.20", "10.8.0.2"], routes)
+    assert found == ["192.168.1.20", "172.17.0.1", "10.8.0.2"]
+    assert by_route(["172.17.0.1", "192.168.1.20"], "") == ["172.17.0.1", "192.168.1.20"]
+    assert told(["192.168.1.20", "172.17.0.1", "fe80::1", "localhost", "pi.local", "pi"]) == ["192.168.1.20", "localhost", "pi.local", "pi"]
 }

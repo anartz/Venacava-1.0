@@ -34,7 +34,7 @@ pub fn by_name(a: str, b: str) -> Ordering { compare(plain(a), plain(b)) }
 
 /// Compares two texts from `plain` with their numbers taken as numbers, so that `img 9` comes
 /// before `img 10`.
-priv fn compare(a: str, b: str) -> Ordering {
+pub fn compare(a: str, b: str) -> Ordering {
     let i: u64 = 0
     let j: u64 = 0
     while i < a.len() && j < b.len() {

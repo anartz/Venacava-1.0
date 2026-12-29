@@ -1,0 +1,179 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 anartz
+namespace venacava.shelf
+
+priv fn home_in(dir: std.r#test.TempDir) -> venacava.files.Home needs { std.sys.Fs } fails { std.sys.IoError, venacava.files.Trouble } {
+    std.sys.Fs.make_dir_all("${dir.path()}/users")?
+    let h = venacava.files.Home.of(dir.path(), "ana")
+    h.prepare()?
+    h
+}
+
+priv fn is_missing(x: Shelves, h: venacava.files.Home, sort: Sort, id: str) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    try {
+        let t = x.take(h, sort, id)?
+        x.give(move t)
+        false
+    } catch { e => e == Trouble.Missing }
+}
+
+priv fn event(uid: str, title: str) -> str {
+    "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nX-ODD;P=1:kept as it is\r\nBEGIN:VEVENT\r\nUID:$uid\r\nSUMMARY:$title\r\nDTSTART:20260105T100000Z\r\nDTEND:20260105T110000Z\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
+}
+
+priv fn names(s: Shelf) -> str {
+    let all: Vec<str> = []
+    for x in s.items { all.push(x.name.clone()) }
+    all.sort()
+    std.text.join(all, "|")
+}
+
+test "what is put there comes back byte for byte, also after a restart" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("venacava")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let h = home_in(dir)?
+        let x = Shelves.new(venacava.zone.Zone.utc())
+        defer Shelves.close(move x)
+        assert x.all(h, .Calendars)? == ["personal"]
+        let mark = ""
+        let etag = ""
+        {
+            let t = x.take(h, .Calendars, "personal")?
+            defer x.give(move t)
+            etag = t.shelf.put("a.ics", event("a", "One"), true)?
+            let _ = t.shelf.put("b.ics", event("b", "Two\t\\, three"), true)?
+            assert (try t.shelf.put("c.ics", event("a", "Again"), true)) is .Err(Trouble.SameUid)
+            assert (try t.shelf.put("../c.ics", event("c", "Out"), true)) is .Err(Trouble.BadName)
+            assert (try t.shelf.put(".c.ics", event("c", "Out"), true)) is .Err(Trouble.BadName)
+            assert (try t.shelf.put("c.ics", "hello", true)) is .Err(Trouble.Unreadable)
+            mark = t.shelf.mark()
+        }
+        let y = Shelves.new(venacava.zone.Zone.utc())
+        defer Shelves.close(move y)
+        assert is_missing(y, h, .Contacts, "../calendars/personal") && is_missing(y, h, .Contacts, "none") && is_missing(y, h, .Contacts, "")
+        let t = y.take(h, .Calendars, "personal")?
+        defer y.give(move t)
+        assert names(t.shelf) == "a.ics|b.ics" && t.shelf.mark() == mark
+        assert std.text.from_utf8_lossy(t.shelf.read("a.ics")?) == event("a", "One")
+        let item = t.shelf.find("b.ics") ?? fail std.NotFound {}
+        assert item.facts.title == "Two , three" && item.number == 2
+        let first = t.shelf.find("a.ics") ?? fail std.NotFound {}
+        assert first.etag == etag && first.facts.from == venacava.days.number(2026, 1, 5) * 86_400 + 36_000
+    }
+}
+
+test "changes by others are seen, and a broken log is made again" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("venacava")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let h = home_in(dir)?
+        let x = Shelves.new(venacava.zone.Zone.utc())
+        defer Shelves.close(move x)
+        let _ = x.all(h, .Calendars)?
+        let items = "${h.folder("calendars")}/personal/items"
+        let before = ""
+        {
+            let t = x.take(h, .Calendars, "personal")?
+            defer x.give(move t)
+            for n in 0..5 { let _ = t.shelf.put("$n.ics", event("$n", "Event $n"), false)? }
+            before = t.shelf.mark()
+        }
+        std.sys.Clock.sleep(std.time.Duration { ns: 20_000_000 })
+        std.sys.Fs.remove("$items/1.ics")?
+        std.sys.write_text("$items/new.ics", event("new", "By hand"))?
+        std.sys.write_text("$items/junk.txt", "nothing")?
+        {
+            let t = x.take(h, .Calendars, "personal")?
+            defer x.give(move t)
+            assert names(t.shelf) == "0.ics|2.ics|3.ics|4.ics|new.ics"
+            assert t.shelf.since(before) == .Some((5, 5)) && t.shelf.number == 7
+            assert t.shelf.gone.len() == 1 && t.shelf.gone[0].name == "1.ics"
+            before = t.shelf.mark()
+        }
+        // Half a line at the end, as after a power cut.
+        let log = "${h.folder("calendars")}/personal/log"
+        let text = std.sys.Fs.read_text(log)?
+        std.sys.write_text(log, text[0..text.len() - 30])?
+        let y = Shelves.new(venacava.zone.Zone.utc())
+        defer Shelves.close(move y)
+        {
+            let t = y.take(h, .Calendars, "personal")?
+            defer y.give(move t)
+            assert names(t.shelf) == "0.ics|2.ics|3.ics|4.ics|new.ics" && t.shelf.since(before).is_some()
+        }
+        std.sys.write_text(log, "rubbish")?
+        let z = Shelves.new(venacava.zone.Zone.utc())
+        defer Shelves.close(move z)
+        let t = z.take(h, .Calendars, "personal")?
+        defer z.give(move t)
+        assert names(t.shelf) == "0.ics|2.ics|3.ics|4.ics|new.ics" && t.shelf.since(before).is_none()
+    }
+}
+
+test "the trash gives back single entries, earlier versions and whole calendars" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("venacava")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let h = home_in(dir)?
+        let x = Shelves.new(venacava.zone.Zone.utc())
+        defer Shelves.close(move x)
+        let id = x.make_named(h, .Calendars, About { name: "Café & Work", colour: "#ff0000", order: 2, parts: ["VEVENT"], more: [], hidden: .None })?
+        assert id == "cafe-work"
+        let trash = ""
+        let copy = ""
+        {
+            let t = x.take(h, .Calendars, id)?
+            defer x.give(move t)
+            let _ = t.shelf.put("a.ics", event("a", "One"), true)?
+            copy = t.shelf.keep_copy("a.ics")?
+            let _ = t.shelf.put("a.ics", event("a", "One, changed"), true)?
+            assert (try t.shelf.put("t.ics", event("t", "Task").replace("VEVENT", "VTODO"), true)) is .Err(Trouble.WrongKind)
+            let _ = t.shelf.put("b.ics", event("b", "Two"), true)?
+            trash = t.shelf.remove("b.ics")?
+            assert names(t.shelf) == "a.ics" && (try t.shelf.remove("b.ics")) is .Err(Trouble.Missing)
+        }
+        for back in [trash, copy] {
+            let item = h.look_up(back)?
+            let what = item.what ?? fail std.NotFound {}
+            let _ = x.bring_back(h, back, what)?
+            assert (try h.look_up(back)) is .Err(_)
+        }
+        {
+            let t = x.take(h, .Calendars, id)?
+            defer x.give(move t)
+            assert names(t.shelf) == "a.ics|b.ics" && std.text.from_utf8_lossy(t.shelf.read("a.ics")?) == event("a", "One")
+        }
+        let whole = x.remove(h, .Calendars, id)?
+        assert is_missing(x, h, .Calendars, id)
+        assert x.all(h, .Calendars)? == ["personal"]
+        let what = h.look_up(whole)?.what ?? fail std.NotFound {}
+        assert what.title == "Café & Work" && x.bring_back(h, whole, what)?.0 == id
+        let t = x.take(h, .Calendars, id)?
+        defer x.give(move t)
+        assert names(t.shelf) == "a.ics|b.ics" && t.shelf.about.colour == "#ff0000"
+    }
+}
+
+test "the log doesn't grow without end" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("venacava")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let h = home_in(dir)?
+        let x = Shelves.new(venacava.zone.Zone.utc())
+        defer Shelves.close(move x)
+        let _ = x.all(h, .Calendars)?
+        for n in 0..700 {
+            let t = x.take(h, .Calendars, "personal")?
+            defer x.give(move t)
+            let _ = t.shelf.put("a.ics", event("a", "Version $n"), false)?
+        }
+        let lines = std.sys.Fs.read_text("${h.folder("calendars")}/personal/log")?.split("\n").len()
+        assert lines < 1300
+        let y = Shelves.new(venacava.zone.Zone.utc())
+        defer Shelves.close(move y)
+        let t = y.take(h, .Calendars, "personal")?
+        defer y.give(move t)
+        assert t.shelf.number == 700 && t.shelf.items.len() == 1 && t.shelf.items[0].facts.title == "Version 699"
+    }
+}

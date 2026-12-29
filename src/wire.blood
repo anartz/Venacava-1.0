@@ -59,6 +59,8 @@ pub linear struct Conn {
     priv decoder: http.ChunkedDecoder
     priv expects_continue: bool
     priv keep: bool
+    /// Whether browsers are told to come with HTTPS only from now on.
+    priv strict: bool
     /// Whether the client can unpack gzip.
     priv unpacks: bool
     priv started: bool
@@ -82,18 +84,20 @@ pub const PIECE: u64 = 262_144
 priv const DRAIN: u64 = 1_048_576
 
 /// Takes a connection through the door. Nothing comes back if it was no visit.
-pub fn Conn.open(move fd: std.os.Fd, door: mitral.Door) -> Option<Conn>
+pub fn Conn.open(move fd: std.os.Fd, door: MitralS.Door) -> Option<Conn>
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Hangup } {
-    Conn.met(door.greet(move fd, std.sys.Clock.now() + HEAD_TIME) catch { _ => fail Hangup {} })
+    Conn.met(door.greet(move fd, std.sys.Clock.now() + HEAD_TIME) catch { _ => fail Hangup {} }, door.is_public())
 }
 
-priv fn Conn.met(move socket: Option<http.Socket>) -> Option<Conn> {
-    if move socket is .Some(s) { Option.Some(Conn.over(move s)) } else { Option.None }
+priv fn Conn.met(move socket: Option<http.Socket>, public: bool) -> Option<Conn> {
+    if move socket is .Some(s) { Option.Some(Conn.over(move s, public)) } else { Option.None }
 }
 
-priv fn Conn.over(move socket: http.Socket) -> Conn {
+priv fn Conn.over(move socket: http.Socket, public: bool) -> Conn {
+    let strict = public && socket.is_tls()
     Conn {
         socket
+        strict
         rx: std.bytes.Bytes.with_capacity(16_384)
         body: .None
         left: 0
@@ -123,6 +127,7 @@ priv fn is_plain_verb(v: str) -> bool {
 
 priv fn is_dav_verb(v: str) -> bool {
     v == "PROPFIND" || v == "PROPPATCH" || v == "MKCOL" || v == "MOVE" || v == "COPY" || v == "LOCK" || v == "UNLOCK"
+        || v == "REPORT" || v == "MKCALENDAR"
 }
 
 /// What reading a request's head came to.
@@ -341,6 +346,7 @@ pub fn Conn.start(mut c: Conn, status: u16, headers: Headers, length: Option<u64
         c.chunked = true
     }
     if !c.keep { out.push_str("Connection: close\r\n") }
+    if c.strict { out.push_str("Strict-Transport-Security: max-age=31536000\r\n") }
     out.push_str("\r\n")
     c.bare = c.bare || empty
     c.started = true

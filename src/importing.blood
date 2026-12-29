@@ -1,0 +1,107 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 anartz
+/// Takes a calendar file with many events apart, as other programs export them, into one file
+/// for each event.
+namespace venacava.importing
+
+/// An event, a task or a time zone in the file.
+priv struct Piece { from: u64, to: u64, zones: Vec<str> }
+
+/// All parts that tell about the same event.
+priv struct Group { uid: str, pieces: Vec<Piece> }
+
+pub struct Bundle {
+    priv groups: Vec<Group>
+    priv zones: Vec<(str, Piece)>
+    /// How many parts couldn't be read.
+    pub bad: u64
+}
+
+/// Whether a line is this one, whatever its case.
+priv fn is_line(line: [u8], text: str) -> bool {
+    line.len() >= text.len() && line.len() <= text.len() + 4 && std.text.ascii_upper_str(std.text.from_utf8_lossy(line).trim()) == text
+}
+
+pub fn Bundle.read(raw: [u8]) -> Bundle {
+    let b = Bundle { groups: [], zones: [], bad: 0 }
+    let places = std.BTreeMap<str, u64>.new()
+    let at: u64 = 0
+    // The part that is open, and where it began.
+    let open: Option<(str, u64)> = .None
+    while at < raw.len() {
+        let from = at
+        let end = std.bytes.next_line(raw, mut at)
+        // Only the marks of parts matter here, and those are short.
+        if end - from > 40 { continue }
+        if open is .Some(part) {
+            if is_line(raw[from..end], "END:${part.0}") {
+                b.add(raw, part.0, part.1, at, mut places)
+                open = .None
+            }
+            continue
+        }
+        for name in ["VEVENT", "VTODO", "VJOURNAL", "VTIMEZONE"] {
+            if is_line(raw[from..end], "BEGIN:$name") { open = .Some((name.clone(), from)) }
+        }
+    }
+    if open.is_some() { b.bad += 1 }
+    b
+}
+
+priv fn Bundle.add(mut b: Bundle, raw: [u8], name: str, from: u64, to: u64, mut places: std.BTreeMap<str, u64>) {
+    let s = venacava.lines.Sheet.read(raw[from..to]) ?? {
+        b.bad += 1
+        return
+    }
+    let piece = Piece { from, to, zones: [] }
+    if name == "VTIMEZONE" {
+        b.zones.push((s.plain(0, "TZID"), piece))
+        return
+    }
+    for l in s.lines {
+        let zone = l.param("TZID")
+        if !zone.is_empty() && !piece.zones.contains(zone) { piece.zones.push(zone) }
+    }
+    let uid = s.raw(0, "UID").trim().clone()
+    // Without a name of its own it gets one that is the same whenever it is brought in again.
+    if uid.is_empty() { uid = "\n${venacava.shelf.etag_of(raw[from..to])}" }
+    if places.get_cloned(uid) is .Some(i) {
+        b.groups[i].pieces.push(piece)
+        return
+    }
+    let _ = places.insert(uid.clone(), b.groups.len())
+    b.groups.push(Group { uid, pieces: [piece] })
+}
+
+pub fn Bundle.len(b: Bundle) -> u64 { b.groups.len() }
+
+priv fn copy(mut out: std.bytes.Bytes, raw: [u8], p: Piece, uid: str) {
+    let at = p.from
+    while at < p.to {
+        let from = at
+        let end = std.bytes.next_line(raw, mut at)
+        if end == from { continue }
+        out.push_bytes(raw[from..end])
+        out.push_str("\r\n")
+        if from == p.from && !uid.is_empty() { out.push_str("UID:$uid\r\n") }
+    }
+}
+
+/// One of the events as a file of its own.
+pub fn Bundle.file(b: Bundle, raw: [u8], i: u64) -> Vec<u8> {
+    let g = b.groups[i]
+    let out = std.bytes.Bytes.new()
+    out.push_str("BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//Vena Cava//EN\r\n")
+    let done: Vec<str> = []
+    for p in g.pieces {
+        for (name, zone) in b.zones {
+            if done.contains(name) || !p.zones.contains(name) { continue }
+            done.push(name.clone())
+            copy(mut out, raw, zone, "")
+        }
+    }
+    let new_uid = if g.uid.starts_with("\n") { g.uid[1..].clone() } else { "" }
+    for p in g.pieces { copy(mut out, raw, p, new_uid) }
+    out.push_str("END:VCALENDAR\r\n")
+    out.into_vec()
+}

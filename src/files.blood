@@ -7,6 +7,8 @@
 ///     data/users/ana/trash/ID/    `item` is what was thrown away, `from` says where it was
 ///     data/users/ana/tmp/         uploads that aren't complete yet
 ///     data/users/ana/thumbs/      small copies of photos, which can be made again
+///
+/// Calendars and contacts are beside them, see `shelf.blood`.
 namespace venacava.files
 
 pub struct Home { priv root: str }
@@ -35,7 +37,7 @@ pub struct Entry {
     pub modified: std.time.Timestamp
 }
 
-priv fn why(e: std.sys.IoError) -> Trouble {
+pub fn why(e: std.sys.IoError) -> Trouble {
     match e.kind {
         .NotFound | .NotDir => .Missing
         .Exists | .NotEmpty | .IsDir => .Exists
@@ -54,6 +56,10 @@ pub fn Home.files(h: Home) -> str { "${h.root}/files" }
 priv fn Home.trash(h: Home) -> str { "${h.root}/trash" }
 priv fn Home.tmp(h: Home) -> str { "${h.root}/tmp" }
 pub fn Home.thumbs(h: Home) -> str { "${h.root}/thumbs" }
+/// A folder for something else that is the user's, such as calendars.
+pub fn Home.folder(h: Home, name: str) -> str { "${h.root}/$name" }
+/// A new name for something that isn't complete yet.
+pub fn Home.temporary(h: Home) -> str needs { std.sys.Random } fails { Trouble } { "${h.tmp()}/${token(16)?}" }
 priv fn Home.disk(h: Home, place: venacava.paths.Place) -> str { place.on_disk(h.files()) }
 
 /// Makes the folders of a new user. Nobody else on the computer may look into them.
@@ -446,12 +452,25 @@ pub fn Home.keep_thumb(h: Home, e: Entry, data: Vec<u8>) needs { std.sys.Fs, std
 
 // The trash
 
+/// What something in the trash is, if it isn't one of the user's files.
+@derive(std.Json)
+pub struct What {
+    /// `calendars` or `contacts`.
+    pub sort: str
+    /// The calendar or address book that it is from.
+    pub shelf: str
+    /// Its name there. Empty if it is the whole calendar.
+    pub name: str
+    pub title: str
+}
+
 pub struct Discarded {
     pub id: str
     pub from: venacava.paths.Place
     pub folder: bool
     pub size: u64
     pub at: std.time.Timestamp
+    pub what: Option<What>
 }
 
 priv fn is_trash_id(id: str) -> bool {
@@ -468,22 +487,42 @@ pub fn Home.discard(h: Home, place: venacava.paths.Place) -> str
     needs { std.sys.Fs, std.sys.Random, std.sys.Clock } fails { Trouble } {
     if place.is_top() { fail Trouble.NotAllowed }
     let entry = h.stat(place)?
+    h.throw(h.disk(place), entry.folder, "from", place.text())?
+}
+
+/// The same for something that isn't one of the user's files, with a note that says what it is.
+pub fn Home.set_aside(h: Home, path: str, folder: bool, what: What) -> str
+    needs { std.sys.Fs, std.sys.Random, std.sys.Clock } fails { Trouble } {
+    h.throw(path, folder, "what", std.json.encode(what))?
+}
+
+priv fn Home.throw(h: Home, path: str, folder: bool, note: str, text: str) -> str
+    needs { std.sys.Fs, std.sys.Random, std.sys.Clock } fails { Trouble } {
     let id = "${std.sys.Clock.wall().ns / 1_000_000_000}-${token(8)?}"
     let dir = "${h.trash()}/$id"
     std.sys.Fs.create_dir(dir) catch { e => fail why(e) }
     errdefer { std.sys.Fs.remove_tree(dir) ?? () }
-    std.sys.write_text("$dir/from", place.text()) catch { e => fail why(e) }
-    h.bring(h.disk(place), "$dir/item", entry.folder)?
+    std.sys.write_text("$dir/$note", text) catch { e => fail why(e) }
+    h.bring(path, "$dir/item", folder)?
     id
 }
 
-priv fn Home.look_up(h: Home, id: str) -> Discarded needs { std.sys.Fs } fails { Trouble } {
+/// Where something is that was set aside.
+pub fn Home.set_aside_path(h: Home, id: str) -> str fails { Trouble } {
+    if !is_trash_id(id) { fail Trouble.Missing }
+    "${h.trash()}/$id/item"
+}
+
+pub fn Home.look_up(h: Home, id: str) -> Discarded needs { std.sys.Fs } fails { Trouble } {
     if !is_trash_id(id) { fail Trouble.Missing }
     let dir = "${h.trash()}/$id"
-    let from = std.sys.Fs.read_text("$dir/from") catch {
+    let what: Option<What> = if std.sys.Fs.exists("$dir/what") ?? false {
+        .Some(std.json.decode<What>(std.sys.Fs.read_text("$dir/what") ?? "") ?? fail Trouble.Broken)
+    } else { .None }
+    let from = if what.is_some() { "" } else { std.sys.Fs.read_text("$dir/from") catch {
         std.sys.IoError { path, kind } => fail why(std.sys.IoError { path, kind }),
         std.Malformed { .. } => fail Trouble.Broken,
-    }
+    } }
     let s = std.sys.Fs.stat("$dir/item") catch { e => fail why(e) }
     let seconds = std.num.parse_i64(id.split("-")[0]) ?? 0
     Discarded {
@@ -492,6 +531,7 @@ priv fn Home.look_up(h: Home, id: str) -> Discarded needs { std.sys.Fs } fails {
         folder: s.kind is .Dir
         size: s.len
         at: std.time.Timestamp { ns: std.num.clamp(seconds, 0, 9_000_000_000) * 1_000_000_000 }
+        what
     }
 }
 
@@ -509,6 +549,7 @@ pub fn Home.discarded(h: Home) -> Vec<Discarded> needs { std.sys.Fs } fails { Tr
 /// Puts something back where it was, with its folder if that is gone too.
 pub fn Home.restore(h: Home, id: str) -> venacava.paths.Place needs { std.sys.Fs } fails { Trouble } {
     let item = h.look_up(id)?
+    if item.what.is_some() { fail Trouble.NotAllowed }
     let dir = "${h.trash()}/$id"
     h.make_path(item.from.parent())?
     let place = h.settle("$dir/item", item.from.parent(), item.from.name(), item.folder)?

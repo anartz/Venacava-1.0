@@ -17,6 +17,10 @@ browsers that everybody has.
 - **Look inside:** pictures, video, sound, PDF and text open in the browser. Text can be edited there.
 - **Links to share:** for one file or a folder, for some days or for good, with a password if you like.
 - **As a disk (WebDAV):** Mac, Windows, Linux and phones can open the files without a browser.
+- **Calendar:** by month or as a list, with events that repeat and several calendars. Phones and computers
+  keep theirs in step with it (CalDAV).
+- **Contacts:** with photos, birthdays and a search, also in step with your devices (CardDAV). Both take in
+  what you have elsewhere, from .ics and .vcf files, and give all of it back the same way.
 - **People at home:** everybody has an account and files of their own.
 - **Trash:** what you delete stays there for 30 days.
 - In English, and in Spanish for those who choose it. Light and dark, on a phone or a computer.
@@ -91,13 +95,13 @@ WantedBy=multi-user.target
 
 `--https home` encrypts the connections within your home, with certificates from an authority that belongs
 to your server alone. Install `venacava-data/https/authority.pem` once on each device, and browsers trust
-it. With a certificate that you already have:
+it. Open it by name or by the address that is printed. With a certificate that you already have:
 
 ```sh
 ./venacava --https cloud.example.com --cert chain.pem --key key.pem
 ```
 
-This comes from [Mitral](https://github.com/anartz/mitral), a library of its own. It doesn't get
+This comes from [MitralS](https://github.com/anartz/MitralS), a library of its own. It doesn't get
 certificates from Let's Encrypt by itself yet.
 
 ## From outside your home
@@ -115,8 +119,10 @@ HTTPS, also at home.
 
 - This is version 0.1, and Blood itself is still a preview. Keep a copy of your files somewhere else.
 - Nobody has audited its security, nor the cryptography of Blood's library.
-- It has no office documents, as Nextcloud does. A calendar, contacts and a program that syncs a folder are
+- It has no office documents, as Nextcloud does. A program that syncs a folder is
   being written.
+- The calendar and the contacts were tried with vdirsyncer and the `caldav` library, but not yet with a
+  real iPhone, a Mac, DAVx5 or Thunderbird.
 - iPhone photos in HEIC are kept and shown among the photos, but without a preview.
 - WebDAV passes the `litmus` tests except those that store properties of their own with a file, which
   Vena Cava refuses.

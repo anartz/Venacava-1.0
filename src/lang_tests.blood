@@ -27,4 +27,9 @@ test "dates" {
     assert Lang.En.day(2026, 3, 5) == "Mar 5, 2026"
     assert Lang.Es.day(2026, 3, 5) == "5 mar 2026"
     assert Lang.Es.month(2026, 12) == "Diciembre de 2026"
+    let day = venacava.days.number(2026, 12, 29)
+    assert Lang.En.long_day(day) == "Tuesday, December 29, 2026"
+    assert title(Lang.Es.long_day(day)) == "Martes, 29 de diciembre de 2026"
+    assert title("") == "" && title("ñu") == "Ñu"
+    assert Lang.En.listing(["Monday", "Tuesday", "Friday"]) == "Monday, Tuesday and Friday"
 }

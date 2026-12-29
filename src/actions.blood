@@ -21,6 +21,7 @@ pub fn act(a: venacava.app.App, here: venacava.app.Here, mut c: venacava.wire.Co
     needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { venacava.wire.Hangup, venacava.app.Stop } {
     let f = venacava.app.read_form(mut c, r)?
     sealed(here, f.get("seal"))?
+    if venacava.calendar.act(a, here, mut c, r, f)? { return }
     let name = here.view.name
     match r.path {
         "/do/folder" => {
@@ -42,16 +43,16 @@ pub fn act(a: venacava.app.App, here: venacava.app.Here, mut c: venacava.wire.Co
             venacava.app.go(mut c, "${if old.folder { "/about/" } else { "/files/" }}${to.url()}?ok=renamed")?
         }
         "/do/restore" => {
-            let at = venacava.paths.Place.top()
-            for id in f.every("id") { at = here.home.restore(id) catch { e => fail venacava.app.of_files(e) } }
-            venacava.app.go(mut c, "/files/${at.parent().url()}?ok=restored")?
+            let to = "/files/"
+            for id in f.every("id") { to = bring_back(a, here, id)? }
+            venacava.app.go(mut c, "$to?ok=restored")?
         }
         "/do/trashed" => {
             let back = f.get("what") == "restore"
             let ids = f.every("id")
             for id in ids {
                 if back {
-                    let _ = here.home.restore(id) catch { e => fail venacava.app.of_files(e) }
+                    let _ = bring_back(a, here, id)?
                 } else {
                     here.home.destroy(id) catch { e => fail venacava.app.of_files(e) }
                 }
@@ -114,6 +115,18 @@ pub fn act(a: venacava.app.App, here: venacava.app.Here, mut c: venacava.wire.Co
         }
         _ => fail venacava.app.of_files(.Missing)
     }
+}
+
+/// Takes something out of the trash, whatever it is. The answer is the page that shows it now.
+priv fn bring_back(a: venacava.app.App, here: venacava.app.Here, id: str) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { venacava.app.Stop } {
+    let item = here.home.look_up(id) catch { e => fail venacava.app.of_files(e) }
+    if item.what is .Some(what) {
+        let (shelf, name) = a.shelves.bring_back(here.home, id, what) catch { e => fail venacava.calendar.of_shelf(e) }
+        if what.sort == "contacts" { return "/contacts" }
+        return if name.is_empty() { "/calendar/calendars" } else { "/calendar/event/${venacava.pages.part(shelf)}/${venacava.pages.part(name)}" }
+    }
+    let at = here.home.restore(id) catch { e => fail venacava.app.of_files(e) }
+    "/files/${at.parent().url()}"
 }
 
 /// Puts a text on the disk, still without a name.
@@ -267,6 +280,35 @@ pub fn upload(here: venacava.app.Here, mut c: venacava.wire.Conn, r: venacava.wi
         }
     }
     venacava.app.go(mut c, "/files/${folder.url()}${if count > 0 { "?ok=up" } else { "" }}")?
+}
+
+/// Receives a form with a single file, which is small enough to be held.
+pub fn one_file(here: venacava.app.Here, mut c: venacava.wire.Conn, r: venacava.wire.Request, most: u64) -> std.bytes.Bytes needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { venacava.wire.Hangup, venacava.app.Stop } {
+    let reader = venacava.form.Reader.of(r.header_or("Content-Type", "")) ?? fail cut_off()
+    let trusted = false
+    let is_file = false
+    let name = ""
+    let value = std.bytes.Bytes.new()
+    while true {
+        match step(mut c, mut reader, mut value)? {
+            .Begin { part } => {
+                name = part.name.clone()
+                is_file = part.filename.is_some()
+                value.clear()
+                if is_file && !trusted { sealed(here, "")? }
+            }
+            .Data => if value.len() > (if is_file { most } else { 4096 }) { fail venacava.calendar.of_shelf(.TooLarge) }
+            .Finish => {
+                if name == "seal" {
+                    sealed(here, venacava.app.text_of(value))?
+                    trusted = true
+                }
+                if is_file { return value }
+            }
+            .End | .More | .Broken => fail cut_off()
+        }
+    }
+    value
 }
 
 /// Receives one file. The answer is whether there was one: a form without a choice sends an

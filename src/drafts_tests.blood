@@ -1,0 +1,156 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 anartz
+namespace venacava.drafts
+
+priv const HOUR: i64 = 3600
+
+priv fn at(month: i64, day: i64, hour: i64) -> i64 { venacava.days.number(2026, month, day) * DAY + hour * HOUR }
+
+priv fn hand() -> Hand { Hand { zone: "", here: venacava.zone.Zone.utc(), now: at(1, 1, 0) } }
+
+priv fn event(lines: str, more: str) -> str {
+    "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\nUID:one\r\n${lines}X-KEEP;A=b:me\r\nBEGIN:VALARM\r\nX-ID:7\r\nACTION:DISPLAY\r\nTRIGGER:-PT15M\r\nEND:VALARM\r\nEND:VEVENT\r\n${more}END:VCALENDAR\r\n"
+}
+
+/// The lines that a change brought, and those that it took away.
+priv fn difference(a: str, b: str) -> str {
+    let old = a.split("\r\n")
+    let new = b.split("\r\n")
+    let out: Vec<str> = []
+    for l in old { if !new.contains(l) { out.push("-$l") } }
+    for l in new { if !old.contains(l) && !l.starts_with("DTSTAMP") && !l.starts_with("LAST-MODIFIED") { out.push("+$l") } }
+    std.text.join(out, " ")
+}
+
+priv fn edited(text: str, edit: (mut Draft) -> ()) -> str needs { std.sys.Fs } fails { venacava.lines.Unreadable } {
+    let z = venacava.moments.Zones.new(venacava.zone.Zone.utc())
+    let s = venacava.lines.Sheet.read(text)?
+    let part = venacava.events.main_part(s) ?? 0
+    let d = of(mut z, s, part)
+    edit(mut d)
+    difference(text, std.text.from_utf8_lossy(hand().changed(mut z, s, part, d)?))
+}
+
+test "a new event" {
+    provide { std.sys.Host } {
+        let z = venacava.moments.Zones.new(venacava.zone.Zone.utc())
+        let d = Draft.empty()
+        d.title = "Dinner; with Ford, at 8"
+        d.notes = "Bring\na towel"
+        d.from = at(12, 29, 20)
+        d.to = at(12, 29, 22)
+        d.repeats = "week"
+        d.weekdays = [1, 3]
+        d.ends = "until"
+        d.until = venacava.days.number(2027, 1, 31)
+        d.reminder = "30"
+        let text = hand().fresh(mut z, d, "abc")?
+        let s = venacava.lines.Sheet.read(text)?
+        assert s.raw(1, "SUMMARY") == "Dinner\\; with Ford\\, at 8"
+        assert s.raw(1, "DTSTART") == "20261229T200000Z" && s.raw(1, "DTEND") == "20261229T220000Z"
+        assert s.raw(1, "RRULE") == "FREQ=WEEKLY;UNTIL=20270131T235959Z;BYDAY=TU,TH"
+        assert s.raw(2, "TRIGGER") == "-PT30M" && venacava.events.fault(s).is_none()
+        // What was written is read the same way.
+        let back = of(mut z, s, 1)
+        assert back.title == d.title && back.notes == d.notes && back.from == d.from && back.to == d.to && back.reminder == "30"
+        assert same_rule(back, d) && back.weekdays == [1, 3]
+        assert difference(std.text.from_utf8_lossy(text), std.text.from_utf8_lossy(hand().changed(mut z, s, 1, back)?)) == ""
+    }
+}
+
+test "only what was changed is different in the file" {
+    provide { std.sys.Host } {
+        let text = event("DTSTART:20260105T090000Z\r\nDURATION:PT1H\r\nSUMMARY;LANGUAGE=en:Old\r\nDESCRIPTION:Same\\nas before\r\nX-ALT-DESC:<b>Same</b>\r\n", "")
+        assert edited(text, { _ => () })? == ""
+        assert edited(text, { d => d.title = "New" })? == "-SUMMARY;LANGUAGE=en:Old +SUMMARY:New"
+        assert edited(text, { d => d.notes = "" })? == "-DESCRIPTION:Same\\nas before -X-ALT-DESC:<b>Same</b>"
+        assert edited(text, { d => d.to = d.to + 1800 })? == "-DURATION:PT1H +DTEND:20260105T103000Z +SEQUENCE:1"
+        assert edited(text, { d => d.reminder = "none" })? == "-BEGIN:VALARM -X-ID:7 -ACTION:DISPLAY -TRIGGER:-PT15M -END:VALARM"
+        let whole = edited(text, { d =>
+            d.day = true
+            d.from = at(1, 5, 0)
+            d.to = at(1, 6, 0)
+        })?
+        assert whole == "-DTSTART:20260105T090000Z -DURATION:PT1H -X-ID:7 -TRIGGER:-PT15M +DTSTART;VALUE=DATE:20260105 +DTEND;VALUE=DATE:20260107 +SEQUENCE:1 +DESCRIPTION:Old +TRIGGER:PT9H"
+    }
+}
+
+test "times that are left out move with the others" {
+    provide { std.sys.Host } {
+        let own = "BEGIN:VEVENT\r\nUID:one\r\nRECURRENCE-ID:20260119T090000Z\r\nDTSTART:20260119T090000Z\r\nDTEND:20260119T100000Z\r\nSUMMARY:Special\r\nEND:VEVENT\r\n"
+        let text = event("DTSTART:20260105T090000Z\r\nDTEND:20260105T100000Z\r\nSUMMARY:Class\r\nRRULE:FREQ=WEEKLY;BYDAY=MO;UNTIL=20260301T000000Z\r\nEXDATE:20260112T090000Z\r\n", own)
+        // One day and one hour later.
+        let moved = edited(text, { d =>
+            d.from = d.from + 25 * HOUR
+            d.to = d.to + 25 * HOUR
+        })?
+        assert moved.contains("+EXDATE:20260113T100000Z") && moved.contains("+RECURRENCE-ID:20260120T100000Z +DTSTART:20260120T100000Z +DTEND:20260120T110000Z")
+        assert moved.contains("+RRULE:FREQ=WEEKLY;UNTIL=20260301T235959Z;BYDAY=TU")
+        // Each second week, one of them is no longer among them.
+        let fewer = edited(text, { d => d.interval = 2 })?
+        assert fewer.contains("-EXDATE:20260112T090000Z") && !fewer.contains("RECURRENCE-ID")
+        let once = edited(text, { d => d.repeats = "never" })?
+        assert once.contains("-RRULE") && once.contains("-EXDATE") && once.contains("-SUMMARY:Special")
+    }
+}
+
+test "one time of many" {
+    provide { std.sys.Host } {
+        let z = venacava.moments.Zones.new(venacava.zone.Zone.utc())
+        let text = event("DTSTART:20260105T090000Z\r\nDTEND:20260105T100000Z\r\nSUMMARY:Class\r\nRRULE:FREQ=DAILY;COUNT=2\r\n", "")
+        let s = venacava.lines.Sheet.read(text)?
+        let t = time_at(mut z, s, at(1, 6, 9)).get()?
+        let apart = venacava.lines.Sheet.read(set_apart(mut z, s, t)?)?
+        let p = own_part(mut z, apart, at(1, 6, 9)).get()?
+        assert apart.raw(p, "RRULE") == "" && apart.raw(p, "X-KEEP") == "me" && apart.raw(p, "DTEND") == "20260106T100000Z"
+        let d = of(mut z, apart, p)
+        d.title = "Exam"
+        d.from = at(1, 7, 12)
+        d.to = at(1, 7, 13)
+        let after = venacava.lines.Sheet.read(hand().changed(mut z, apart, p, d)?)?
+        let all = venacava.events.times(mut z, after, at(1, 1, 0), at(2, 1, 0), 10)
+        assert all.len() == 2 && all[1].from == at(1, 7, 12) && all[1].at == at(1, 6, 9)
+        // Without that one, and then without the other.
+        let left: Vec<u8> = (hand().without(mut z, after, all[1])?).get()?
+        let less = venacava.lines.Sheet.read(left)?
+        let rest = venacava.events.times(mut z, less, at(1, 1, 0), at(2, 1, 0), 10)
+        assert rest.len() == 1 && rest[0].from == at(1, 5, 9)
+        assert hand().without(mut z, less, rest[0])?.is_none()
+    }
+}
+
+test "rules that the form has no words for stay" {
+    provide { std.sys.Host } {
+        let z = venacava.moments.Zones.new(venacava.zone.Zone.utc())
+        for (rule, shape) in [("FREQ=MONTHLY;BYDAY=1MO", "nth"), ("FREQ=MONTHLY;BYDAY=-1MO", "kept"), ("FREQ=MONTHLY;BYMONTHDAY=5", "month"), ("FREQ=YEARLY;BYMONTH=1;BYMONTHDAY=5", "year"), ("FREQ=MONTHLY;BYDAY=MO,TU;BYSETPOS=1", "kept"), ("FREQ=HOURLY", "kept"), ("FREQ=SOMETIMES", "kept")] {
+            let s = venacava.lines.Sheet.read(event("DTSTART:20260105T090000Z\r\nRRULE:$rule\r\n", ""))?
+            assert of(mut z, s, 1).repeats == shape
+        }
+        let text = event("DTSTART:20260105T090000Z\r\nRRULE:FREQ=MONTHLY;BYDAY=MO,TU;BYSETPOS=1;UNTIL=20260601T090000Z\r\n", "")
+        let moved = edited(text, { d => d.from = d.from + HOUR })?
+        assert moved.contains("+RRULE:FREQ=MONTHLY;BYDAY=MO,TU;BYSETPOS=1;UNTIL=20260601T100000Z")
+    }
+}
+
+test "what a form without scripts leaves to us" {
+    let old = Draft.empty()
+    // A Monday at nine.
+    old.from = at(1, 5, 9)
+    old.to = at(1, 5, 10)
+    let d = old.clone()
+    d.from = at(1, 7, 12)
+    d.settle(old)
+    assert d.to == at(1, 7, 13)
+    d.repeats = "week"
+    d.settle(old)
+    assert d.weekdays == [2] && d.from == at(1, 7, 12)
+    // On Fridays only, though it is said to begin on a Wednesday.
+    d.weekdays = [4]
+    d.settle(old)
+    assert d.from == at(1, 9, 12) && d.to == at(1, 9, 13)
+    let moved = d.clone()
+    moved.from = at(1, 10, 12)
+    moved.to = at(1, 10, 14)
+    moved.settle(d)
+    assert moved.weekdays == [5] && moved.from == at(1, 10, 12)
+}

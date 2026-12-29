@@ -1,0 +1,632 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 anartz
+/// The pages of the calendar.
+namespace venacava.pages
+
+priv const DAY: i64 = 86_400
+
+/// How the calendar looks. A class says which colour something has, and where it is in its week:
+/// `s` is the first day, `w` how many, and `r` the row.
+pub const CALENDAR_STYLE: str = """
+    .c0 { --c: #2563eb; } .c1 { --c: #0d9488; } .c2 { --c: #16a34a; } .c3 { --c: #ca8a04; } .c4 { --c: #ea580c; }
+    .c5 { --c: #dc2626; } .c6 { --c: #db2777; } .c7 { --c: #7c3aed; } .c8 { --c: #92400e; } .c9 { --c: #64748b; }
+    .steps { display: flex; gap: 6px; }
+    .month-grid { overflow: hidden; }
+    .heads, .week { display: grid; grid-template-columns: repeat(7, minmax(0, 1fr)); }
+    .heads { padding: 8px 0; font-size: 13px; color: var(--soft); text-align: center; }
+    .week { position: relative; grid-template-rows: 34px repeat(3, 25px) 25px; border-top: 1px solid var(--line); }
+    .cell { grid-row: 1 / -1; padding: 5px; color: var(--ink); text-decoration: none; border-left: 1px solid var(--line); }
+    .cell.s1 { border-left: 0; }
+    .cell:hover { background: color-mix(in srgb, var(--tint) 45%, transparent); }
+    .cell[aria-current] { background: var(--tint); }
+    .cell b { display: grid; place-items: center; width: 26px; height: 26px; border-radius: 50%; font-size: 14px; font-weight: 500; }
+    .cell.out b { color: var(--soft); opacity: .75; }
+    .cell.now b { background: var(--red); color: var(--red-ink); font-weight: 700; }
+    .dots { display: none; justify-content: center; gap: 3px; height: 6px; margin-top: 3px; }
+    .dots i, .dot { width: 6px; height: 6px; border-radius: 50%; background: var(--c); }
+    .dot { display: inline-block; width: 11px; height: 11px; margin-right: 8px; }
+    .s1 { grid-column-start: 1; } .s2 { grid-column-start: 2; } .s3 { grid-column-start: 3; } .s4 { grid-column-start: 4; } .s5 { grid-column-start: 5; } .s6 { grid-column-start: 6; } .s7 { grid-column-start: 7; }
+    .w2 { grid-column-end: span 2; } .w3 { grid-column-end: span 3; } .w4 { grid-column-end: span 4; } .w5 { grid-column-end: span 5; } .w6 { grid-column-end: span 6; } .w7 { grid-column-end: span 7; }
+    .r1 { grid-row: 2; } .r2 { grid-row: 3; } .r3 { grid-row: 4; } .over { grid-row: 5; }
+    .chip, .over { position: relative; margin: 1px 4px 2px; padding: 0 6px; font-size: 13px; line-height: 22px; border-radius: 6px; color: var(--ink); text-decoration: none; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .chip { padding-left: 9px; box-shadow: inset 3px 0 0 var(--c); }
+    .chip time { color: var(--soft); }
+    .chip.long { background: color-mix(in srgb, var(--c) 20%, var(--card)); }
+    .chip:hover { background: color-mix(in srgb, var(--c) 32%, var(--card)); }
+    .chip.done, .event.done .name { text-decoration: line-through; color: var(--soft); }
+    .over { color: var(--soft); }
+    .legend { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 18px; margin-top: 22px; font-size: 14px; color: var(--soft); }
+    .legend .off { opacity: .55; text-decoration: line-through; }
+    .legend .btn { margin-left: auto; font-size: 14px; }
+    .strip { align-self: stretch; width: 4px; margin: 10px 0; border-radius: 4px; background: var(--c); flex: none; }
+    .event svg { color: var(--soft); margin-right: 8px; }
+    .hours { width: 76px; flex: none; font-size: 14px; color: var(--soft); }
+    .hours b { display: block; color: var(--ink); font-weight: 600; }
+    .hours span { display: block; }
+    .facts.wide { gap: 14px 22px; font-size: 16px; }
+    .event-form fieldset, .swatches { border: 0; margin: 0; padding: 0; min-width: 0; }
+    .event-form legend, .swatches legend { padding: 0 0 6px; font-size: 14px; color: var(--soft); }
+    .moment { display: flex; flex-wrap: wrap; gap: 8px; }
+    .moment .text { flex: 1 1 140px; width: auto; min-width: 0; }
+    .repeating > summary { display: flex; align-items: center; gap: 10px; min-height: 44px; font-weight: 600; cursor: pointer; }
+    .repeating > summary svg { color: var(--red); }
+    .repeating > .stack { padding: 14px; margin-top: 4px; border: 1px solid var(--line); border-radius: 14px; }
+    .weekdays { display: flex; flex-wrap: wrap; gap: 6px 16px; }
+    .weekdays label { display: inline-flex; align-items: center; gap: 7px; min-height: 40px; }
+    .swatches { display: flex; flex-wrap: wrap; gap: 8px; }
+    .swatches label { display: grid; place-items: center; width: 40px; height: 40px; border-radius: 50%; background: var(--c); cursor: pointer; }
+    .swatches input { appearance: none; -webkit-appearance: none; width: 18px; height: 18px; margin: 0; border-radius: 50%; }
+    .swatches input:checked { background: #ffffff; }
+    .swatches label:has(:focus-visible) { outline: 3px solid var(--red); outline-offset: 2px; }
+    .event-form .title h1 { flex-basis: 120px; }
+    @supports selector(:has(a)) {
+      .event-form:has(input[name=day]:checked) .clock { display: none; }
+      .repeating:not(:has(option[value=week]:checked)) .weekdays { display: none; }
+      .repeating:not(:has(option[value=until]:checked)) .if-until { display: none; }
+      .repeating:not(:has(option[value=count]:checked)) .if-count { display: none; }
+    }
+    @media (max-width: 820px) {
+      .month-grid { border-radius: 14px; }
+      .week { grid-template-rows: 52px; }
+      .week .chip, .over { display: none; }
+      .cell { display: grid; justify-items: center; align-content: start; padding: 5px 0; border-left: 0; }
+      .cell b { width: 30px; height: 30px; font-size: 16px; }
+      .dots { display: flex; }
+      .hours { width: 62px; }
+      .facts.wide { grid-template-columns: minmax(0, 1fr); gap: 2px; }
+      .facts.wide dd { margin-bottom: 12px; }
+    }
+    """
+
+/// A calendar, as the pages show it.
+pub struct Cal {
+    pub id: str
+    pub name: str
+    /// Which of `COLOURS` comes closest to its own.
+    pub colour: u64
+    pub hidden: bool
+    /// How many entries it has.
+    pub count: u64
+}
+
+/// The colours to choose from. Other programs can set any, which is kept as it is.
+pub const COLOURS: Vec<(str, str, str)> = [
+    ("#2563EB", "Blue", "Azul"), ("#0D9488", "Teal", "Turquesa"), ("#16A34A", "Green", "Verde"), ("#CA8A04", "Yellow", "Amarillo"), ("#EA580C", "Orange", "Naranja"),
+    ("#DC2626", "Red", "Rojo"), ("#DB2777", "Pink", "Rosa"), ("#7C3AED", "Purple", "Morado"), ("#92400E", "Brown", "Marrón"), ("#64748B", "Grey", "Gris"),
+]
+
+priv fn channel(hex: str, from: u64) -> i64 { (std.num.parse_u64_radix(hex[from..from + 2], 16) ?? 0).to_i64() }
+
+/// The number of the colour in `COLOURS` that looks most like this one.
+pub fn colour_of(hex: str) -> u64 {
+    if hex.len() < 7 || !std.bytes.is_ascii(hex) || !hex.starts_with("#") { return 0 }
+    let best: u64 = 0
+    let least = std.i64.MAX
+    for i in 0..COLOURS.len() {
+        let far: i64 = 0
+        for k in [1u64, 3, 5] {
+            let by = channel(hex, k) - channel(COLOURS[i].0, k)
+            far += by * by
+        }
+        if far < least {
+            least = far
+            best = i
+        }
+    }
+    best
+}
+
+/// One time of an event, as the clock here shows it.
+pub struct Bit {
+    /// Which of the calendars it is in.
+    pub cal: u64
+    pub file: str
+    pub title: str
+    pub place: str
+    /// It is about whole days. Then the end is the midnight after the last of them.
+    pub day: bool
+    pub from: i64
+    pub to: i64
+    /// The moment that is its name among the others of its row.
+    pub at: i64
+    pub repeats: bool
+    pub task: bool
+    pub done: bool
+}
+
+pub fn Bit.first(b: Bit) -> i64 { venacava.days.down(b.from, DAY) }
+
+pub fn Bit.last(b: Bit) -> i64 { if b.to > b.from { venacava.days.down(b.to - 1, DAY) } else { b.first() } }
+
+/// The number of the day that it is now, here.
+pub fn View.today(v: View) -> i64 {
+    let d = v.zone.at(v.now).date
+    venacava.days.number(d.year.to_i64(), d.month.to_i64(), d.day.to_i64())
+}
+
+/// A name as a part of an address.
+pub fn part(name: str) -> str {
+    let out = ""
+    std.url.encode_component(mut out, name)
+    out
+}
+
+priv fn View.title_of(v: View, b: Bit) -> str {
+    if !b.title.is_empty() { return b.title.clone() }
+    if b.task { v.say("Untitled task", "Tarea sin título") } else { v.say("Untitled", "Sin título") }
+}
+
+priv fn bit_url(b: Bit, cals: Vec<Cal>) -> str { "/calendar/event/${part(cals[b.cal].id)}/${part(b.file)}${if b.repeats { "?at=${b.at}" } else { "" }}" }
+
+/// The clock at a moment, `09:05`.
+priv fn clock(t: i64) -> str { venacava.days.clock(venacava.days.rest(t, DAY)) }
+
+/// What is common to the pages with events.
+pub struct Sight {
+    pub cals: Vec<Cal>
+    /// In the order of time.
+    pub bits: Vec<Bit>
+    /// There were too many of them.
+    pub cut: bool
+}
+
+// The month
+
+/// Where an event is within a week.
+@derive(Copy)
+priv struct Lane { bit: u64, from: i64, to: i64, row: u64 }
+
+/// How many events of a day have room in the month. The others are only counted.
+priv const LANES: u64 = 3
+
+/// Finds a row for each event of the week that begins at `monday`, so that none covers another.
+priv fn lanes(bits: Vec<Bit>, monday: i64) -> Vec<Lane> {
+    let all: Vec<Lane> = []
+    for i in 0..bits.len() {
+        let from = std.num.max(bits[i].first(), monday)
+        let to = std.num.min(bits[i].last(), monday + 6)
+        if from <= to { all.push(Lane { bit: i, from: from - monday, to: to - monday, row: 0 }) }
+    }
+    // Long ones first, so that they stay in one line.
+    all.sort_by { a, b =>
+        let by = a.from.cmp(b.from)
+        if !(by is .Equal) { return by }
+        let by_length = (b.to - b.from).cmp(a.to - a.from)
+        if by_length is .Equal { a.bit.cmp(b.bit) } else { by_length }
+    }
+    let taken: Vec<i64> = []
+    for x in mut all {
+        let from = x.from
+        let row = taken.find_index { end => end < from } ?? taken.len()
+        if row == taken.len() { taken.push(x.to) } else { taken[row] = x.to }
+        x.row = row
+    }
+    all
+}
+
+priv fn View.chip(v: View, s: Sight, x: Lane) -> html.Html {
+    let b = s.bits[x.bit]
+    let long = b.day || b.last() > b.first()
+    let time = html.when(!long) { html"<time>${clock(b.from)}</time> " }
+    let kind = "chip c${s.cals[b.cal].colour} s${x.from + 1} w${x.to - x.from + 1} r${x.row + 1}${if long { " long" } else { "" }}${if b.done { " done" } else { "" }}"
+    html"<a class='$kind' href='${bit_url(b, s.cals)}'>$time${v.title_of(b)}</a>"
+}
+
+priv fn View.week(v: View, s: Sight, monday: i64, month: i64, chosen: i64) -> html.Html {
+    let all = lanes(s.bits, monday)
+    let today = v.today()
+    let days: Vec<html.Html> = []
+    let rest: Vec<html.Html> = []
+    for i in 0..7 {
+        let at = i.to_i64()
+        let day = monday + at
+        let d = venacava.days.date(day)
+        let here = all.filter { x => x.from <= at && x.to >= at }
+        let dots: Vec<html.Html> = []
+        for k in 0..std.num.min(here.len(), 4) { dots.push(html"<i class='c${s.cals[s.bits[here[k].bit].cal].colour}'></i>") }
+        let kind = "cell s${i + 1}${if d.month != month { " out" } else { "" }}${if day == today { " now" } else { "" }}"
+        let count = if here.is_empty() { "" } else { ", ${venacava.lang.count(here.len(), v.say("event", "evento"), v.say("events", "eventos"))}" }
+        let url = "/calendar?day=${venacava.days.text(day)}"
+        days.push(html"<a class='$kind' href='$url' ${html.attr_if("aria-current", "date", day == chosen)}><b aria-hidden='true'>${d.day}</b><span class='skip'>${v.lang.long_day(day)}$count</span><span class='dots'>$dots</span></a>")
+        let over = here.filter({ x => x.row >= LANES }).len()
+        if over > 0 { rest.push(html"<a class='over s${i + 1}' href='$url' aria-label='${v.lang.long_day(day)}: ${v.say("$over more", "$over más")}'>+$over</a>") }
+    }
+    let shown = all.filter { x => x.row < LANES }
+    html"<div class='week'>$days${html.each(shown) { x => v.chip(s, x) }}$rest</div>"
+}
+
+/// The first Monday that the page of a month shows, and how many weeks.
+pub fn weeks_of(year: i64, month: i64) -> (i64, i64) {
+    let first = venacava.days.number(year, month, 1)
+    let monday = first - venacava.days.weekday(first)
+    (monday, (first + venacava.days.length(year, month) - monday + 6) / 7)
+}
+
+pub fn View.month(v: View, s: Sight, year: i64, month: i64, day: i64, notice: html.Html) -> html.Html {
+    let (monday, weeks) = weeks_of(year, month)
+    let name = v.lang.month(year, month.to_u64())
+    let (back_year, back) = venacava.days.later(year, month, -1)
+    let (on_year, on) = venacava.days.later(year, month, 1)
+    let heads: Vec<html.Html> = []
+    for i in 0..7 { heads.push(html"<span>${venacava.lang.title(v.lang.weekday_short(i.to_i64()))}</span>") }
+    let grid: Vec<html.Html> = []
+    for i in 0..weeks { grid.push(v.week(s, monday + i * 7, month, day)) }
+    let steps = html"<nav class='steps' aria-label='${v.say("Months", "Meses")}'><a class='btn' href='/calendar?month=${month_text(back_year, back)}' aria-label='${v.say("Previous month", "Mes anterior")}'>←</a><a class='btn' href='/calendar'>${v.say("Today", "Hoy")}</a><a class='btn' href='/calendar?month=${month_text(on_year, on)}' aria-label='${v.say("Next month", "Mes siguiente")}'>→</a></nav>"
+    v.page(.Calendar, name, "", html"""
+    $notice<div class="title"><h1>$name</h1>$steps<a class="btn" href="/calendar/list?from=${venacava.days.text(day)}">${v.say("List", "Lista")}</a>${v.new_event(day)}</div>
+    <div class="card month-grid"><div class="heads" aria-hidden="true">$heads</div>$grid</div>
+    ${v.cut(s)}<section id="day"><h2 class="month">${venacava.lang.title(v.lang.long_day(day))}</h2>${v.day_list(s, day)}</section>
+    ${v.legend(s.cals)}
+    """)
+}
+
+priv fn month_text(year: i64, month: i64) -> str { "${venacava.days.wide(year, 4)}-${venacava.days.wide(month, 2)}" }
+
+priv fn View.new_event(v: View, day: i64) -> html.Html {
+    html"<a class='btn main slim' href='/calendar/new?day=${venacava.days.text(day)}'>${venacava.look.Icon.Plus.html()}<span>${v.say("New event", "Nuevo evento")}</span></a>"
+}
+
+priv fn View.cut(v: View, s: Sight) -> html.Html {
+    html.when(s.cut) { html"<p class='hint pad'>${v.say("There are more events than fit on this page.", "Hay más eventos de los que caben en esta página.")}</p>" }
+}
+
+/// Which colour is which calendar, and the way to their page.
+priv fn View.legend(v: View, cals: Vec<Cal>) -> html.Html {
+    html"<div class='legend'>${html.each(cals) { c => html"<span class='${if c.hidden { "off" } else { "" }}'><i class='dot c${c.colour}'></i>${c.name}</span>" }}<a class='btn' href='/calendar/calendars'>${venacava.look.Icon.Gear.html()}${v.say("Calendars", "Calendarios")}</a></div>"
+}
+
+/// What the time of an event is on one of its days.
+priv fn View.hours(v: View, b: Bit, day: i64) -> html.Html {
+    if b.day || (b.first() < day && b.last() > day) { return html"<span class='hours'>${v.say("All day", "Todo el día")}</span>" }
+    let from = if b.first() == day { clock(b.from) } else { "…" }
+    if b.to <= b.from { return html"<span class='hours'><b>$from</b></span>" }
+    html"<span class='hours'><b>$from</b><span>${if b.last() == day { clock(b.to) } else { "…" }}</span></span>"
+}
+
+priv fn mark(b: Bit) -> html.Html {
+    if b.task { return (if b.done { venacava.look.Icon.Done } else { venacava.look.Icon.Task }).html() }
+    html.when(b.repeats) { venacava.look.Icon.Again.html() }
+}
+
+priv fn View.bit_row(v: View, s: Sight, b: Bit, day: i64) -> html.Html {
+    let c = s.cals[b.cal]
+    let below = if b.place.is_empty() { c.name.clone() } else { "${venacava.events.brief(b.place, 120)} · ${c.name}" }
+    html"<li><a class='open event${if b.done { " done" } else { "" }}' href='${bit_url(b, s.cals)}'><i class='strip c${c.colour}'></i>${v.hours(b, day)}<span class='name'>${v.title_of(b)}<span class='in'>$below</span></span>${mark(b)}</a></li>"
+}
+
+/// Whether an event fills a certain day.
+priv fn Bit.fills(b: Bit, day: i64) -> bool { b.day || (b.first() < day && b.last() > day) }
+
+priv fn View.day_list(v: View, s: Sight, day: i64) -> html.Html {
+    let here: Vec<Bit> = []
+    for whole in [true, false] {
+        for b in s.bits { if b.first() <= day && b.last() >= day && b.fills(day) == whole { here.push(b.clone()) } }
+    }
+    if here.is_empty() { return html"<p class='card pad hint'>${v.say("Nothing planned.", "Nada previsto.")}</p>" }
+    html"<ul class='card list'>${html.each(here) { b => v.bit_row(s, b, day) }}</ul>"
+}
+
+// The list
+
+/// The events from one day on, for `count` days.
+pub fn View.agenda(v: View, s: Sight, from: i64, count: i64, notice: html.Html) -> html.Html {
+    let title = v.say("Events", "Eventos")
+    let today = v.today()
+    let days: Vec<html.Html> = []
+    for i in 0..count {
+        let day = from + i
+        if !(s.bits.any { b => b.first() <= day && b.last() >= day }) { continue }
+        let name = venacava.lang.title(v.lang.long_day(day))
+        let tag = html.when(day == today) { html" <span class='tag'>${v.say("Today", "Hoy")}</span>" }
+        days.push(html"<h2 class='month'>$name$tag</h2>${v.day_list(s, day)}")
+    }
+    let body = if days.is_empty() {
+        html"<div class='card none'>${venacava.look.Icon.Calendar.html()}<strong>${v.say("Nothing planned", "Nada previsto")}</strong><span>${v.say("From ${v.lang.short_day(from)} to ${v.lang.short_day(from + count - 1)}.", "Del ${v.lang.short_day(from)} al ${v.lang.short_day(from + count - 1)}.")}</span></div>"
+    } else { html"$days" }
+    let at = venacava.days.date(from)
+    v.page(.Calendar, title, "", html"""
+    $notice<div class="title"><h1>$title</h1><a class="btn" href="/calendar?day=${venacava.days.text(from)}">${venacava.lang.title(v.lang.month(at.year, at.month.to_u64()))}</a>${v.new_event(std.num.max(from, today))}</div>
+    $body${v.cut(s)}
+    <div class="pager"><a class="btn" href="/calendar/list?from=${venacava.days.text(from - count)}">← ${v.say("Earlier", "Antes")}</a><a class="btn" href="/calendar/list?from=${venacava.days.text(from + count)}">${v.say("Later", "Después")} →</a></div>
+    ${v.legend(s.cals)}
+    """)
+}
+
+/// An event that a search found, with the time that is told of it.
+pub struct Hit { pub bit: Bit, pub timeless: bool }
+
+priv fn View.hit(v: View, cals: Vec<Cal>, h: Hit) -> html.Html {
+    let b = h.bit
+    let c = cals[b.cal]
+    let day = v.lang.short_day(b.first())
+    let when = if h.timeless { v.say("No date", "Sin fecha") } else if b.day { day } else { "$day, ${clock(b.from)}" }
+    let place = if b.place.is_empty() { "" } else { " · ${venacava.events.brief(b.place, 120)}" }
+    html"<li><a class='open event' href='${bit_url(b, cals)}'><i class='strip c${c.colour}'></i><span class='name'>${v.title_of(b)}<span class='in'>$when$place · ${c.name}</span></span>${mark(b)}</a></li>"
+}
+
+pub fn View.found_events(v: View, query: str, cals: Vec<Cal>, hits: Vec<Hit>, cut: bool) -> html.Html {
+    let title = v.say("Results for “$query”", "Resultados de «$query»")
+    let list = if hits.is_empty() {
+        html"<div class='card none'>${venacava.look.Icon.Search.html()}<strong>${v.say("Nothing found", "No hay resultados")}</strong><span>${v.say("Titles and places are searched.", "Se busca en los títulos y los lugares.")}</span></div>"
+    } else {
+        html"<ul class='card list'>${html.each(hits) { h => v.hit(cals, h) }}</ul>"
+    }
+    let more = html.when(cut) { html"<p class='hint pad'>${v.say("There are more. Add a word to narrow it down.", "Hay más. Añade otra palabra para afinar.")}</p>" }
+    v.page(.Calendar, title, query, html"<div class='title'><h1>$title</h1><a class='btn' href='/calendar'>${v.say("Calendar", "Calendario")}</a></div>$list$more")
+}
+
+// One event
+
+pub struct Guest { pub name: str, pub mail: str, pub answer: str }
+
+pub struct Occasion {
+    pub bit: Bit
+    pub cal: Cal
+    pub draft: venacava.drafts.Draft
+    pub guests: Vec<Guest>
+    pub status: str
+    pub timeless: bool
+    /// The day that the row begins.
+    pub start: i64
+}
+
+/// When it is, in words.
+priv fn View.span(v: View, b: Bit) -> html.Html {
+    let first = venacava.lang.title(v.lang.long_day(b.first()))
+    if b.day {
+        if b.first() == b.last() { return html"$first" }
+        return html"$first –<br>${v.lang.long_day(b.last())}"
+    }
+    if b.to <= b.from { return html"$first, ${clock(b.from)}" }
+    if b.first() == b.last() { return html"$first<br>${clock(b.from)} – ${clock(b.to)}" }
+    html"$first, ${clock(b.from)} –<br>${v.lang.long_day(venacava.days.down(b.to, DAY))}, ${clock(b.to)}"
+}
+
+priv fn View.nth(v: View, d: venacava.drafts.Draft, start: i64) -> str {
+    let day = v.lang.weekday(venacava.days.weekday(start))
+    if d.repeats == "last" { return v.say("the last $day", "el último $day") }
+    let at = std.num.min(venacava.drafts.nth(venacava.days.date(start)).to_u64(), 5) - 1
+    let en: Vec<str> = ["first", "second", "third", "fourth", "fifth"]
+    let es: Vec<str> = ["primer", "segundo", "tercer", "cuarto", "quinto"]
+    v.say("the ${en[at]} $day", "el ${es[at]} $day")
+}
+
+/// How it repeats, in words. `start` is the first day.
+pub fn View.rhythm(v: View, d: venacava.drafts.Draft, start: i64) -> str {
+    let n = d.interval
+    let on = venacava.days.date(start)
+    let text = match d.repeats {
+        "never" => return ""
+        "day" => if n == 1 { v.say("Every day", "Cada día") } else { v.say("Every $n days", "Cada $n días") }
+        "week" => {
+            let names: Vec<str> = []
+            for w in d.weekdays { names.push(v.lang.weekday(w)) }
+            let every = if n == 1 { v.say("Every week", "Cada semana") } else { v.say("Every $n weeks", "Cada $n semanas") }
+            v.say("$every on ${v.lang.listing(names)}", "$every: ${v.lang.listing(names)}")
+        }
+        "month" | "nth" | "last" => {
+            let every = if n == 1 { v.say("Every month", "Cada mes") } else { v.say("Every $n months", "Cada $n meses") }
+            if d.repeats == "month" { v.say("$every on day ${on.day}", "$every, el día ${on.day}") } else { v.say("$every on ${v.nth(d, start)}", "$every, ${v.nth(d, start)}") }
+        }
+        "year" => {
+            let every = if n == 1 { v.say("Every year", "Cada año") } else { v.say("Every $n years", "Cada $n años") }
+            v.say("$every on ${v.lang.month_name(on.month)} ${on.day}", "$every, el ${on.day} de ${v.lang.month_name(on.month)}")
+        }
+        _ => v.say("At times of its own", "Con un ritmo propio")
+    }
+    match d.ends {
+        "until" => "$text, ${v.say("until", "hasta el")} ${v.lang.short_day(d.until)}"
+        "count" => "$text, ${venacava.lang.count(d.count.to_u64(), v.say("time", "vez"), v.say("times", "veces"))}"
+        _ => text
+    }
+}
+
+pub fn View.reminder(v: View, minutes: i64, day: bool) -> str {
+    if day && minutes < 1440 { return v.say("On the day, at 9:00", "El mismo día, a las 9:00") }
+    if minutes == 0 { return v.say("When it starts", "Cuando empieza") }
+    let n = (if minutes < 60 { minutes } else if minutes < 1440 { minutes / 60 } else { minutes / 1440 }).to_u64()
+    let en = if minutes < 60 { "$n minutes" } else if minutes < 1440 { venacava.lang.count(n, "hour", "hours") } else if n == 7 { "1 week" } else { venacava.lang.count(n, "day", "days") }
+    let es = if minutes < 60 { "$n minutos" } else if minutes < 1440 { venacava.lang.count(n, "hora", "horas") } else if n == 7 { "1 semana" } else { venacava.lang.count(n, "día", "días") }
+    if day { v.say("$en before, at 9:00", "$es antes, a las 9:00") } else { v.say("$en before", "$es antes") }
+}
+
+priv fn View.answer(v: View, code: str) -> str {
+    match code {
+        "ACCEPTED" => v.say("comes", "asistirá")
+        "DECLINED" => v.say("doesn't come", "no asistirá")
+        "TENTATIVE" => v.say("maybe", "quizás")
+        _ => v.say("no answer yet", "sin respuesta")
+    }
+}
+
+priv fn fact(name: str, value: html.Html) -> html.Html { html"<dt>$name</dt><dd>$value</dd>" }
+
+/// The ways to change and to delete an event.
+priv fn View.deeds(v: View, o: Occasion) -> html.Html {
+    let b = o.bit
+    let url = "${part(o.cal.id)}/${part(b.file)}"
+    let hold = html"${v.sealed()}${hidden("cal", o.cal.id)}${hidden("file", b.file)}"
+    let pen = html"${venacava.look.Icon.Edit.html()}${v.say("Edit", "Editar")}"
+    let bin = html"${venacava.look.Icon.Trash.html()}${v.say("Delete", "Borrar")}"
+    if !b.repeats {
+        let edit = html.when(!b.task) { html"<a class='btn' href='/calendar/edit/$url'>$pen</a>" }
+        return html"$edit<form method='post' action='/do/unevent'>$hold<button class='btn danger' name='what' value='all'>$bin</button></form>"
+    }
+    let edit = html.when(!b.task) {
+        html"<details class='menu'><summary class='btn'>$pen</summary><div class='panel'><a class='btn' href='/calendar/edit/$url?at=${b.at}'>${v.say("Only this time", "Solo esta vez")}</a><a class='btn' href='/calendar/edit/$url'>${v.say("All times", "Todas las veces")}</a></div></details>"
+    }
+    html"$edit<details class='menu'><summary class='btn danger'>$bin</summary><div class='panel'><form method='post' action='/do/unevent'>$hold${hidden("at", "${b.at}")}<button class='btn' name='what' value='one'>${v.say("Only this time", "Solo esta vez")}</button><button class='btn danger' name='what' value='all'>${v.say("All times", "Todas las veces")}</button></form></div></details>"
+}
+
+pub fn View.occasion(v: View, o: Occasion, notice: html.Html) -> html.Html {
+    let b = o.bit
+    let d = o.draft
+    let title = v.title_of(b)
+    let rhythm = v.rhythm(d, o.start)
+    let bell = match d.reminder {
+        "none" => ""
+        "kept" => v.say("As it was set up elsewhere", "Como se puso en otro programa")
+        _ => v.reminder(std.num.parse_i64(d.reminder) ?? 0, d.day)
+    }
+    let state = match o.status {
+        "CANCELLED" => v.say("Cancelled", "Cancelado")
+        "TENTATIVE" => v.say("Not certain yet", "Sin confirmar")
+        "COMPLETED" => v.say("Done", "Hecha")
+        "NEEDS-ACTION" => v.say("To be done", "Pendiente")
+        "IN-PROCESS" => v.say("Begun", "Empezada")
+        _ => ""
+    }
+    let facts: Vec<html.Html> = []
+    facts.push(fact(if b.task { v.say("Due", "Para") } else { v.say("When", "Cuándo") }, if o.timeless { html"${v.say("No date", "Sin fecha")}" } else { html"<strong>${v.span(b)}</strong>" }))
+    if !rhythm.is_empty() { facts.push(fact(v.say("Repeats", "Se repite"), html"$rhythm")) }
+    if !d.place.is_empty() { facts.push(fact(v.say("Place", "Lugar"), html"<span class='text-of'>${d.place}</span>")) }
+    if !state.is_empty() { facts.push(fact(v.say("State", "Estado"), html"$state")) }
+    if !bell.is_empty() { facts.push(fact(v.say("Reminder", "Aviso"), html"$bell")) }
+    if !o.guests.is_empty() {
+        let guests = html.each(o.guests) { g => html"<li>${if g.name.is_empty() { g.mail } else { g.name }} <span class='hint'>${v.answer(g.answer)}</span></li>" }
+        facts.push(fact(v.say("People", "Personas"), html"<ul>$guests</ul>"))
+    }
+    if !d.notes.is_empty() { facts.push(fact(v.say("Notes", "Notas"), html"<span class='text-of'>${d.notes}</span>")) }
+    facts.push(fact(v.say("Calendar", "Calendario"), html"<i class='dot c${o.cal.colour}'></i>${o.cal.name}"))
+    let elsewhere = html.when(b.task) { html"<p class='hint'>${v.say("Tasks are changed in the app that they come from.", "Las tareas se cambian en la aplicación de la que vienen.")}</p>" }
+    let back = if o.timeless { "/calendar" } else { "/calendar?day=${venacava.days.text(b.first())}" }
+    v.page(.Calendar, title, "", html"""
+    $notice<nav class="crumbs"><a href="$back">← ${v.say("Calendar", "Calendario")}</a></nav>
+    <div class="title"><h1>$title</h1><div class="deeds">${v.deeds(o)}</div></div>
+    <section class="card pad"><dl class="facts wide">$facts</dl>$elsewhere</section>
+    <p class="hint pad"><a href="/calendar/export/${part(o.cal.id)}/${part(b.file)}">${v.say("Download as .ics", "Descargar en .ics")}</a></p>
+    """)
+}
+
+// The form
+
+pub struct EventForm {
+    pub draft: venacava.drafts.Draft
+    pub cals: Vec<Cal>
+    /// The calendar that is chosen, and the one that it is in now.
+    pub cal: str
+    pub old_cal: str
+    /// Empty for a new event.
+    pub file: str
+    pub etag: str
+    /// Only this one time is changed.
+    pub at: Option<i64>
+    /// The times that the form had at first.
+    pub was_from: i64
+    pub was_to: i64
+    pub problem: Option<str>
+}
+
+priv fn View.repeating(v: View, d: venacava.drafts.Draft) -> html.Html {
+    let choices: Vec<(str, str)> = [
+        ("never", v.say("Never", "Nunca")), ("day", v.say("Every day", "Cada día")), ("week", v.say("Every week", "Cada semana")),
+        ("month", v.say("Every month, on the same date", "Cada mes, el mismo día")), ("nth", v.say("Every month, like the second Tuesday", "Cada mes, como el segundo martes")),
+        ("last", v.say("Every month, like the last Tuesday", "Cada mes, como el último martes")), ("year", v.say("Every year", "Cada año")),
+    ]
+    if d.repeats == "kept" { choices.push(("kept", v.say("As it is now", "Como está ahora"))) }
+    let ends: Vec<(str, str)> = [("never", v.say("Never", "Nunca")), ("until", v.say("On a day", "Un día")), ("count", v.say("After some times", "Tras varias veces"))]
+    let boxes: Vec<html.Html> = []
+    for i in 0..7 {
+        let n = i.to_i64()
+        boxes.push(html"<label><input type='checkbox' name='weekday' value='$n' ${html.flag("checked", d.weekdays.contains(n))}><span>${venacava.lang.title(v.lang.weekday_short(n))}</span></label>")
+    }
+    html"""
+    <details class="repeating" ${html.flag("open", d.repeats != "never")}><summary>${venacava.look.Icon.Again.html()}${v.say("Repeat", "Repetir")}</summary>
+    <div class="stack"><div class="pair"><label class="field">${v.say("Repeats", "Se repite")}${choice("repeats", d.repeats, choices)}</label>
+    <label class="field">${v.say("How often: 1 is each one, 2 is every other one", "Frecuencia: 1 es cada una, 2 es una sí y otra no")}<input type="number" name="interval" min="1" max="999" value="${d.interval}"></label></div>
+    <fieldset class="weekdays"><legend>${v.say("Days, if it is every week", "Días, si es cada semana")}</legend>$boxes</fieldset>
+    <div class="trio"><label class="field">${v.say("Stops", "Se acaba")}${choice("ends", d.ends, ends)}</label>
+    <label class="field if-until">${v.say("Last day", "Último día")}<input type="date" name="until" value="${if d.until == 0 { "" } else { venacava.days.text(d.until) }}"></label>
+    <label class="field if-count">${v.say("Times", "Veces")}<input type="number" name="count" min="1" max="9999" value="${d.count}"></label></div></div></details>
+    """
+}
+
+pub fn View.event_form(v: View, f: EventForm) -> html.Html {
+    let d = f.draft
+    let fresh = f.file.is_empty()
+    let from = venacava.days.down(d.from, DAY)
+    let to = venacava.days.down(d.to, DAY)
+    let title = if fresh { v.say("New event", "Nuevo evento") } else if f.at.is_some() { v.say("Change this time only", "Cambiar solo esta vez") } else { v.say("Change event", "Cambiar evento") }
+    let time = match f.at { .Some(t) => "?at=$t", .None => "" }
+    let back = if fresh { "/calendar?day=${venacava.days.text(from)}" } else { "/calendar/event/${part(f.old_cal)}/${part(f.file)}$time" }
+    // Whoever takes away the mark for whole days finds a time of day to begin with.
+    let from_time = if d.day { "09:00" } else { clock(d.from) }
+    let to_time = if d.day { "10:00" } else { clock(d.to) }
+    let hold: Vec<html.Html> = [v.sealed(), hidden("file", f.file), hidden("old_cal", f.old_cal), hidden("etag", f.etag), hidden("was", "${f.was_from},${f.was_to}")]
+    if f.at is .Some(t) { hold.push(hidden("at", "$t")) }
+    let bells: Vec<(str, str)> = [("none", v.say("None", "Ninguno"))]
+    if d.reminder == "kept" { bells.push(("kept", v.say("As it is now", "Como está ahora"))) }
+    for m in venacava.drafts.MINUTES { bells.push(("$m", v.reminder(m, false))) }
+    let homes: Vec<(str, str)> = []
+    for c in f.cals { homes.push((c.id.clone(), c.name.clone())) }
+    let cals = if f.at.is_some() { hidden("cal", f.cal) } else {
+        html"<label class='field'>${v.say("Calendar", "Calendario")}${choice("cal", f.cal, homes)}</label>"
+    }
+    let first = html.when(!fresh && f.at.is_none() && d.repeats != "never") { html"<p class='hint'>${v.say("This is the first of its times. The others follow it.", "Esta es la primera de sus veces. Las demás la siguen.")}</p>" }
+    let repeating = html.when(f.at.is_none()) { v.repeating(d) }
+    // Browsers leave out one line end right after the tag of a text, so that has to be there.
+    v.page(.Calendar, title, "", html"""
+    ${complaint(f.problem)}<form class="event-form" method="post" action="/do/event">$hold
+    <div class="title"><h1>$title</h1><a class="btn" href="$back">${v.say("Cancel", "Cancelar")}</a><button class="btn main">${v.say("Save", "Guardar")}</button></div>
+    <div class="card pad"><label class="field">${v.say("Title", "Título")}<input name="title" value="${d.title}" maxlength="500" autocomplete="off" ${html.flag("autofocus", fresh)}></label>
+    <label class="check"><input type="checkbox" name="day" value="1" ${html.flag("checked", d.day)}>${v.say("All day", "Todo el día")}</label>$first
+    <div class="pair"><fieldset class="moment"><legend>${v.say("Starts", "Empieza")}</legend><input class="text" type="date" name="from_day" value="${venacava.days.text(from)}" required aria-label="${v.say("First day", "Primer día")}"><input class="text clock" type="time" name="from_time" value="$from_time" aria-label="${v.say("Time that it starts", "Hora de inicio")}"></fieldset>
+    <fieldset class="moment"><legend>${v.say("Ends", "Termina")}</legend><input class="text" type="date" name="to_day" value="${venacava.days.text(to)}" required aria-label="${v.say("Last day", "Último día")}"><input class="text clock" type="time" name="to_time" value="$to_time" aria-label="${v.say("Time that it ends", "Hora de fin")}"></fieldset></div>
+    $repeating
+    <label class="field">${v.say("Place", "Lugar")}<input name="place" value="${d.place}" maxlength="500" autocomplete="off"></label>
+    <div class="pair">$cals<label class="field">${v.say("Reminder on your devices", "Aviso en tus dispositivos")}${choice("reminder", d.reminder, bells)}</label></div>
+    <label class="field">${v.say("Notes", "Notas")}<textarea class="short" name="notes" maxlength="50000">
+    ${d.notes}</textarea></label></div></form>
+    """)
+}
+
+// The calendars
+
+/// What came of a file that was brought in.
+pub fn View.imported(v: View, good: u64, bad: u64) -> html.Html {
+    let text = v.say("${venacava.lang.count(good, "entry", "entries")} imported.", "${venacava.lang.count(good, "entrada importada", "entradas importadas")}.")
+    let rest = if bad == 0 { "" } else { v.say(" $bad could not be read or didn't fit in.", " $bad no se han podido leer o no cabían.") }
+    html"<div class='note' role='status'><span>$text$rest</span></div>"
+}
+
+pub fn View.calendars(v: View, cals: Vec<Cal>, notice: html.Html) -> html.Html {
+    let title = v.say("Calendars", "Calendarios")
+    let several = cals.len() > 1
+    v.page(.Calendar, title, "", html"""
+    $notice<nav class="crumbs"><a href="/calendar">← ${v.say("Calendar", "Calendario")}</a></nav>
+    <div class="title"><h1>$title</h1></div>
+    <div class="stack">${html.each(cals) { c => v.calendar(c, several) }}
+    <section class="card pad"><h2>${v.say("New calendar", "Nuevo calendario")}</h2><form class="stack" method="post" action="/do/calendar">${v.sealed()}
+    <label class="field">${v.say("Name", "Nombre")}<input name="name" maxlength="100" required autocomplete="off"></label>${v.swatches(cals.len() % COLOURS.len())}
+    <button class="btn">${v.say("Create", "Crear")}</button></form></section>
+    <p class="hint pad"><a href="/settings#phones">${v.say("How to have them on your phone and computer", "Cómo tenerlos en tu móvil y tu ordenador")}</a></p></div>
+    """)
+}
+
+priv fn View.swatches(v: View, now: u64) -> html.Html {
+    let all: Vec<html.Html> = []
+    for i in 0..COLOURS.len() {
+        all.push(html"<label class='c$i'><input type='radio' name='colour' value='$i' ${html.flag("checked", i == now)}><span class='skip'>${v.say(COLOURS[i].1, COLOURS[i].2)}</span></label>")
+    }
+    html"<fieldset class='swatches'><legend>${v.say("Colour", "Color")}</legend>$all</fieldset>"
+}
+
+priv fn View.calendar(v: View, c: Cal, several: bool) -> html.Html {
+    let id = part(c.id)
+    let count = venacava.lang.count(c.count, v.say("entry", "entrada"), v.say("entries", "entradas"))
+    let bring = v.say("Import an .ics file", "Importar un archivo .ics")
+    // The last one stays, as events need a place to go to.
+    let remove = html.when(several) {
+        html"<details class='menu'><summary class='btn danger'>${v.say("Delete", "Borrar")}</summary><div class='panel'><form method='post' action='/do/uncalendar'>${v.sealed()}${hidden("id", c.id)}<p>${v.say("“${c.name}” goes to the trash with all that is in it.", "«${c.name}» va a la papelera con todo lo que contiene.")}</p><button class='btn main'>${v.say("Delete calendar", "Borrar calendario")}</button></form></div></details>"
+    }
+    html"""
+    <section class="card pad"><h2><i class="dot c${c.colour}"></i>${c.name} <span class="hint">$count</span></h2>
+    <form class="stack" method="post" action="/do/calendar">${v.sealed()}${hidden("id", c.id)}
+    <label class="field">${v.say("Name", "Nombre")}<input name="name" value="${c.name}" maxlength="100" required autocomplete="off"></label>${v.swatches(c.colour)}
+    <label class="check"><input type="checkbox" name="shown" value="1" ${html.flag("checked", !c.hidden)}>${v.say("Show it on these pages", "Mostrarlo en estas páginas")}</label>
+    <div class="row-of"><button class="btn">${v.say("Save", "Guardar")}</button></div></form>
+    <div class="deeds left"><a class="btn" href="/calendar/export/$id">${venacava.look.Icon.Down.html()}${v.say("Export as .ics", "Exportar en .ics")}</a>
+    <details class="menu"><summary class="btn">$bring</summary><div class="panel"><form method="post" enctype="multipart/form-data" action="/do/import/$id">${v.sealed()}
+    <input class="drop" type="file" name="file" accept=".ics,text/calendar" required aria-label="$bring"><button class="btn main">${v.say("Import", "Importar")}</button></form></div></details>$remove</div></section>
+    """
+}

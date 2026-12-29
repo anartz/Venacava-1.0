@@ -7,6 +7,8 @@ namespace venacava.app
 pub struct App {
     pub store: venacava.store.Store
     pub zone: venacava.zone.Zone
+    /// What that zone is called, such as `Europe/Madrid`.
+    pub zone_name: str
     /// What the first user has to type in, so that nobody else in the network can be first.
     pub code: str
     /// How many small pictures are made at once.
@@ -14,13 +16,25 @@ pub struct App {
     /// How many connections are open.
     pub guests: std.sync.Atomic<u32>
     pub locks: venacava.dav.Locks
+    /// The calendars and contacts of all users.
+    pub shelves: venacava.shelf.Shelves
+    /// What all connections come through. It knows about the certificates.
+    pub door: MitralS.Door
 }
 
-pub fn App.open(data: str, code: str) -> App
-    needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { std.sys.IoError, std.Malformed, std.json.Bad, venacava.files.Trouble } {
+/// `hint` is what the zone may be called.
+pub fn App.open(data: str, code: str, hint: str, door: MitralS.Settings) -> App
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { std.sys.IoError, std.Malformed, std.json.Bad, venacava.files.Trouble, NoHttps } {
+    let zone = venacava.zone.Zone.load()
+    let store = venacava.store.Store.open(data)?
+    errdefer venacava.store.Store.close(move store)
+    let door = MitralS.Door.open(door) catch { e => fail NoHttps { why: e.text() } }
     App {
-        store: venacava.store.Store.open(data)?
-        zone: venacava.zone.Zone.load()
+        store
+        door
+        shelves: venacava.shelf.Shelves.new(zone)
+        zone_name: venacava.moments.name_here(hint, zone)
+        zone
         code: code.clone()
         busy: std.sync.Semaphore.new(2)
         guests: std.sync.Atomic.new(0u32)
@@ -29,10 +43,15 @@ pub fn App.open(data: str, code: str) -> App
 }
 
 pub fn App.close(move a: App) {
-    let App { store, locks, .. } = move a
+    let App { store, locks, shelves, door, .. } = move a
+    MitralS.Door.close(move door)
+    venacava.shelf.Shelves.close(move shelves)
     venacava.store.Store.close(move store)
     venacava.dav.Locks.close(move locks)
 }
+
+/// The certificates can't be made or read.
+pub struct NoHttps { pub why: str }
 
 /// Something that can't be done, and what to tell about it.
 pub struct Stop {
@@ -106,6 +125,10 @@ priv fn cookie_text(r: venacava.wire.Request, name: str, value: str, path: str, 
 pub fn App.serve(a: App, mut c: venacava.wire.Conn, r: venacava.wire.Request) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { venacava.wire.Hangup } {
     if r.path == "/dav" || r.path.starts_with("/dav/") {
         venacava.dav.serve(a, mut c, r)?
+        return
+    }
+    if venacava.caldav.is_for(r) {
+        venacava.caldav.serve(a, mut c, r)?
         return
     }
     a.route(mut c, r) catch {
@@ -200,10 +223,14 @@ priv fn App.route(a: App, mut c: venacava.wire.Conn, r: venacava.wire.Request) n
         home
         token: who.token
     }
+    if venacava.contact_pages.is_for(r) { return venacava.contact_pages.serve(a, here, mut c, r)? }
     if post {
-        if r.path.starts_with("/upload/") { venacava.actions.upload(here, mut c, r)? } else { venacava.actions.act(a, here, mut c, r)? }
+        if r.path.starts_with("/upload/") { venacava.actions.upload(here, mut c, r)? }
+        else if r.path.starts_with(venacava.calendar.IMPORT) { venacava.calendar.import(a, here, mut c, r)? }
+        else { venacava.actions.act(a, here, mut c, r)? }
         return
     }
+    if venacava.calendar.is_for(r) { return venacava.calendar.page(a, here, mut c, r)? }
     match r.path {
         "/" | "/login" | "/setup" => go(mut c, "/files/")?
         "/photos" => photos(here, mut c, r)?
@@ -224,11 +251,18 @@ priv fn App.route(a: App, mut c: venacava.wire.Conn, r: venacava.wire.Request) n
 priv fn App.fixed(a: App, mut c: venacava.wire.Conn, r: venacava.wire.Request) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { venacava.wire.Hangup } {
     let h = venacava.wire.Headers.new()
     h.set("X-Content-Type-Options", "nosniff")
+    if r.path == "/authority.pem" {
+        let pem = a.door.status().authority ?? return false
+        h.set("Cache-Control", "no-cache")
+        h.set("Content-Type", "application/x-x509-ca-cert")
+        c.reply(200, h, pem)?
+        return true
+    }
     h.set("Cache-Control", "public, max-age=31536000, immutable")
     match r.path {
         "/style.css" => {
             h.set("Content-Type", "text/css; charset=utf-8")
-            c.reply(200, h, venacava.look.STYLE)?
+            c.reply(200, h, venacava.look.sheet())?
         }
         "/icon.svg" | "/favicon.ico" => {
             h.set("Content-Type", "image/svg+xml")
@@ -522,6 +556,7 @@ pub fn App.settings(a: App, here: Here, mut c: venacava.wire.Conn, r: venacava.w
         usage: here.home.usage() catch { e => fail of_files(e) }
         origin: origin_of(r)
         secret: secret.clone()
+        https: if a.door.is_plain() { .None } else { .Some(a.door.status()) }
         problem: match problem { .Some(p) => .Some(here.view.lang.say(p.en, p.es)), .None => .None }
     }
     let status = match problem { .Some(p) => p.status, .None => 200 }

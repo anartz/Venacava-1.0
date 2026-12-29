@@ -1,0 +1,67 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 anartz
+namespace venacava.lines
+
+const SHEET: str = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\nSUMMARY;LANGUAGE=en:Lunch\\, then\\nwal\r\n king; home\r\nX-ODD;A=\"x:y;z\",w;B=^'q^':v:w\r\n\titem\r\nATTENDEE:mailto:a@b\r\nBEGIN:VALARM\r\nSUMMARY:inside\r\nEND:VALARM\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
+
+test "a sheet is read with folds, parameters and parts" {
+    let s = Sheet.read(SHEET)?
+    assert s.parts.len() == 3
+    let e = s.inside(0, "VEVENT")[0]
+    assert s.plain(e, "SUMMARY") == "Lunch, then\nwalking; home"
+    let odd = s.lines[s.find(e, "X-ODD") ?? 0].clone()
+    assert odd.value == "v:witem"
+    assert odd.params.len() == 3 && odd.param("A") == "x:y;z" && odd.param("B") == "\"q\""
+    assert s.raw(s.inside(e, "")[0], "SUMMARY") == "inside"
+    assert s.every(e, "ATTENDEE").len() == 1
+}
+
+test "a change leaves everything else as it was" {
+    let s = Sheet.read(SHEET)?
+    let e = s.inside(0, "VEVENT")[0]
+    let none: Vec<u64> = []
+    let same = s.changed(e, [], { _ => false }, none)
+    assert same == s.text
+    let text = std.text.from_utf8(s.changed(e, [Change { name: "SUMMARY", lines: ["SUMMARY:New"] }, Change { name: "LOCATION", lines: ["LOCATION:Here"] }], { i => s.lines[i].name == "ATTENDEE" }, s.inside(e, "VALARM")))?
+    assert text == "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\nSUMMARY:New\r\nX-ODD;A=\"x:y;z\",w;B=^'q^':v:w\r\n\titem\r\nLOCATION:Here\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
+}
+
+test "long lines are folded between letters" {
+    let out = std.bytes.Bytes.new()
+    push(mut out, "SUMMARY:${"ñandú ".repeat(40)}")
+    for l in out.to_str()?.split("\r\n") { assert l.len() <= 75 }
+    let s = Sheet.read("BEGIN:X\r\n${out.to_str()?}END:X\r\n")?
+    assert s.raw(0, "SUMMARY") == "ñandú ".repeat(40)
+}
+
+test "what is broken is refused, and odd lines do no harm" {
+    for bad in ["", "hello", "BEGIN:A\r\n", "BEGIN:A\r\nEND:B\r\n", "SUMMARY:x\r\n", "BEGIN:A\r\nBEGIN:B\r\nEND:A\r\nEND:B\r\n"] {
+        assert (try Sheet.read(bad)).is_err()
+    }
+    let s = Sheet.read("BEGIN:A\nodd line\nN;CELL:1\n;:\nEND:A")?
+    assert s.lines.len() == 3 && s.lines[1].param("TYPE") == "CELL"
+}
+
+test "escapes there and back" {
+    let text = "a,b;c\\d\ne"
+    assert plain(escaped(text)) == text
+    assert pieces("a\\;b;c\\,d;", ';') == ["a;b", "c,d", ""]
+    assert param("CN", "Ana \"A\", B") == ";CN=\"Ana ^'A^', B\""
+}
+
+test "random bytes" (seed: u64) {
+    let marks = "\r\n ;:=\",.\\ABEGIN:END^"
+    let x = seed % 1_000_003 + 7
+    for round in 0..200 {
+        let text = std.bytes.Bytes.new()
+        text.push_str("BEGIN:A\r\n")
+        for _ in 0..round {
+            x = (x * 48_271 + 11) % 2_147_483_647
+            text.push_byte(marks.byte(x % marks.len()))
+        }
+        text.push_str("\r\nEND:A\r\n")
+        let s = Sheet.read(text.view_of()) catch { _ => continue }
+        let none: Vec<u64> = []
+        assert s.changed(0, [], { _ => false }, none) == s.text
+    }
+}

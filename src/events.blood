@@ -1,0 +1,347 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 anartz
+/// What is in a calendar file: when an event takes place, how often, and what it is called.
+///
+/// A file has one event. If it repeats, one part tells the rule, and more parts tell of the
+/// times that are different (`RECURRENCE-ID`).
+namespace venacava.events
+
+/// One time that something takes place.
+pub struct Time {
+    /// From when until when. Whole days are counted as they are here.
+    pub from: i64
+    pub to: i64
+    /// The part of the file that tells about it.
+    pub part: u64
+    /// When it would be if it were like the others. That is its name among them.
+    pub id: venacava.moments.Moment
+    /// The same as a moment.
+    pub at: i64
+}
+
+/// Something that spans from one moment to another.
+pub struct Span {
+    pub start: venacava.moments.Moment
+    pub from: i64
+    /// How long it is: whole days for what is about days, seconds for the rest.
+    pub length: venacava.moments.Length
+}
+
+/// The latest and the earliest moment: whatever has no end or no beginning.
+pub const NEVER: i64 = 253_402_300_800
+pub const ALWAYS: i64 = -62_135_596_800
+
+priv const DAY: i64 = 86_400
+/// How many times of one event are looked at to find its end. After that it counts as endless.
+priv const MOST_COUNTED: u64 = 4000
+/// How many times of one event are passed over on the way to those that are asked for.
+priv const MOST_PASSED: u64 = 100_000
+
+/// Whether that is a kind of part that calendars are about.
+pub fn is_kind(name: str) -> bool { name == "VEVENT" || name == "VTODO" || name == "VJOURNAL" }
+
+/// The parts of a file that tell about its event.
+pub fn parts(s: venacava.lines.Sheet) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for p in s.inside(0, "") { if is_kind(s.parts[p].name) { out.push(p) } }
+    out
+}
+
+/// The part that tells about all times, but for those that have a part of their own. Somebody
+/// who is invited to one time only has no such part.
+pub fn main_part(s: venacava.lines.Sheet) -> Option<u64> {
+    for p in parts(s) { if s.find(p, "RECURRENCE-ID").is_none() { return .Some(p) } }
+    .None
+}
+
+pub fn moment(s: venacava.lines.Sheet, part: u64, name: str) -> Option<venacava.moments.Moment> {
+    let i = s.find(part, name)?
+    venacava.moments.of(s.lines[i])
+}
+
+/// When a part begins and how long it lasts. Tasks may have no time at all.
+pub fn span(mut z: venacava.moments.Zones, s: venacava.lines.Sheet, part: u64) -> Option<Span> needs { std.sys.Fs } {
+    let task = s.parts[part].name == "VTODO"
+    let end = moment(s, part, if task { "DUE" } else { "DTEND" })
+    // A task may tell only until when it has to be done.
+    let start = moment(s, part, "DTSTART") ?? end.clone() ?? return .None
+    let from = z.instant(start, s)
+    let length = venacava.moments.Length { days: if start.kind is .Day && !task { 1 } else { 0 }, seconds: 0 }
+    if end is .Some(m) {
+        if start.kind is .Day && m.kind is .Day {
+            length = venacava.moments.Length { days: std.num.max(m.day() - start.day(), if task { 0 } else { 1 }), seconds: 0 }
+        } else {
+            length = venacava.moments.Length { days: 0, seconds: std.num.max(z.instant(m, s) - from, 0) }
+        }
+    } else if venacava.moments.parse_length(s.raw(part, "DURATION")) is .Some(l) {
+        if l.days >= 0 && l.seconds >= 0 { length = l }
+    }
+    .Some(Span { start, from, length })
+}
+
+/// Where a time ends that begins at `clock`.
+pub fn Span.end(x: Span, mut z: venacava.moments.Zones, s: venacava.lines.Sheet, clock: i64, from: i64) -> i64 needs { std.sys.Fs } {
+    if x.length.days == 0 { return from + x.length.seconds }
+    z.instant(at_clock(x.start, clock + x.length.days * DAY), s) + x.length.seconds
+}
+
+/// The rule of a part, if it has one that can be understood.
+pub fn rule(mut z: venacava.moments.Zones, s: venacava.lines.Sheet, part: u64, start: venacava.moments.Moment) -> Option<venacava.repeats.Rule> needs { std.sys.Fs } {
+    let text = std.text.ascii_upper_str(s.raw(part, "RRULE"))
+    if text.is_empty() { return .None }
+    // The end is told as a moment, and is wanted as what the clock shows there.
+    let end: Option<i64> = .None
+    let at = text.find("UNTIL=") ?? text.len()
+    if at < text.len() {
+        let tail = text[at + 6..].clone()
+        let value = tail.split(";")[0].clone()
+        if venacava.moments.parse(value, "") is .Some(m) {
+            end = .Some(if m.kind is .Utc && !(start.kind is .Day) {
+                z.clock(m.clock, start, s)
+            } else if m.kind is .Day && !(start.kind is .Day) {
+                // Until the end of that day.
+                m.clock + DAY - 1
+            } else {
+                m.clock
+            })
+        }
+    }
+    venacava.repeats.Rule.parse(text, { _ => end })
+}
+
+/// The moments in the lines of one name, such as `EXDATE`, which can have several each.
+pub fn listed(s: venacava.lines.Sheet, part: u64, name: str) -> Vec<venacava.moments.Moment> {
+    let out: Vec<venacava.moments.Moment> = []
+    for i in s.every(part, name) {
+        let zone = s.lines[i].param("TZID")
+        for one in s.lines[i].value.split(",") {
+            // For a span only its beginning counts.
+            if venacava.moments.parse(one.split("/")[0], zone) is .Some(m) { out.push(m) }
+        }
+    }
+    out
+}
+
+/// The times that are left out of a row, or have a part of their own.
+priv struct Gaps {
+    moments: Vec<i64>
+    /// Whole days, for those who write only that.
+    days: Vec<i64>
+}
+
+priv fn Gaps.has(g: Gaps, at: i64, clock: i64) -> bool { g.moments.contains(at) || g.days.contains(venacava.days.down(clock, DAY)) }
+
+priv fn gaps(mut z: venacava.moments.Zones, s: venacava.lines.Sheet, part: u64, start: venacava.moments.Moment) -> Gaps needs { std.sys.Fs } {
+    let g = Gaps { moments: [], days: [] }
+    let all = listed(s, part, "EXDATE")
+    for p in parts(s) {
+        if p != part && moment(s, p, "RECURRENCE-ID") is .Some(m) { all.push(m) }
+    }
+    for m in all {
+        if m.kind is .Day || start.kind is .Day { g.days.push(m.day()) } else { g.moments.push(z.instant(m, s)) }
+    }
+    g
+}
+
+/// The times that the event takes place between two moments, in order, and not more than `most`.
+pub fn times(mut z: venacava.moments.Zones, s: venacava.lines.Sheet, from: i64, to: i64, most: u64) -> Vec<Time> needs { std.sys.Fs } {
+    let out: Vec<Time> = []
+    let whole = main_part(s)
+    for p in parts(s) {
+        let x = span(mut z, s, p) ?? continue
+        if whole != .Some(p) {
+            let end = x.end(mut z, s, x.start.clock, x.from)
+            if !is_in(x.from, end, from, to) { continue }
+            let id = moment(s, p, "RECURRENCE-ID") ?? x.start.clone()
+            let at = z.instant(id, s)
+            out.push(Time { from: x.from, to: end, part: p, id, at })
+            continue
+        }
+        let gone = gaps(mut z, s, p, x.start)
+        let own = rule(mut z, s, p, x.start)
+        // The first one always counts, also if the rule doesn't lead to it.
+        let seen: Vec<i64> = [x.start.clock]
+        if !gone.has(x.from, x.start.clock) {
+            let end = x.end(mut z, s, x.start.clock, x.from)
+            if is_in(x.from, end, from, to) { out.push(Time { from: x.from, to: end, part: p, id: x.start.clone(), at: x.from }) }
+        }
+        for m in listed(s, p, "RDATE") {
+            let at = z.instant(m, s)
+            let clock = z.clock(at, x.start, s)
+            if seen.contains(clock) || seen.len() > MOST_COUNTED { continue }
+            seen.push(clock)
+            let end = x.end(mut z, s, clock, at)
+            if gone.has(at, clock) || !is_in(at, end, from, to) { continue }
+            out.push(Time { from: at, to: end, part: p, id: at_clock(x.start, clock), at })
+        }
+        let r = own ?? continue
+        adjust(mut r, x.start.clock)
+        // Clocks are at most a day ahead or behind.
+        let reach = x.length.days * DAY + x.length.seconds + 2 * DAY
+        let w = r.walk(x.start.clock, from - reach)
+        let before = out.len()
+        for _ in 0..MOST_PASSED {
+            let clock = w.next() ?? break
+            if clock - 2 * DAY > to || out.len() - before >= most { break }
+            if clock < from - reach || seen.contains(clock) { continue }
+            let id = at_clock(x.start, clock)
+            let at = z.instant(id, s)
+            if gone.has(at, clock) { continue }
+            let end = x.end(mut z, s, clock, at)
+            if is_in(at, end, from, to) { out.push(Time { from: at, to: end, part: p, id, at }) }
+        }
+    }
+    out.sort_by { a, b => a.from.cmp(b.from) }
+    out.truncate(most)
+    out
+}
+
+/// If the first time isn't one of the rule, it still is one of those that are counted.
+priv fn adjust(mut r: venacava.repeats.Rule, start: i64) {
+    let n = r.count ?? return
+    let w = r.walk(start, start)
+    if w.next() != .Some(start) { r.count = .Some(n - 1) }
+}
+
+pub fn at_clock(like: venacava.moments.Moment, clock: i64) -> venacava.moments.Moment {
+    venacava.moments.Moment { clock, kind: like.kind, zone: like.zone.clone() }
+}
+
+/// Whether a time is at least partly between two moments (RFC 4791, 9.9).
+pub fn is_in(start: i64, end: i64, from: i64, to: i64) -> bool {
+    if end > start { start < to && end > from } else { start >= from && start < to }
+}
+
+/// Puts a text on one line, with so many bytes at most.
+pub fn brief(text: str, most: u64) -> str {
+    let one = std.text.join(text.split_whitespace(), " ")
+    if one.len() <= most { one } else { one[0..one.floor_char_boundary(most)].clone() }
+}
+
+/// What the list of all events has to know about this one.
+pub fn facts(mut z: venacava.moments.Zones, s: venacava.lines.Sheet) -> venacava.shelf.Facts needs { std.sys.Fs } {
+    let all = parts(s)
+    if all.is_empty() { return venacava.shelf.Facts { kind: "", uid: "", title: "", note: "", more: "", from: ALWAYS, to: NEVER } }
+    let chief = main_part(s) ?? all[0]
+    let out = venacava.shelf.Facts {
+        kind: s.parts[chief].name.clone()
+        uid: s.plain(chief, "UID")
+        title: brief(s.plain(chief, "SUMMARY"), 200)
+        note: brief(s.plain(chief, "LOCATION"), 200)
+        more: ""
+        from: NEVER
+        to: ALWAYS
+    }
+    for p in all {
+        // Another time can have another name.
+        if p != chief {
+            let title = brief(s.plain(p, "SUMMARY"), 100)
+            if title != out.title && !out.more.contains(title) && out.more.len() < 600 { out.more.push("$title ") }
+        }
+        // Without a time it belongs everywhere.
+        let x = span(mut z, s, p) ?? {
+            out.from = ALWAYS
+            out.to = NEVER
+            continue
+        }
+        let last = x.from
+        for m in listed(s, p, "RDATE") {
+            let t = z.instant(m, s)
+            out.from = std.num.min(out.from, t)
+            last = std.num.max(last, t)
+        }
+        if rule(mut z, s, p, x.start) is .Some(r) {
+            if r.until is .Some(end) {
+                last = std.num.max(last, z.instant(at_clock(x.start, end), s) + DAY)
+            } else if r.count.is_some() {
+                let w = r.walk(x.start.clock, x.start.clock)
+                let n: u64 = 0
+                let clock = x.start.clock
+                while w.next() is .Some(t) {
+                    clock = t
+                    n += 1
+                    if n > MOST_COUNTED { break }
+                }
+                last = if n > MOST_COUNTED { NEVER } else { std.num.max(last, z.instant(at_clock(x.start, clock), s)) }
+            } else {
+                last = NEVER
+            }
+        }
+        // Whole days begin at another moment if this computer moves to another time zone.
+        let slack: i64 = if x.start.kind is .Day | .Floating { DAY } else { 0 }
+        out.from = std.num.max(std.num.min(out.from, x.from - slack), ALWAYS)
+        out.to = std.num.min(std.num.max(out.to, last + (x.length.days + 1) * DAY + x.length.seconds + slack), NEVER)
+    }
+    out
+}
+
+/// Why a file can't be kept as one entry of a calendar (RFC 4791, 4.1).
+@derive(Copy, Eq, Show)
+pub enum Fault { NoEvent, SeveralEvents, Message }
+
+pub fn fault(s: venacava.lines.Sheet) -> Option<Fault> {
+    if s.parts[0].name != "VCALENDAR" { return .Some(Fault.NoEvent) }
+    let all = parts(s)
+    if all.is_empty() { return .Some(Fault.NoEvent) }
+    if s.find(0, "METHOD").is_some() { return .Some(Fault.Message) }
+    let uid = s.raw(all[0], "UID")
+    if uid.is_empty() { return .Some(Fault.NoEvent) }
+    for p in all {
+        if s.raw(p, "UID") != uid || s.parts[p].name != s.parts[all[0]].name { return .Some(Fault.SeveralEvents) }
+    }
+    .None
+}
+
+/// Whether an alarm goes off between two moments (RFC 4791, 9.9).
+pub fn rings(mut z: venacava.moments.Zones, s: venacava.lines.Sheet, alarm: u64, from: i64, to: i64) -> bool needs { std.sys.Fs } {
+    let i = s.find(alarm, "TRIGGER") ?? return false
+    if venacava.moments.of(s.lines[i]) is .Some(m) {
+        let t = z.instant(m, s)
+        return t >= from && t < to
+    }
+    let l = venacava.moments.parse_length(s.lines[i].value) ?? return false
+    let ahead = l.days * DAY + l.seconds
+    let by_end = std.text.ascii_upper_str(s.lines[i].param("RELATED")) == "END"
+    // It can go off again a few times.
+    let again = venacava.moments.parse_length(s.raw(alarm, "DURATION")) ?? venacava.moments.Length { days: 0, seconds: 0 }
+    let step = again.days * DAY + again.seconds
+    let more = if step > 0 { std.num.clamp(std.num.parse_i64(s.raw(alarm, "REPEAT").trim()) ?? 0, 0, 100) } else { 0 }
+    for t in times(mut z, s, from - ahead - more * step - 1, to - ahead + 1, 5000) {
+        // Each time has its own alarms, if it has a part of its own.
+        if t.part != s.parts[alarm].within { continue }
+        let at = (if by_end { t.to } else { t.from }) + ahead
+        for n in 0..more + 1 { if at + n * step >= from && at + n * step < to { return true } }
+    }
+    false
+}
+
+priv fn plain_line(name: str, day: bool, at: i64, clock: i64) -> str {
+    if day { "$name;VALUE=DATE:${venacava.moments.clock_text(clock)[0..8]}" } else { "$name:${venacava.moments.clock_text(at)}Z" }
+}
+
+/// The same calendar with each time between two moments as an event of its own, in UTC, for
+/// programs that can't work out repeats (RFC 4791, 9.6.5).
+pub fn expanded(mut z: venacava.moments.Zones, s: venacava.lines.Sheet, from: i64, to: i64) -> str needs { std.sys.Fs } {
+    let out = std.bytes.Bytes.new()
+    for i in 0..s.lines.len() {
+        // The parts come after the lines of the calendar itself.
+        if i > s.parts[0].first && s.lines[i].part != 0 { break }
+        if i < s.parts[0].last { out.push_bytes(s.text.view_range(s.lines[i].from, s.lines[i].to)) }
+    }
+    let repeated = main_part(s) is .Some(p) && (s.find(p, "RRULE").is_some() || s.find(p, "RDATE").is_some())
+    for t in times(mut z, s, from, to, 5000) {
+        let x = span(mut z, s, t.part) ?? continue
+        let day = x.start.kind is .Day
+        let changes: Vec<venacava.lines.Change> = []
+        let first = z.clock(t.from, x.start, s)
+        changes.push(venacava.lines.Change { name: "DTSTART", lines: [plain_line("DTSTART", day, t.from, first)] })
+        let end = if s.parts[t.part].name == "VTODO" { "DUE" } else { "DTEND" }
+        if s.find(t.part, end).is_some() { changes.push(venacava.lines.Change { name: end, lines: [plain_line(end, day, t.to, z.clock(t.to, x.start, s))] }) }
+        if repeated { changes.push(venacava.lines.Change { name: "RECURRENCE-ID", lines: [plain_line("RECURRENCE-ID", day, t.at, t.id.clock)] }) }
+        for name in ["RRULE", "RDATE", "EXDATE", "EXRULE"] { changes.push(venacava.lines.Change { name: name.clone(), lines: [] }) }
+        let whole = venacava.lines.Sheet.read(s.changed(t.part, changes, { _ => false }, []).view_of()) ?? continue
+        out.push_bytes(whole.source(t.part))
+    }
+    out.push_str("END:VCALENDAR\r\n")
+    out.into_str_lossy()
+}

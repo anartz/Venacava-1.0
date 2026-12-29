@@ -1,0 +1,322 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 anartz
+/// What is in a contact file (vCard 3.0 and 4.0, RFC 2426 and 6350): names, phones and the like.
+namespace venacava.people
+
+/// A phone, an address or the like.
+pub struct Way {
+    /// `cell`, `home`, `work`, `fax` or `other`.
+    pub kind: str
+    /// What its owner calls it, if that is something else.
+    pub label: str
+    pub value: str
+    /// The line that it is in.
+    pub line: u64
+}
+
+pub struct Address { pub kind: str, pub label: str, pub street: str, pub city: str, pub state: str, pub code: str, pub country: str, pub line: u64 }
+
+pub struct Person {
+    pub name: str
+    pub given: str
+    pub family: str
+    pub company: str
+    pub job: str
+    pub phones: Vec<Way>
+    pub emails: Vec<Way>
+    pub addresses: Vec<Address>
+    pub sites: Vec<Way>
+    /// `1985-04-12`, or `--04-12` without a year.
+    pub birthday: str
+    pub notes: str
+    pub photo: bool
+}
+
+/// The kinds that a phone can have in the form. The others have only some of them.
+pub const KINDS: Vec<str> = ["cell", "home", "work", "fax", "other"]
+
+/// Why a file can't be kept as a contact.
+@derive(Copy, Eq, Show)
+pub enum Fault { NoContact, SeveralContacts, OldVersion }
+
+pub fn fault(s: venacava.lines.Sheet) -> Option<Fault> {
+    if s.parts[0].name != "VCARD" { return .Some(Fault.NoContact) }
+    if s.tops().len() > 1 { return .Some(Fault.SeveralContacts) }
+    if s.raw(0, "VERSION").trim() == "2.1" { return .Some(Fault.OldVersion) }
+    .None
+}
+
+// Reading
+
+priv fn types(l: venacava.lines.Line) -> Vec<str> {
+    let out: Vec<str> = []
+    for p in l.params {
+        if p.name != "TYPE" { continue }
+        // Quotes keep several in one: `TYPE="cell,voice"`.
+        for one in p.value.split(",") { out.push(std.text.ascii_upper_str(one.trim())) }
+    }
+    out
+}
+
+priv fn kind_of(l: venacava.lines.Line) -> str {
+    let t = types(l)
+    if t.contains("FAX") { "fax" }
+    else if t.contains("CELL") || t.contains("IPHONE") { "cell" }
+    else if t.contains("HOME") { "home" }
+    else if t.contains("WORK") { "work" }
+    else { "other" }
+}
+
+/// The label that Apple's programs keep in a line of its own: `item1.X-ABLabel:Boat`. Their own
+/// ones look like `_$!<HomePage>!$_`.
+priv fn label_of(s: venacava.lines.Sheet, part: u64, l: venacava.lines.Line) -> str {
+    if l.group.is_empty() { return "" }
+    for i in s.every(part, "X-ABLABEL") {
+        if s.lines[i].group == l.group {
+            let label = venacava.lines.plain(s.lines[i].value)
+            return if label.starts_with("_$$!<") && label.ends_with(">!$$_") { label[4..label.len() - 4].clone() } else { label }
+        }
+    }
+    ""
+}
+
+priv fn ways(s: venacava.lines.Sheet, part: u64, name: str) -> Vec<Way> {
+    let out: Vec<Way> = []
+    for i in s.every(part, name) {
+        let l = s.lines[i]
+        let value = venacava.lines.plain(l.value).trim().clone()
+        // Version 4 writes phones as addresses.
+        if name == "TEL" && std.text.ascii_lower_str(value).starts_with("tel:") { value = value[4..].clone() }
+        if value.is_empty() { continue }
+        out.push(Way { kind: kind_of(l), label: label_of(s, part, l), value, line: i })
+    }
+    out
+}
+
+priv fn piece(all: Vec<str>, i: u64) -> str { if i < all.len() { all[i].trim().clone() } else { "" } }
+
+/// `1985-04-12` or `--04-12`, or an empty text.
+priv fn birthday(s: venacava.lines.Sheet, part: u64) -> str {
+    let i = s.find(part, "BDAY") ?? return ""
+    let v = s.lines[i].value.trim().replace("-", "")
+    let short = s.lines[i].value.trim().starts_with("--")
+    if short {
+        if v.len() < 4 { return "" }
+        let n = venacava.days.digits(v, 0, 4) ?? return ""
+        return if n / 100 >= 1 && n / 100 <= 12 && n % 100 >= 1 && n % 100 <= 31 { "--${venacava.days.wide(n / 100, 2)}-${venacava.days.wide(n % 100, 2)}" } else { "" }
+    }
+    if v.len() < 8 || !std.bytes.is_ascii(v) { return "" }
+    let n = venacava.days.parse(v[0..8].clone()) ?? return ""
+    let text = venacava.days.text(n)
+    // That year means that there is none.
+    if s.lines[i].param("X-APPLE-OMIT-YEAR") == text[0..4] { "-${text[4..]}" } else { text }
+}
+
+/// What a person is called, wherever the file says so.
+priv fn name_of(s: venacava.lines.Sheet, part: u64) -> str {
+    let whole = venacava.events.brief(s.plain(part, "FN"), 200)
+    if !whole.is_empty() { return whole }
+    let n = venacava.lines.pieces(s.raw(part, "N"), ';')
+    let parts: Vec<str> = []
+    for i in [3u64, 1, 2, 0, 4] { if !piece(n, i).is_empty() { parts.push(piece(n, i)) } }
+    if !parts.is_empty() { return venacava.events.brief(std.text.join(parts, " "), 200) }
+    for name in ["ORG", "NICKNAME", "EMAIL", "TEL"] {
+        let v = venacava.events.brief(venacava.lines.pieces(s.raw(part, name), ';')[0], 200)
+        if !v.is_empty() { return v }
+    }
+    ""
+}
+
+/// Whether it is a group and not a person. Such files tell who belongs to it.
+pub fn is_group(s: venacava.lines.Sheet, part: u64) -> bool {
+    std.text.ascii_lower_str(s.raw(part, "KIND")) == "group" || std.text.ascii_lower_str(s.raw(part, "X-ADDRESSBOOKSERVER-KIND")) == "group"
+}
+
+pub fn read(s: venacava.lines.Sheet, part: u64) -> Person {
+    let n = venacava.lines.pieces(s.raw(part, "N"), ';')
+    let addresses: Vec<Address> = []
+    for i in s.every(part, "ADR") {
+        let l = s.lines[i]
+        let a = venacava.lines.pieces(l.value, ';')
+        let rows: Vec<str> = []
+        for k in [2u64, 1, 0] { if !piece(a, k).is_empty() { rows.push(piece(a, k)) } }
+        let street = std.text.join(rows, "\n")
+        let out = Address { kind: kind_of(l), label: label_of(s, part, l), street, city: piece(a, 3), state: piece(a, 4), code: piece(a, 5), country: piece(a, 6), line: i }
+        if !(out.street.is_empty() && out.city.is_empty() && out.state.is_empty() && out.code.is_empty() && out.country.is_empty()) { addresses.push(out) }
+    }
+    Person {
+        name: name_of(s, part)
+        given: piece(n, 1)
+        family: piece(n, 0)
+        company: std.text.join(venacava.lines.pieces(s.raw(part, "ORG"), ';').filter { x => !x.trim().is_empty() }, ", ")
+        job: s.plain(part, "TITLE")
+        phones: ways(s, part, "TEL")
+        emails: ways(s, part, "EMAIL")
+        addresses
+        sites: ways(s, part, "URL")
+        birthday: birthday(s, part)
+        notes: s.plain(part, "NOTE")
+        photo: has_photo(s, part)
+    }
+}
+
+/// Only the digits of a phone, and a plus before them.
+pub fn digits(phone: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..phone.len() {
+        let b = phone.byte(i)
+        if std.text.is_ascii_digit(b) || b == '*' || b == '#' || (b == '+' && out.is_empty()) { out.push_byte(b) }
+    }
+    out.into_str_lossy()
+}
+
+/// What the list of all contacts has to know about this one.
+pub fn facts(s: venacava.lines.Sheet) -> venacava.shelf.Facts {
+    let more: Vec<str> = [venacava.events.brief(s.plain(0, "NICKNAME"), 100)]
+    for w in ways(s, 0, "TEL") { more.push(digits(w.value)) }
+    for w in ways(s, 0, "EMAIL") { more.push(w.value.clone()) }
+    let company = venacava.lines.pieces(s.raw(0, "ORG"), ';')[0].clone()
+    venacava.shelf.Facts {
+        kind: if is_group(s, 0) { "group" } else if has_photo(s, 0) { "photo" } else { "person" }
+        uid: s.plain(0, "UID")
+        title: name_of(s, 0)
+        note: venacava.events.brief(company, 200)
+        more: venacava.events.brief(std.text.join(more, " "), 600)
+        from: venacava.events.ALWAYS
+        to: venacava.events.NEVER
+    }
+}
+
+// The picture
+
+priv fn has_photo(s: venacava.lines.Sheet, part: u64) -> bool {
+    let i = s.find(part, "PHOTO") ?? return false
+    let l = s.lines[i]
+    // Pictures that are elsewhere aren't fetched, as that would tell who looks at them.
+    !l.value.is_empty() && (l.value.starts_with("data:") || !l.param("ENCODING").is_empty())
+}
+
+pub fn photo(s: venacava.lines.Sheet, part: u64) -> Option<Vec<u8>> {
+    if !has_photo(s, part) { return .None }
+    let v = s.raw(part, "PHOTO")
+    let at = if v.starts_with("data:") { (v.find(",") ?? return .None) + 1 } else { 0 }
+    let text = v[at..].clone()
+    let clean = text.replace("\\", "").replace(" ", "")
+    (try std.enc.base64_decode_vec(clean, .Standard)).ok()
+}
+
+pub fn photo_line(data: Vec<u8>, version: str) -> str {
+    "${if version == "4.0" { "PHOTO:data:image/jpeg;base64," } else { "PHOTO;ENCODING=b;TYPE=JPEG:" }}${std.enc.base64_str(data, .Standard)}"
+}
+
+// Old files
+
+/// Makes version 3.0 of a contact in version 2.1, which is what Android exports. Others stay as
+/// they are.
+pub fn modern(raw: [u8]) -> Vec<u8> {
+    let whole = std.text.ascii_upper_str(std.text.from_utf8_lossy(raw))
+    if !whole.contains("VERSION:2.1") { return raw.to_vec() }
+    let s = venacava.lines.Sheet.read(joined(raw).view_of()) ?? return raw.to_vec()
+    let out = std.bytes.Bytes.new()
+    for l in s.lines {
+        let value = value_of(l)
+        match l.name {
+            "BEGIN" | "END" => {
+                out.push_str("${l.name}:VCARD\r\n")
+                continue
+            }
+            "VERSION" => {
+                out.push_str("VERSION:3.0\r\n")
+                continue
+            }
+            _ => {}
+        }
+        let kinds: Vec<str> = []
+        let base64 = false
+        for p in l.params {
+            let v = std.text.ascii_upper_str(p.value)
+            if v == "BASE64" || v == "B" { base64 = true }
+            else if p.name == "TYPE" && v != "QUOTED-PRINTABLE" && v != "8BIT" && v != "7BIT" { kinds.push(v) }
+        }
+        let line = if l.group.is_empty() { l.name.clone() } else { "${l.group}.${l.name}" }
+        if base64 { line.push(";ENCODING=b") }
+        if !kinds.is_empty() { line.push(";TYPE=${std.text.join(kinds, ",")}") }
+        line.push(":")
+        if base64 {
+            line.push(value.replace(" ", ""))
+        } else if l.name == "N" || l.name == "ADR" || l.name == "ORG" {
+            line.push(std.text.join(venacava.lines.pieces(value.replace("\n", "\\n"), ';').map { x => venacava.lines.escaped(x) }, ";"))
+        } else {
+            line.push(venacava.lines.escaped(value.replace("\\;", ";").replace("\r", "")))
+        }
+        venacava.lines.push(mut out, line)
+    }
+    out.into_vec()
+}
+
+/// In the old version, a value goes on in the next line if it ends with `=`.
+priv fn joined(raw: [u8]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    let at: u64 = 0
+    let open = false
+    while at < raw.len() {
+        let from = at
+        let end = std.bytes.next_line(raw, mut at)
+        if !open {
+            let head = std.text.ascii_upper_str(std.text.from_utf8_lossy(raw[from..std.num.min(end, from + 200)]))
+            open = head.contains("QUOTED-PRINTABLE")
+        }
+        if open && end > from && raw[end - 1] == '=' {
+            out.push_bytes(raw[from..end - 1])
+            continue
+        }
+        open = false
+        out.push_bytes(raw[from..end])
+        out.push_str("\r\n")
+    }
+    out
+}
+
+priv fn value_of(l: venacava.lines.Line) -> str {
+    let printable = l.params.any { p => std.text.ascii_upper_str(p.value) == "QUOTED-PRINTABLE" }
+    if !printable { return l.value.clone() }
+    let latin = std.text.ascii_upper_str(l.param("CHARSET")).starts_with("ISO-8859") || std.text.ascii_upper_str(l.param("CHARSET")).starts_with("WINDOWS-125")
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < l.value.len() {
+        let b = l.value.byte(i)
+        if b == '=' && i + 2 < l.value.len() + 0 && std.text.is_ascii_hexdigit(l.value.byte(i + 1)) && std.text.is_ascii_hexdigit(l.value.byte(i + 2)) {
+            let n = std.num.parse_u64_radix(l.value[i + 1..i + 3], 16) ?? 63
+            if latin && n >= 128 {
+                out.push_byte((0xC0 | (n >> 6)).to_u8())
+                out.push_byte((0x80 | (n & 63)).to_u8())
+            } else {
+                out.push_byte(n.to_u8())
+            }
+            i += 3
+            continue
+        }
+        out.push_byte(b)
+        i += 1
+    }
+    out.into_str_lossy().replace("\r\n", "\n")
+}
+
+/// Cuts a file with many contacts into single ones, without reading more of them than that.
+pub fn cut(raw: [u8]) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    let at: u64 = 0
+    let begin: Option<u64> = .None
+    while at < raw.len() {
+        let from = at
+        let end = std.bytes.next_line(raw, mut at)
+        if end - from > 14 || end - from < 9 { continue }
+        let line = std.text.ascii_upper_str(std.text.from_utf8_lossy(raw[from..end]).trim())
+        if line.ends_with("BEGIN:VCARD") && begin.is_none() { begin = .Some(from) }
+        if line == "END:VCARD" && begin is .Some(b) {
+            out.push((b, at))
+            begin = .None
+        }
+    }
+    out
+}

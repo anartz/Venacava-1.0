@@ -1,0 +1,885 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 anartz
+/// The pages for contacts: the list, one contact, its form, and contacts from and for other
+/// programs.
+///
+///     /contacts                       everybody, or those that `?q=` finds
+///     /contacts/new                   the form for a new one
+///     /contacts/import                contacts from a file
+///     /contacts/export                all of them as one file
+///     /contacts/at/BOOK/NAME          one contact
+///     /contacts/at/BOOK/NAME/edit     its form
+namespace venacava.contact_pages
+
+/// What these pages need besides the style sheet for all.
+pub const STYLE: str = """
+    .round { border-radius: 50%; font-weight: 600; font-size: 15px; }
+    .letters { display: flex; flex-wrap: wrap; gap: 2px; margin: 0 0 10px; }
+    .letters a { display: grid; place-items: center; min-width: 34px; min-height: 36px; border-radius: 9px; color: var(--soft); text-decoration: none; font-size: 14px; font-weight: 600; }
+    .letters a:hover { background: var(--tint); color: var(--tint-ink); }
+    .list li.letter { min-height: 0; padding: 7px 18px 6px; background: var(--bg); scroll-margin-top: 12px; }
+    .list li.letter:first-child { border-radius: 17px 17px 0 0; }
+    .letter h2 { font-size: 13px; line-height: 1.3; color: var(--soft); }
+    .title.close h1 { flex: 1 1 110px; min-width: 0; overflow-wrap: anywhere; }
+    .person { display: flex; flex-wrap: wrap; align-items: center; gap: 18px; margin: 2px 0 18px; }
+    .person .pic { width: 96px; height: 96px; font-size: 34px; }
+    .person h1 { font-size: 26px; line-height: 1.2; letter-spacing: -.02em; overflow-wrap: anywhere; }
+    .person > div { flex: 1 1 220px; min-width: 0; }
+    .ways .name { white-space: normal; overflow-wrap: anywhere; padding: 8px 0; }
+    .ways .in { overflow: visible; }
+    .lines { white-space: pre-wrap; overflow-wrap: anywhere; }
+    .narrow { max-width: 720px; }
+    .halves { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px; }
+    .way { display: grid; grid-template-columns: 116px minmax(0, 1fr); gap: 8px; }
+    .way select, .days select { min-height: 44px; padding: 0 8px; border: 1px solid var(--line); border-radius: 12px; background: var(--bg); color: var(--ink); min-width: 0; }
+    .days { display: grid; grid-template-columns: 80px minmax(0, 1fr) 110px; gap: 8px; }
+    .again { display: grid; margin-top: -6px; }
+    .again > summary { color: var(--red); font-size: 14px; font-weight: 600; min-height: 40px; display: flex; align-items: center; cursor: pointer; }
+    .again[open] > summary { display: none; }
+    .again .way { margin-bottom: 8px; }
+    .fold > summary { display: flex; align-items: center; min-height: 28px; cursor: pointer; list-style: none; }
+    .fold > summary::-webkit-details-marker { display: none; }
+    .fold > summary::after { content: "+"; margin-left: auto; color: var(--red); font-size: 22px; line-height: 1; }
+    .fold[open] > summary { margin-bottom: 14px; }
+    .fold[open] > summary::after { content: "–"; }
+    .fold > .stack + .stack { margin-top: 18px; padding-top: 18px; border-top: 1px solid var(--line); }
+    textarea.short { min-height: 5.5em; font: inherit; background: var(--bg); border-radius: 12px; padding: 10px 12px; }
+    @media (max-width: 820px) {
+      .way { grid-template-columns: 96px minmax(0, 1fr); }
+      .letters a { min-width: 32px; min-height: 40px; }
+      .acts .btn svg { display: none; }
+    }
+    """
+
+pub fn is_for(r: venacava.wire.Request) -> bool { r.path == "/contacts" || r.path.starts_with("/contacts/") }
+
+/// How many are on one page of the list.
+priv const ROWS: u64 = 500
+/// The most that a form with a picture may take, and a file with contacts.
+priv const MOST_IN_FORM: u64 = 30 * 1024 * 1024
+priv const MOST_IN_FILE: u64 = 64 * 1024 * 1024
+/// How large the picture of a contact is kept, and how large it is in the list.
+priv const SIDE: u32 = 480
+priv const SMALL_SIDE: u32 = 96
+
+/// Where a contact is.
+@derive(Eq)
+priv struct Spot { book: str, name: str }
+
+priv fn encoded(text: str) -> str {
+    let out = ""
+    std.url.encode_component(mut out, text)
+    out
+}
+
+priv fn Spot.url(p: Spot) -> str { "/contacts/at/${encoded(p.book)}/${encoded(p.name)}" }
+
+priv struct Book { id: str, name: str }
+
+/// Somebody in the list.
+priv struct Row {
+    spot: Spot
+    title: str
+    note: str
+    etag: str
+    photo: bool
+    /// The title without accents, to sort by.
+    key: str
+}
+
+priv fn stop(status: u16, en: str, es: str) -> venacava.app.Stop { venacava.app.Stop { status, en: en.clone(), es: es.clone() } }
+
+priv fn of_shelf(t: venacava.shelf.Trouble) -> venacava.app.Stop {
+    match t {
+        .Missing => stop(404, "This contact isn't there. It may have been deleted.", "Este contacto no está. Puede que se haya borrado.")
+        .Unreadable | .NotOne | .Message | .OldVersion | .WrongKind | .BadName => stop(400, "That isn't a contact.", "Eso no es un contacto.")
+        .Exists | .SameUid => stop(409, "This contact is there already.", "Este contacto ya está.")
+        .TooLarge => stop(413, "That is too much for one contact.", "Es demasiado para un contacto.")
+        .TooMany => stop(507, "There is no room for more contacts here.", "Aquí no caben más contactos.")
+        .Full => stop(507, "The disk of the server is full.", "El disco del servidor está lleno.")
+        .Broken => stop(500, "The disk of the server reported an error.", "El disco del servidor ha dado un error.")
+    }
+}
+
+// Which page
+
+pub fn serve(a: venacava.app.App, here: venacava.app.Here, mut c: venacava.wire.Conn, r: venacava.wire.Request)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { venacava.wire.Hangup, venacava.app.Stop } {
+    let post = r.method == "POST"
+    match r.path {
+        "/contacts" | "/contacts/" => if !post { return list(a, here, mut c, r)? }
+        "/contacts/new" => return if post { add(a, here, mut c, r)? } else { blank(a, here, mut c)? }
+        "/contacts/import" => return if post { take_in(a, here, mut c, r)? } else { venacava.app.show(mut c, 200, importer(here.view, .None))? }
+        "/contacts/export" => if !post { return export(a, here, mut c)? }
+        "/contacts/remove" => if post { return remove(a, here, mut c, r)? }
+        _ => {
+            let parts = r.path.split("/")
+            // An empty text before the first stroke, `contacts`, `at`, the book, the name.
+            if parts.len() >= 5 && parts[2] == "at" {
+                let spot = Spot { book: decoded(parts[3])?, name: decoded(parts[4])? }
+                if parts.len() == 5 && !post { return one(a, here, mut c, r, spot)? }
+                if parts.len() == 6 && parts[5] == "edit" { return if post { change(a, here, mut c, r, spot)? } else { edit(a, here, mut c, spot)? } }
+            }
+        }
+    }
+    fail of_shelf(.Missing)
+}
+
+priv fn decoded(part: str) -> str fails { venacava.app.Stop } {
+    let out = ""
+    std.url.decode_component(part, mut out) catch { std.Malformed { .. } => fail of_shelf(.Missing) }
+    out
+}
+
+/// The address books, and all contacts that fit the search. Groups are left out: they only say
+/// who belongs together.
+priv fn gather(a: venacava.app.App, here: venacava.app.Here, query: str) -> (Vec<Book>, Vec<Row>) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { venacava.app.Stop } {
+    let books: Vec<Book> = []
+    let rows: Vec<Row> = []
+    let words = words_of(query)
+    let ids = a.shelves.all(here.home, .Contacts) catch { e => fail of_shelf(e) }
+    for id in ids {
+        let t = a.shelves.take(here.home, .Contacts, id) catch {
+            // Deleted in this moment, by a phone for instance.
+            venacava.shelf.Trouble.Missing => continue,
+            e => fail of_shelf(e),
+        }
+        defer a.shelves.give(move t)
+        if t.shelf.about.hidden ?? false { continue }
+        books.push(Book { id: id.clone(), name: t.shelf.about.name.clone() })
+        for x in t.shelf.items {
+            if x.facts.kind == "group" || !fits(x.facts, words) { continue }
+            rows.push(Row { spot: Spot { book: id.clone(), name: x.name.clone() }, title: x.facts.title.clone(), note: x.facts.note.clone(), etag: x.etag.clone(), photo: x.facts.kind == "photo", key: venacava.sorting.plain(x.facts.title) })
+        }
+    }
+    rows.sort_by { x, y =>
+        let left = is_letter(x.key)
+        // Letters first, and numbers and signs behind them.
+        if left != is_letter(y.key) { return if left { Ordering.Less } else { Ordering.Greater } }
+        venacava.sorting.compare(x.key, y.key)
+    }
+    (books, rows)
+}
+
+/// What a search looks for. A phone number is one word, however it is written.
+priv fn words_of(query: str) -> Vec<str> {
+    let number = venacava.people.digits(query)
+    let only = !number.is_empty()
+    for i in 0..query.len() {
+        let b = query.byte(i)
+        if !std.text.is_ascii_digit(b) && b != ' ' && b != '+' && b != '-' && b != '(' && b != ')' && b != '.' && b != '/' && b != '*' && b != '#' { only = false }
+    }
+    if only { [number] } else { venacava.sorting.plain(query).split_whitespace() }
+}
+
+priv fn fits(f: venacava.shelf.Facts, words: Vec<str>) -> bool {
+    if words.is_empty() { return true }
+    let text = venacava.sorting.plain("${f.title} ${f.note} ${f.more}")
+    words.all { w => text.contains(w) }
+}
+
+priv fn is_letter(key: str) -> bool {
+    for ch in key.chars() { return std.text.is_alphabetic(std.text.Char(ch)) }
+    false
+}
+
+/// The letter that somebody is listed under.
+priv fn letter_of(key: str) -> str {
+    for ch in key.chars() {
+        if !std.text.is_alphabetic(std.text.Char(ch)) { return "#" }
+        let out = ""
+        out.push_scalar(ch)
+        return std.text.upper(out)
+    }
+    "#"
+}
+
+// The list
+
+priv fn list(a: venacava.app.App, here: venacava.app.Here, mut c: venacava.wire.Conn, r: venacava.wire.Request)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { venacava.wire.Hangup, venacava.app.Stop } {
+    let query = r.param("q").trim().clone()
+    let (_, rows) = gather(a, here, query)?
+    let v = here.view
+    let notice = if r.param("added").is_empty() { notice(v, r) } else { tally(v, r) }
+    venacava.app.show(mut c, 200, everybody(v, rows, query, std.num.parse_u64(r.param("page")) ?? 0, notice))?
+}
+
+/// What to tell after something was done, with a way back after deleting.
+priv fn notice(v: venacava.pages.View, r: venacava.wire.Request) -> html.Html { v.notice(r.param("ok"), venacava.form.Fields.parse(r.query).every("undo")) }
+
+priv fn number_in(r: venacava.wire.Request, name: str) -> u64 { std.num.parse_u64(r.param(name)) ?? 0 }
+
+/// What came of an import.
+priv fn tally(v: venacava.pages.View, r: venacava.wire.Request) -> html.Html {
+    let added = number_in(r, "added")
+    let there = number_in(r, "there")
+    let bad = number_in(r, "bad")
+    let parts: Vec<str> = [v.say("${venacava.lang.count(added, "contact", "contacts")} added.", "${venacava.lang.count(added, "contacto añadido", "contactos añadidos")}.")]
+    if there > 0 { parts.push(v.say("$there were there already and stayed as they are.", "$there ya estaban y se han quedado como estaban.")) }
+    if bad > 0 { parts.push(v.say("$bad could not be read.", "$bad no se han podido leer.")) }
+    html"<div class='note' role='status'><span>${std.text.join(parts, " ")}</span></div>"
+}
+
+/// The first letters of the first and the last name.
+priv fn initials(title: str) -> str {
+    let found: Vec<str> = []
+    for word in title.split_whitespace() {
+        for ch in word.chars() {
+            if std.text.is_alphanumeric(std.text.Char(ch)) {
+                let one = ""
+                one.push_scalar(ch)
+                found.push(std.text.upper(one))
+            }
+            break
+        }
+    }
+    if found.is_empty() { return "?" }
+    if found.len() == 1 { found[0].clone() } else { "${found[0]}${found[found.len() - 1]}" }
+}
+
+priv fn face(spot: Spot, title: str, photo: bool, etag: str, small: bool) -> html.Html {
+    if photo {
+        let size = if small { "&small=1" } else { "" }
+        return html"<img class='pic round' src='${spot.url()}?photo=$etag$size' alt='' loading='lazy' width='40' height='40'>"
+    }
+    html"<span class='pic round' aria-hidden='true'>${initials(title)}</span>"
+}
+
+priv fn named(v: venacava.pages.View, title: str) -> str { if title.is_empty() { v.say("No name", "Sin nombre") } else { title.clone() } }
+
+priv fn everybody(v: venacava.pages.View, rows: Vec<Row>, query: str, asked: u64, notice: html.Html) -> html.Html {
+    let title = v.say("Contacts", "Contactos")
+    let tools = html"""
+    <a class="btn" href="/contacts/import">${v.say("Import", "Importar")}</a>
+    <a class="btn main" href="/contacts/new">${venacava.look.Icon.Plus.html()}${v.say("New", "Nuevo")}</a>
+    """
+    let last = if rows.is_empty() { 0 } else { (rows.len() - 1) / ROWS }
+    let page = std.num.min(asked, last)
+    let start = page * ROWS
+    let shown = rows[start..std.num.min(start + ROWS, rows.len())].to_vec()
+    let link = if query.is_empty() { "/contacts?page=" } else { "/contacts?q=${encoded(query)}&page=" }
+    let body = if rows.is_empty() && query.is_empty() {
+        html"<div class='card none'>${venacava.look.Icon.Contact.html()}<strong>${v.say("No contacts yet", "Todavía no hay contactos")}</strong><span>${v.say("Add one with “New”, or bring all of yours in with “Import”.", "Añade uno con «Nuevo» o trae todos los tuyos con «Importar».")}</span></div>"
+    } else if rows.is_empty() {
+        html"<div class='card none'>${venacava.look.Icon.Search.html()}<strong>${v.say("Nobody found", "No hay nadie así")}</strong><span>${v.say("Names, companies, phones and e-mail addresses are searched.", "Se busca en nombres, empresas, teléfonos y correos.")}</span></div>"
+    } else {
+        let parts = html.each(groups(shown)) { g =>
+            html"<li class='letter' id='${anchor(g.0)}'><h2>${g.0}</h2></li>${html.each(g.1) { x => row(v, x) }}"
+        }
+        html"<div class='card'><ul class='list people'>$parts</ul></div>"
+    }
+    let letters = html.when(rows.len() > 30) { index(v, rows, link) }
+    let back = if page > 0 { html"<a class='btn' rel='prev' href='$link${page - 1}'>← ${v.say("Previous", "Anterior")}</a>" } else { html"<span></span>" }
+    let on = html.when(page < last) { html"<a class='btn' rel='next' href='$link${page + 1}'>${v.say("Next", "Siguiente")} →</a>" }
+    let pager = html.when(last > 0) { html"<div class='pager'>$back$on</div>" }
+    let count = html.when(!rows.is_empty()) {
+        let text = venacava.lang.count(rows.len(), v.say("contact", "contacto"), v.say("contacts", "contactos"))
+        html"<p class='hint pad'>$text · <a href='/contacts/export'>${v.say("Save all as a file", "Guardar todos en un archivo")}</a> · <a href='/settings#phones'>${v.say("Have them on your phone", "Tenerlos en el móvil")}</a></p>"
+    }
+    let head = if query.is_empty() { title.clone() } else { v.say("Contacts with “$query”", "Contactos con «$query»") }
+    v.page(.Contacts, head, query, html"$notice<div class='title close'><h1>$head</h1>$tools</div>$letters$body$pager$count")
+}
+
+/// An `id` for a letter. Those with signs of their own would need escapes in an address.
+priv fn anchor(letter: str) -> str { if letter == "#" { "at-0" } else { "at-$letter" } }
+
+/// The rows by their letters.
+priv fn groups(rows: Vec<Row>) -> Vec<(str, Vec<Row>)> {
+    let out: Vec<(str, Vec<Row>)> = []
+    for x in rows {
+        let letter = letter_of(x.key)
+        if out.is_empty() || out[out.len() - 1].0 != letter { out.push((letter, [])) }
+        let at = out.len() - 1
+        out[at].1.push(x.clone())
+    }
+    out
+}
+
+/// All letters, each with the way to it, also if it is on another page.
+priv fn index(v: venacava.pages.View, rows: Vec<Row>, link: str) -> html.Html {
+    let seen: Vec<(str, u64)> = []
+    for i in 0..rows.len() {
+        let letter = letter_of(rows[i].key)
+        if seen.is_empty() || seen[seen.len() - 1].0 != letter { seen.push((letter, i / ROWS)) }
+    }
+    html"<nav class='letters' aria-label='${v.say("Letters", "Letras")}'>${html.each(seen) { x => html"<a href='$link${x.1}#${encoded(anchor(x.0))}'>${x.0}</a>" }}</nav>"
+}
+
+priv fn row(v: venacava.pages.View, x: Row) -> html.Html {
+    let note = html.when(!x.note.is_empty() && x.note != x.title) { html"<span class='in'>${x.note}</span>" }
+    html"<li><a class='open' href='${x.spot.url()}'>${face(x.spot, x.title, x.photo, x.etag, true)}<span class='name'>${named(v, x.title)}$note</span></a></li>"
+}
+
+// One contact
+
+/// Its entry and its file. The shelf is free again afterwards, as sending can take long.
+priv fn open(a: venacava.app.App, here: venacava.app.Here, spot: Spot) -> (venacava.shelf.Item, Vec<u8>) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { venacava.app.Stop } {
+    let t = a.shelves.take(here.home, .Contacts, spot.book) catch { e => fail of_shelf(e) }
+    defer a.shelves.give(move t)
+    let item = t.shelf.find(spot.name) ?? fail of_shelf(.Missing)
+    let data = t.shelf.read(spot.name) catch { e => fail of_shelf(e) }
+    (item, data)
+}
+
+priv fn sheet_of(data: Vec<u8>) -> venacava.lines.Sheet fails { venacava.app.Stop } { venacava.lines.Sheet.read(data.view_of()) catch { _ => fail of_shelf(.Unreadable) } }
+
+priv fn one(a: venacava.app.App, here: venacava.app.Here, mut c: venacava.wire.Conn, r: venacava.wire.Request, spot: Spot)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { venacava.wire.Hangup, venacava.app.Stop } {
+    let (item, data) = open(a, here, spot)?
+    if !r.param("photo").is_empty() { return photo(a, mut c, r, item, data)? }
+    let v = here.view
+    if r.param("download") == "1" {
+        let h = venacava.wire.Headers.new()
+        h.set("Content-Type", "text/vcard; charset=utf-8")
+        h.set("X-Content-Type-Options", "nosniff")
+        h.set("Cache-Control", "private, no-store")
+        h.set("Content-Disposition", venacava.sending.disposition(.Save, "${named(v, item.facts.title).replace("/", "-")}.vcf"))
+        return c.reply(200, h, data.view_of())?
+    }
+    venacava.app.show(mut c, 200, person(v, spot, item, venacava.people.read(sheet_of(data)?, 0), notice(v, r)))?
+}
+
+/// The picture. It is always made anew as a JPEG, so that nothing else can pass for one.
+priv fn photo(a: venacava.app.App, mut c: venacava.wire.Conn, r: venacava.wire.Request, item: venacava.shelf.Item, data: Vec<u8>)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { venacava.wire.Hangup, venacava.app.Stop } {
+    let h = venacava.wire.Headers.new()
+    h.set("X-Content-Type-Options", "nosniff")
+    let small = r.param("small") == "1"
+    let etag = "\"${item.etag}${if small { "-s" } else { "" }}\""
+    h.set("ETag", etag)
+    // The address changes with the contact.
+    h.set("Cache-Control", if r.param("photo") == item.etag { "private, max-age=31536000, immutable" } else { "private, no-cache" })
+    if venacava.sending.has_version(r, etag) { return c.start(304, h, .Some(0))? }
+    let made: Option<Vec<u8>> = .None
+    if venacava.people.photo(sheet_of(data)?, 0) is .Some(raw) {
+        a.busy.acquire(1)
+        defer a.busy.release(1)
+        made = venacava.picture.shrink(raw.view_of(), if small { SMALL_SIDE } else { SIDE })
+    }
+    if made is .Some(jpeg) {
+        h.set("Content-Type", "image/jpeg")
+        return c.reply(200, h, jpeg.view_of())?
+    }
+    h.set("Content-Type", "image/svg+xml")
+    c.reply(200, h, venacava.look.no_picture())?
+}
+
+@derive(Copy, Eq)
+priv enum Sign { Phone, Mail, Web, Home, Cake, Text }
+
+/// Drawings that only these pages have.
+priv fn Sign.html(s: Sign) -> html.Html {
+    let path = match s {
+        .Phone => "<path d='M6.500 4h3l1.500 4-2 1.500a11 11 0 0 0 5.500 5.500l1.500-2 4 1.500v3a2 2 0 0 1-2.200 2A16 16 0 0 1 4.500 6.200 2 2 0 0 1 6.500 4Z'/>"
+        .Mail => "<rect x='3.500' y='5.500' width='17' height='13' rx='2'/><path d='m4 7.500 8 6 8-6'/>"
+        .Web => "<circle cx='12' cy='12' r='8.500'/><path d='M3.500 12h17M12 3.500c5 5.500 5 11.500 0 17M12 3.500c-5 5.500-5 11.500 0 17'/>"
+        .Home => "<path d='M12 21c4.500-4.700 6.500-8 6.500-11a6.500 6.500 0 0 0-13 0c0 3 2 6.300 6.500 11Z'/><circle cx='12' cy='10' r='2.300'/>"
+        .Cake => "<path d='M4.500 20h15M5.500 20v-7a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v7M5.500 15.500c2 1.500 4.300 1.500 6.500 0 2.200 1.500 4.500 1.500 6.500 0M12 11V7.500M12 5.500V4'/>"
+        .Text => "<path d='M5 7h14M5 12h14M5 17h9'/>"
+    }
+    html.Html.raw_trusted("<svg width='24' height='24' viewBox='0 0 24 24' fill='none' stroke='currentColor' aria-hidden='true'>$path</svg>")
+}
+
+priv fn kind_text(v: venacava.pages.View, kind: str) -> str {
+    match kind {
+        "cell" => v.say("Mobile", "Móvil")
+        "home" => v.say("Home", "Casa")
+        "work" => v.say("Work", "Trabajo")
+        "fax" => "Fax"
+        _ => v.say("Other", "Otro")
+    }
+}
+
+/// One line of a contact, to touch if there is somewhere to go.
+priv fn way(sign: Sign, value: str, under: str, url: Option<str>) -> html.Html {
+    let inside = html"<span class='pic words'>${sign.html()}</span><span class='name'><span class='lines'>$value</span><span class='in'>$under</span></span>"
+    if url is .Some(to) { html"<li><a class='open' href='$to'>$inside</a></li>" } else { html"<li><div class='open'>$inside</div></li>" }
+}
+
+priv fn under(v: venacava.pages.View, kind: str, label: str) -> str { if label.is_empty() { kind_text(v, kind) } else { label.clone() } }
+
+/// The address of a website, if it is one. Contacts come from anywhere, and other kinds of
+/// addresses can do things.
+priv fn web(value: str) -> Option<str> {
+    let low = std.text.ascii_lower_str(value)
+    if low.starts_with("https://") || low.starts_with("http://") { return .Some(value.clone()) }
+    if low.contains(":") || low.contains(" ") || !low.contains(".") { return .None }
+    .Some("https://$value")
+}
+
+priv fn person(v: venacava.pages.View, spot: Spot, item: venacava.shelf.Item, p: venacava.people.Person, notice: html.Html) -> html.Html {
+    let name = named(v, p.name)
+    let about: Vec<str> = []
+    for x in [p.job.clone(), p.company.clone()] { if !x.trim().is_empty() && x != p.name { about.push(x.clone()) } }
+    let ways: Vec<html.Html> = []
+    for w in p.phones { ways.push(way(.Phone, w.value, under(v, w.kind, w.label), .Some("tel:${venacava.people.digits(w.value)}"))) }
+    // Whatever stands in an address can't add a text or further receivers.
+    for w in p.emails { ways.push(way(.Mail, w.value, under(v, w.kind, w.label), .Some("mailto:${encoded(w.value).replace("%40", "@")}"))) }
+    for w in p.sites { ways.push(way(.Web, w.value, under(v, w.kind, w.label), web(w.value))) }
+    for x in p.addresses {
+        let rows: Vec<str> = []
+        let town = "${x.code} ${x.city}".trim().clone()
+        if town.is_empty() { town = x.state.clone() } else if !x.state.trim().is_empty() && x.state != x.city { town = "$town, ${x.state}" }
+        for one in [x.street.clone(), town, x.country.clone()] { if !one.trim().is_empty() { rows.push(one.clone()) } }
+        let whole = std.text.join(rows, "\n")
+        ways.push(way(.Home, whole, under(v, x.kind, x.label), .Some("https://www.openstreetmap.org/search?query=${encoded(whole.replace("\n", ", "))}")))
+    }
+    if !p.birthday.is_empty() { ways.push(way(.Cake, birthday_text(v, p.birthday), v.say("Birthday", "Cumpleaños"), .None)) }
+    if !p.notes.trim().is_empty() { ways.push(way(.Text, p.notes.trim().clone(), v.say("Notes", "Notas"), .None)) }
+    let body = if ways.is_empty() {
+        html"<div class='card none'><span>${v.say("There is only a name so far.", "De momento solo está el nombre.")}</span></div>"
+    } else {
+        html"<div class='card'><ul class='list ways'>$ways</ul></div>"
+    }
+    v.page(.Contacts, name, "", html"""
+    $notice<nav class="crumbs" aria-label="${v.say("Contacts", "Contactos")}"><a href="/contacts">← ${v.say("Contacts", "Contactos")}</a></nav>
+    <div class="narrow"><div class="person">${face(spot, p.name, p.photo, item.etag, false)}<div><h1>$name</h1><p class="hint">${std.text.join(about, " · ")}</p></div></div>
+    <div class="row-of title acts"><a class="btn main" href="${spot.url()}/edit">${venacava.look.Icon.Edit.html()}${v.say("Edit", "Editar")}</a>
+    <a class="btn" href="${spot.url()}?download=1">${venacava.look.Icon.Down.html()}${v.say("Download", "Descargar")}</a>
+    <form method="post" action="/contacts/remove">${v.sealed()}${venacava.pages.hidden("book", spot.book)}${venacava.pages.hidden("name", spot.name)}<button class="btn danger">${venacava.look.Icon.Trash.html()}${v.say("Delete", "Borrar")}</button></form></div>
+    $body</div>
+    """)
+}
+
+/// `April 12, 1985`, or without the year.
+priv fn birthday_text(v: venacava.pages.View, day: str) -> str {
+    let short = day.starts_with("--")
+    let from: u64 = if short { 2 } else { 5 }
+    let month = std.num.parse_i64(day[from..from + 2]) ?? 1
+    let n = std.num.parse_i64(day[from + 3..from + 5]) ?? 1
+    let name = v.lang.month_name(month)
+    if short { v.say("$name $n", "$n de $name") } else {
+        let year = std.num.parse_i64(day[0..4]) ?? 0
+        v.say("$name $n, $year", "$n de $name de $year")
+    }
+}
+
+// The form
+
+/// What a form shows, as it was typed.
+priv struct Typed {
+    card: venacava.cards.Card
+    day: str
+    month: str
+    year: str
+}
+
+/// `04` as `4`.
+priv fn bare(digits: str) -> str { "${std.num.parse_u64(digits) ?? 0}" }
+
+priv fn typed(card: venacava.cards.Card) -> Typed {
+    let b = card.birthday.clone()
+    if b.is_empty() { return Typed { card: card.clone(), day: "", month: "", year: "" } }
+    let short = b.starts_with("--")
+    let from: u64 = if short { 2 } else { 5 }
+    Typed { card: card.clone(), day: bare(b[from + 3..from + 5]), month: bare(b[from..from + 2]), year: if short { "" } else { b[0..4].clone() } }
+}
+
+/// `1985-04-12`, `--04-12` or an empty text, or nothing if there is no such day.
+priv fn birthday_of(t: Typed) -> Option<str> {
+    if t.day.is_empty() && t.month.is_empty() && t.year.is_empty() { return .Some("") }
+    let day = std.num.parse_i64(t.day) ?? return .None
+    let month = std.num.parse_i64(t.month) ?? return .None
+    // Without a year, February has 29 days.
+    let year = if t.year.is_empty() { 2000 } else { std.num.parse_i64(t.year) ?? return .None }
+    if year < 1000 || year > 9999 || month < 1 || month > 12 || day < 1 || day > venacava.days.length(year, month) { return .None }
+    let end = "${venacava.days.wide(month, 2)}-${venacava.days.wide(day, 2)}"
+    .Some(if t.year.is_empty() { "--$end" } else { "$year-$end" })
+}
+
+/// The kinds to choose from, and the one that a contact from elsewhere has besides.
+priv fn kinds_of(v: venacava.pages.View, kinds: Vec<str>, now: str) -> Vec<(str, str)> {
+    let all = kinds.map { k => (k.clone(), kind_text(v, k)) }
+    if !kinds.contains(now) { all.push((now.clone(), kind_text(v, now))) }
+    all
+}
+
+/// One phone, or whatever `name` stands for.
+priv fn pair(v: venacava.pages.View, name: str, mode: str, label: str, kinds: Vec<str>, x: venacava.cards.Row) -> html.Html {
+    html"<div class='way'>${venacava.pages.choice("${name}_kind", x.kind, kinds_of(v, kinds, x.kind), "${v.say("Kind", "Tipo")}: $label")}<input class='text' name='$name' value='${x.value}' type='${if mode == "tel" { "tel" } else { "text" }}' inputmode='$mode' maxlength='500' autocomplete='off' autocapitalize='none' spellcheck='false' aria-label='$label'>${venacava.pages.hidden("${name}_was", x.was)}</div>"
+}
+
+/// Those that are there, an empty one, and more of them for whoever opens them. All that without
+/// a script and without going back to the server.
+priv fn pairs(v: venacava.pages.View, name: str, mode: str, label: str, kinds: Vec<str>, rows: Vec<venacava.cards.Row>) -> html.Html {
+    let empty = pair(v, name, mode, label, kinds, venacava.cards.Row { kind: kinds[0].clone(), value: "", was: "" })
+    let more = html.Html.empty()
+    for _ in 0..3 { more = html"<details class='again'><summary>+ ${v.say("One more", "Uno más")}</summary>$empty$more</details>" }
+    html"${html.each(rows) { x => pair(v, name, mode, label, kinds, x) }}$empty$more"
+}
+
+priv fn place(v: venacava.pages.View, p: venacava.cards.Place) -> html.Html {
+    html"""
+    <div class="stack"><label class="field">${v.say("Kind of address", "Tipo de dirección")}${venacava.pages.choice("place_kind", p.kind, kinds_of(v, ["home", "work", "other"], p.kind))}</label>
+    <label class="field">${v.say("Street and number", "Calle y número")}<textarea class="short" name="street" rows="2" maxlength="500">
+    ${p.street}</textarea></label>
+    <div class="halves"><label class="field">${v.say("Postcode", "Código postal")}<input name="code" value="${p.code}" maxlength="40" autocomplete="off"></label>
+    <label class="field">${v.say("Town", "Ciudad")}<input name="city" value="${p.city}" maxlength="200" autocomplete="off"></label>
+    <label class="field">${v.say("Region", "Provincia")}<input name="state" value="${p.state}" maxlength="200" autocomplete="off"></label>
+    <label class="field">${v.say("Country", "País")}<input name="country" value="${p.country}" maxlength="200" autocomplete="off"></label></div>${venacava.pages.hidden("place_was", p.was)}</div>
+    """
+}
+
+priv struct Sheet {
+    typed: Typed
+    /// Where the form goes, and where whoever gives up goes.
+    to: str
+    back: str
+    etag: str
+    /// To choose from, for a new contact.
+    books: Vec<Book>
+    book: str
+    /// The address of the picture that there is.
+    photo: str
+    problem: Option<str>
+}
+
+priv fn form(v: venacava.pages.View, s: Sheet) -> html.Html {
+    let t = s.typed
+    let x = t.card
+    let name = x.name()
+    let title = if s.etag.is_empty() { v.say("New contact", "Contacto nuevo") } else if name.is_empty() { v.say("Edit contact", "Editar contacto") } else { name }
+    let books = html.when(s.books.len() > 1) {
+        html"<label class='field'>${v.say("Address book", "Agenda")}${venacava.pages.choice("book", s.book, s.books.map { b => (b.id.clone(), b.name.clone()) })}</label>"
+    }
+    let months: Vec<(str, str)> = [("", v.say("Month", "Mes"))]
+    for m in 1i64..13 { months.push(("$m", venacava.lang.title(v.lang.month_name(m)))) }
+    let picture = html.when(!s.photo.is_empty()) {
+        html"<div class='row-of'><img class='pic round' src='${s.photo}' alt='${v.say("Current photo", "Foto actual")}' width='40' height='40'><label class='check'><input type='checkbox' name='without_photo' value='1'>${v.say("Remove this photo", "Quitar esta foto")}</label></div>"
+    }
+    let places = x.places.clone()
+    places.push(venacava.cards.Place { kind: "home", street: "", city: "", state: "", code: "", country: "", was: "" })
+    let open = html.flag("open", places.len() > 1)
+    v.page(.Contacts, title, "", html"""
+    ${venacava.pages.complaint(s.problem)}<form class="narrow stack" method="post" action="${s.to}" enctype="multipart/form-data">${v.sealed()}${venacava.pages.hidden("etag", s.etag)}
+    <div class="title close"><h1>$title</h1><a class="btn" href="${s.back}">${v.say("Cancel", "Cancelar")}</a><button class="btn main">${v.say("Save", "Guardar")}</button></div>
+    <section class="card pad">$books<div class="halves"><label class="field">${v.say("First name", "Nombre")}<input name="given" value="${x.given}" maxlength="200" autocomplete="off"></label>
+    <label class="field">${v.say("Last name", "Apellidos")}<input name="family" value="${x.family}" maxlength="200" autocomplete="off"></label>
+    <label class="field">${v.say("Company", "Empresa")}<input name="company" value="${x.company}" maxlength="200" autocomplete="off"></label>
+    <label class="field">${v.say("Job", "Puesto")}<input name="job" value="${x.job}" maxlength="200" autocomplete="off"></label></div></section>
+    <section class="card pad"><h2>${v.say("Phones", "Teléfonos")}</h2>${pairs(v, "phone", "tel", v.say("Phone", "Teléfono"), venacava.people.KINDS, x.phones)}</section>
+    <section class="card pad"><h2>${v.say("E-mail", "Correo")}</h2>${pairs(v, "email", "email", v.say("E-mail address", "Dirección de correo"), ["home", "work", "other"], x.emails)}</section>
+    <section class="card pad"><h2>${v.say("Photo", "Foto")}</h2>$picture<input class="drop" type="file" name="photo" accept="image/jpeg,image/png,image/webp,image/gif" aria-label="${v.say("New photo", "Foto nueva")}"></section>
+    <section class="card pad"><h2>${v.say("Birthday", "Cumpleaños")}</h2><div class="days">
+    <input class="text" name="day" value="${t.day}" inputmode="numeric" maxlength="2" autocomplete="off" placeholder="${v.say("Day", "Día")}" aria-label="${v.say("Day", "Día")}">
+    ${venacava.pages.choice("month", t.month, months, v.say("Month", "Mes"))}
+    <input class="text" name="year" value="${t.year}" inputmode="numeric" maxlength="4" autocomplete="off" placeholder="${v.say("Year", "Año")}" aria-label="${v.say("Year, if you know it", "Año, si lo sabes")}"></div></section>
+    <details class="card pad fold" $open><summary><h2>${v.say("Address", "Dirección")}</h2></summary>${html.each(places) { p => place(v, p) }}</details>
+    <section class="card pad"><h2>${v.say("Website", "Web")}</h2>${pairs(v, "site", "url", v.say("Website", "Web"), ["home", "work", "other"], x.sites)}</section>
+    <section class="card pad"><label class="field">${v.say("Notes", "Notas")}<textarea class="short" name="notes" rows="4" maxlength="100000">
+    ${x.notes}</textarea></label></section>
+    <div class="row-of"><button class="btn main">${v.say("Save", "Guardar")}</button></div></form>
+    """)
+}
+
+/// What a form sent: its fields, and the content of its file.
+priv struct Sent { f: venacava.form.Fields, file: Vec<u8> }
+
+priv fn receive(here: venacava.app.Here, mut c: venacava.wire.Conn, r: venacava.wire.Request, most: u64) -> Sent
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { venacava.wire.Hangup, venacava.app.Stop } {
+    let broken = stop(400, "The form arrived incomplete.", "El formulario ha llegado incompleto.")
+    let reader = venacava.form.Reader.of(r.header_or("Content-Type", "")) ?? {
+        let f = venacava.app.read_form(mut c, r)?
+        sealed(here, f)?
+        return Sent { f, file: [] }
+    }
+    let f = venacava.form.Fields.new()
+    let file: Vec<u8> = []
+    let name = ""
+    let is_file = false
+    let value = std.bytes.Bytes.new()
+    let piece = std.bytes.Bytes.new()
+    let size: u64 = 0
+    while true {
+        match reader.step(mut value) {
+            .Begin { part } => {
+                name = part.name.clone()
+                is_file = part.filename.is_some()
+                value.clear()
+                // The proof stands first, so that nothing large is read without it.
+                if is_file { sealed(here, f)? }
+            }
+            .Data => {}
+            .Finish => if is_file { file = value.view_of().to_vec() } else { f.add(name, venacava.app.text_of(value)) }
+            .End => break
+            .More => {
+                piece.clear()
+                let n = c.read(mut piece)?
+                if n == 0 { fail broken }
+                size += n
+                if size > most { fail stop(413, "That file is too large.", "Ese archivo es demasiado grande.") }
+                reader.feed(piece.view_of())
+            }
+            .Broken => fail broken
+        }
+    }
+    sealed(here, f)?
+    Sent { f, file }
+}
+
+priv fn sealed(here: venacava.app.Here, f: venacava.form.Fields) fails { venacava.app.Stop } {
+    if f.get("seal") != here.view.seal {
+        fail stop(403, "This form is too old. Go back, load the page again and repeat it.", "Este formulario es demasiado antiguo. Vuelve atrás, recarga la página y repítelo.")
+    }
+}
+
+/// The phones or the like that a form sent, without those that were left empty.
+priv fn rows_in(f: venacava.form.Fields, name: str) -> Vec<venacava.cards.Row> {
+    let kinds = f.every("${name}_kind")
+    let values = f.every(name)
+    let before = f.every("${name}_was")
+    let out: Vec<venacava.cards.Row> = []
+    for i in 0..values.len() {
+        if values[i].trim().is_empty() { continue }
+        let kind = if i < kinds.len() && venacava.people.KINDS.contains(kinds[i]) { kinds[i].clone() } else { "other" }
+        out.push(venacava.cards.Row { kind, value: values[i].trim().clone(), was: if i < before.len() { before[i].clone() } else { "" } })
+    }
+    out
+}
+
+priv fn one_in(f: venacava.form.Fields, name: str) -> str { f.get(name).trim().clone() }
+
+/// The field with that name in the address number `i`.
+priv fn part_in(f: venacava.form.Fields, name: str, i: u64) -> str {
+    let all = f.every(name)
+    if i < all.len() { all[i].trim().clone() } else { "" }
+}
+
+/// Browsers send the line ends of Windows.
+priv fn text_in(text: str) -> str { text.replace("\r\n", "\n").trim_end().clone() }
+
+priv fn typed_in(f: venacava.form.Fields) -> Typed {
+    let places: Vec<venacava.cards.Place> = []
+    let streets = f.every("street")
+    for i in 0..streets.len() {
+        let kind = part_in(f, "place_kind", i)
+        let p = venacava.cards.Place {
+            kind: if venacava.people.KINDS.contains(kind) { kind } else { "other" }
+            street: text_in(streets[i]), city: part_in(f, "city", i), state: part_in(f, "state", i), code: part_in(f, "code", i), country: part_in(f, "country", i), was: part_in(f, "place_was", i)
+        }
+        if !p.is_empty() { places.push(p) }
+    }
+    Typed {
+        card: venacava.cards.Card {
+            given: one_in(f, "given"), family: one_in(f, "family"), company: one_in(f, "company"), job: one_in(f, "job")
+            phones: rows_in(f, "phone"), emails: rows_in(f, "email"), sites: rows_in(f, "site"), places
+            birthday: "", notes: text_in(f.get("notes")), photo: .None, without_photo: f.get("without_photo") == "1"
+        }
+        day: one_in(f, "day"), month: one_in(f, "month"), year: one_in(f, "year")
+    }
+}
+
+/// Makes what was typed ready to be kept, or says what is wrong with it.
+priv fn checked(a: venacava.app.App, v: venacava.pages.View, mut t: Typed, file: Vec<u8>) -> Option<str> {
+    if t.card.name().is_empty() { return .Some(v.say("Give the contact a name, or at least a company, a phone or an e-mail address.", "Ponle un nombre al contacto, o al menos una empresa, un teléfono o un correo.")) }
+    t.card.birthday = birthday_of(t) ?? return .Some(v.say("There is no such birthday. It needs a day and a month. The year can stay empty.", "Ese cumpleaños no existe. Hacen falta el día y el mes. El año puede quedar vacío."))
+    if !file.is_empty() {
+        a.busy.acquire(1)
+        defer a.busy.release(1)
+        t.card.photo = .Some(venacava.picture.shrink(file.view_of(), SIDE) ?? return .Some(v.say("That picture can't be read. Use a JPEG, PNG, WebP or GIF, and choose it again.", "Esa imagen no se puede leer. Usa JPEG, PNG, WebP o GIF y vuelve a elegirla.")))
+    }
+    .None
+}
+
+priv fn seconds(v: venacava.pages.View) -> i64 { v.now.ns / 1_000_000_000 }
+
+priv fn blank(a: venacava.app.App, here: venacava.app.Here, mut c: venacava.wire.Conn) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { venacava.wire.Hangup, venacava.app.Stop } {
+    let books = books_of(a, here)?
+    let book = books[0].id.clone()
+    venacava.app.show(mut c, 200, form(here.view, Sheet { typed: typed(venacava.cards.Card.empty()), to: "/contacts/new", back: "/contacts", etag: "", books, book, photo: "", problem: .None }))?
+}
+
+priv fn books_of(a: venacava.app.App, here: venacava.app.Here) -> Vec<Book> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { venacava.app.Stop } {
+    let (books, _) = gather(a, here, "\u{1}")?
+    if books.is_empty() { fail of_shelf(.Missing) }
+    books
+}
+
+priv fn add(a: venacava.app.App, here: venacava.app.Here, mut c: venacava.wire.Conn, r: venacava.wire.Request) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { venacava.wire.Hangup, venacava.app.Stop } {
+    let sent = receive(here, mut c, r, MOST_IN_FORM)?
+    let t = typed_in(sent.f)
+    let books = books_of(a, here)?
+    let asked = sent.f.get("book")
+    let book = if books.any({ b => b.id == asked }) { asked } else { books[0].id.clone() }
+    if checked(a, here.view, mut t, sent.file) is .Some(problem) {
+        return venacava.app.show(mut c, 400, form(here.view, Sheet { typed: t, to: "/contacts/new", back: "/contacts", etag: "", books, book, photo: "", problem: .Some(problem) }))?
+    }
+    let uid = venacava.files.token(16) catch { e => fail venacava.app.of_files(e) }
+    let spot = Spot { book, name: "$uid.vcf" }
+    let data = venacava.cards.fresh(t.card, uid, seconds(here.view)) catch { _ => fail of_shelf(.Unreadable) }
+    store(a, here, spot, data)?
+    venacava.app.go(mut c, "${spot.url()}?ok=saved")?
+}
+
+priv fn store(a: venacava.app.App, here: venacava.app.Here, spot: Spot, data: Vec<u8>) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { venacava.app.Stop } {
+    let t = a.shelves.take(here.home, .Contacts, spot.book) catch { e => fail of_shelf(e) }
+    defer a.shelves.give(move t)
+    let _ = t.shelf.put(spot.name, data.view_of(), true) catch { e => fail of_shelf(e) }
+}
+
+priv fn photo_url(spot: Spot, item: venacava.shelf.Item) -> str { if item.facts.kind == "photo" { "${spot.url()}?photo=${item.etag}&small=1" } else { "" } }
+
+/// The form for a contact that is there.
+priv fn sheet(spot: Spot, t: Typed, etag: str, photo: str, problem: Option<str>) -> Sheet {
+    Sheet { typed: t.clone(), to: "${spot.url()}/edit", back: spot.url(), etag: etag.clone(), books: [], book: "", photo: photo.clone(), problem: problem.clone() }
+}
+
+priv fn edit(a: venacava.app.App, here: venacava.app.Here, mut c: venacava.wire.Conn, spot: Spot) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { venacava.wire.Hangup, venacava.app.Stop } {
+    let (item, data) = open(a, here, spot)?
+    let card = venacava.cards.of(sheet_of(data)?, 0)
+    venacava.app.show(mut c, 200, form(here.view, sheet(spot, typed(card), item.etag, photo_url(spot, item), .None)))?
+}
+
+/// Keeps what a form changed, unless the contact is another one by now. Then the answer is that one.
+priv fn replace(a: venacava.app.App, here: venacava.app.Here, spot: Spot, card: venacava.cards.Card, etag: str) -> Option<venacava.shelf.Item>
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { venacava.app.Stop } {
+    let t = a.shelves.take(here.home, .Contacts, spot.book) catch { e => fail of_shelf(e) }
+    defer a.shelves.give(move t)
+    let item = t.shelf.find(spot.name) ?? fail of_shelf(.Missing)
+    if item.etag != etag { return .Some(item) }
+    let data = t.shelf.read(spot.name) catch { e => fail of_shelf(e) }
+    let new = venacava.cards.changed(sheet_of(data)?, card, seconds(here.view))
+    let _ = t.shelf.put(spot.name, new.view_of(), true) catch { e => fail of_shelf(e) }
+    .None
+}
+
+priv fn change(a: venacava.app.App, here: venacava.app.Here, mut c: venacava.wire.Conn, r: venacava.wire.Request, spot: Spot) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { venacava.wire.Hangup, venacava.app.Stop } {
+    let sent = receive(here, mut c, r, MOST_IN_FORM)?
+    let t = typed_in(sent.f)
+    let etag = sent.f.get("etag")
+    let v = here.view
+    if checked(a, v, mut t, sent.file) is .Some(problem) {
+        let (item, _) = open(a, here, spot)?
+        return venacava.app.show(mut c, 400, form(v, sheet(spot, t, etag, photo_url(spot, item), .Some(problem))))?
+    }
+    if replace(a, here, spot, t.card, etag)? is .Some(item) {
+        // Nothing that was typed is lost: it stays in the page, and saving again puts it in place.
+        let text = v.say("This contact was changed elsewhere in the meantime. Save again to replace it with what is here.", "Mientras tanto, este contacto ha cambiado en otro sitio. Guarda otra vez para sustituirlo por lo que hay aquí.")
+        return venacava.app.show(mut c, 409, form(v, sheet(spot, t, item.etag, photo_url(spot, item), .Some(text))))?
+    }
+    venacava.app.go(mut c, "${spot.url()}?ok=saved")?
+}
+
+// Deleting
+
+priv fn remove(a: venacava.app.App, here: venacava.app.Here, mut c: venacava.wire.Conn, r: venacava.wire.Request) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { venacava.wire.Hangup, venacava.app.Stop } {
+    let f = venacava.app.read_form(mut c, r)?
+    sealed(here, f)?
+    let id = discard(a, here, Spot { book: f.get("book"), name: f.get("name") })?
+    venacava.app.go(mut c, "/contacts?ok=trashed&undo=${encoded(id)}")?
+}
+
+priv fn discard(a: venacava.app.App, here: venacava.app.Here, spot: Spot) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { venacava.app.Stop } {
+    let t = a.shelves.take(here.home, .Contacts, spot.book) catch { e => fail of_shelf(e) }
+    defer a.shelves.give(move t)
+    t.shelf.remove(spot.name) catch { e => fail of_shelf(e) }
+}
+
+// From and for other programs
+
+priv fn importer(v: venacava.pages.View, problem: Option<str>) -> html.Html {
+    let title = v.say("Import contacts", "Importar contactos")
+    v.page(.Contacts, title, "", html"""
+    ${venacava.pages.complaint(problem)}<nav class="crumbs" aria-label="${v.say("Contacts", "Contactos")}"><a href="/contacts">← ${v.say("Contacts", "Contactos")}</a></nav><div class="title"><h1>$title</h1></div>
+    <div class="narrow stack"><form class="card pad" method="post" action="/contacts/import" enctype="multipart/form-data">${v.sealed()}
+    <p>${v.say("Choose a file with contacts. Its name ends in .vcf, and it is also called a vCard.", "Elige un archivo con contactos. Su nombre acaba en .vcf y también se llama vCard.")}</p>
+    <input class="drop" type="file" name="file" accept=".vcf,.vcard,text/vcard,text/x-vcard" required aria-label="${v.say("File with contacts", "Archivo con contactos")}">
+    <div class="row-of"><button class="btn main">${v.say("Import", "Importar")}</button></div>
+    <p class="hint">${v.say("Contacts that are here already stay as they are.", "Los contactos que ya estén aquí se quedan como están.")}</p></form>
+    <section class="card pad"><h2>${v.say("Where to get that file", "Cómo conseguir ese archivo")}</h2>
+    <dl class="facts"><dt>Google</dt><dd>${v.say("contacts.google.com → Export → vCard", "contacts.google.com → Exportar → vCard")}</dd><dt>iCloud</dt><dd>${v.say("icloud.com/contacts → select all → Export vCard", "icloud.com/contacts → seleccionar todos → Exportar vCard")}</dd><dt>Android</dt><dd>${v.say("Contacts app → Settings → Export", "Aplicación Contactos → Ajustes → Exportar")}</dd><dt>Nextcloud</dt><dd>${v.say("Contacts → Settings → Download", "Contactos → Ajustes → Descargar")}</dd></dl></section></div>
+    """)
+}
+
+/// How many were added, were there already, and couldn't be read.
+@derive(Copy)
+priv struct Count { added: u64, there: u64, bad: u64 }
+
+/// Whether there is anything in a contact that somebody could want to keep.
+priv fn says_something(s: venacava.lines.Sheet) -> bool {
+    let names: Vec<str> = ["FN", "N", "ORG", "TEL", "EMAIL", "NOTE", "ADR", "URL"]
+    names.any { x => !s.raw(0, x).trim().is_empty() }
+}
+
+/// Puts all contacts of a file into the first address book. One that is there already stays as
+/// it is, as it may be newer than the file.
+priv fn take_all(a: venacava.app.App, here: venacava.app.Here, data: Vec<u8>) -> Count needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { venacava.app.Stop } {
+    let n = Count { added: 0, there: 0, bad: 0 }
+    let raw: [u8] = data.view_of()
+    let ids = a.shelves.all(here.home, .Contacts) catch { e => fail of_shelf(e) }
+    let t = a.shelves.take(here.home, .Contacts, ids[0]) catch { e => fail of_shelf(e) }
+    defer a.shelves.give(move t)
+    for span in venacava.people.cut(raw) {
+        let card = venacava.people.modern(raw[span.0..span.1])
+        let s = venacava.lines.Sheet.read(card.view_of()) catch {
+            venacava.lines.Unreadable { .. } => {
+                n.bad += 1
+                continue
+            },
+        }
+        if !says_something(s) {
+            n.bad += 1
+            continue
+        }
+        let uid = s.plain(0, "UID").trim().clone()
+        if uid.is_empty() {
+            // Made from what is in it, so that the same file twice doesn't bring everybody twice.
+            uid = venacava.shelf.etag_of(card.view_of())
+            card = s.changed(0, [venacava.lines.Change { name: "UID", lines: ["UID:$uid"] }], { _ => false }, [])
+        }
+        if t.shelf.with_uid(uid).is_some() {
+            n.there += 1
+            continue
+        }
+        let _ = t.shelf.put("${venacava.shelf.etag_of(uid)}.vcf", card.view_of(), false) catch {
+            venacava.shelf.Trouble.Full => fail of_shelf(.Full),
+            venacava.shelf.Trouble.TooMany => fail of_shelf(.TooMany),
+            venacava.shelf.Trouble.Broken => fail of_shelf(.Broken),
+            _ => {
+                n.bad += 1
+                continue
+            },
+        }
+        n.added += 1
+    }
+    n
+}
+
+priv fn take_in(a: venacava.app.App, here: venacava.app.Here, mut c: venacava.wire.Conn, r: venacava.wire.Request) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { venacava.wire.Hangup, venacava.app.Stop } {
+    let sent = receive(here, mut c, r, MOST_IN_FILE)?
+    let n = take_all(a, here, sent.file)?
+    if n.added + n.there + n.bad == 0 {
+        return venacava.app.show(mut c, 400, importer(here.view, .Some(here.view.lang.say("There are no contacts in that file.", "En ese archivo no hay contactos."))))?
+    }
+    venacava.app.go(mut c, "/contacts?added=${n.added}&there=${n.there}&bad=${n.bad}")?
+}
+
+/// Sends all contacts as one file, one after the other. The shelves are free meanwhile.
+priv fn export(a: venacava.app.App, here: venacava.app.Here, mut c: venacava.wire.Conn) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { venacava.wire.Hangup, venacava.app.Stop } {
+    let paths: Vec<str> = []
+    let ids = a.shelves.all(here.home, .Contacts) catch { e => fail of_shelf(e) }
+    for id in ids {
+        let t = a.shelves.take(here.home, .Contacts, id) catch { venacava.shelf.Trouble.Missing => continue, e => fail of_shelf(e) }
+        defer a.shelves.give(move t)
+        for x in t.shelf.items { paths.push(t.shelf.path(x.name)) }
+    }
+    let h = venacava.wire.Headers.new()
+    h.set("Content-Type", "text/vcard; charset=utf-8")
+    h.set("X-Content-Type-Options", "nosniff")
+    h.set("Cache-Control", "private, no-store")
+    h.set("Content-Disposition", venacava.sending.disposition(.Save, here.view.lang.say("contacts.vcf", "contactos.vcf")))
+    c.start(200, h, .None)?
+    let out = std.bytes.Bytes.new()
+    for path in paths {
+        let data = std.sys.Fs.read(path) catch { std.sys.IoError { .. } => continue }
+        out.push_bytes(data.view_of())
+        if !out.view_of().is_empty() && out.view_of()[out.len() - 1] != '\n' { out.push_str("\r\n") }
+        if out.len() >= venacava.wire.PIECE {
+            c.send(out.view_of())?
+            out.clear()
+        }
+    }
+    c.send(out.view_of())?
+    c.done()?
+}

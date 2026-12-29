@@ -1,0 +1,24 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 anartz
+namespace venacava.importing
+
+test "a file with many events becomes one file for each" {
+    let zone = "BEGIN:VTIMEZONE\nTZID:Mars\nBEGIN:STANDARD\nDTSTART:19700101T000000\nTZOFFSETFROM:+0100\nTZOFFSETTO:+0100\nEND:STANDARD\nEND:VTIMEZONE\n"
+    let row = "BEGIN:VEVENT\nUID:a\nDTSTART;TZID=Mars:20260105T090000\nRRULE:FREQ=DAILY\nBEGIN:VALARM\nTRIGGER:PT0S\nEND:VALARM\nEND:VEVENT\n"
+    let other = "BEGIN:VEVENT\nDTSTART:20260105T090000Z\nSUMMARY:Without\n  a name\nEND:VEVENT\n"
+    let own = "BEGIN:VEVENT\nUID:a\nRECURRENCE-ID;TZID=Mars:20260106T090000\nDTSTART;TZID=Mars:20260106T100000\nEND:VEVENT\n"
+    let raw = "BEGIN:VCALENDAR\nMETHOD:PUBLISH\nVERSION:2.0\n$row$other${own}${zone}END:VCALENDAR\nBEGIN:VCALENDAR\nBEGIN:VEVENT\nUID:cut\n"
+    let b = Bundle.read(raw)
+    assert b.len() == 2 && b.bad == 1
+    let first = std.text.from_utf8_lossy(b.file(raw, 0))
+    let inside = "$zone$row$own".replace("\n", "\r\n")
+    assert first == "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//Vena Cava//EN\r\n${inside}END:VCALENDAR\r\n"
+    assert venacava.events.fault(venacava.lines.Sheet.read(first)?).is_none()
+    let second = std.text.from_utf8_lossy(b.file(raw, 1))
+    assert second.contains("BEGIN:VEVENT\r\nUID:") && !second.contains("Mars") && second.contains("Without\r\n  a name")
+    assert venacava.events.fault(venacava.lines.Sheet.read(second)?).is_none()
+    // Brought in once more, it is still the same event.
+    let again = Bundle.read(raw)
+    assert std.text.from_utf8_lossy(again.file(raw, 1)) == second
+    assert Bundle.read("nothing at all").len() == 0
+}

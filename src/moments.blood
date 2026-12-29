@@ -1,0 +1,399 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 anartz
+/// Dates and times as calendars write them, and what they come to in the end: a moment that is
+/// the same all over the world. Moments are seconds since January 1, 1970, in UTC.
+namespace venacava.moments
+
+@derive(Copy, Eq, Show)
+pub enum Kind {
+    /// A whole day, wherever one is.
+    Day
+    /// A time that is the same on every clock, wherever one is.
+    Floating
+    Utc
+    /// A time in a certain time zone.
+    Zoned
+}
+
+@derive(Eq, Show)
+pub struct Moment {
+    /// What the clock on the wall shows, in seconds.
+    pub clock: i64
+    pub kind: Kind
+    /// The name of the time zone, if there is one.
+    pub zone: str
+}
+
+/// Reads `20261229`, `20261229T090000` or `20261229T090000Z`.
+pub fn parse(value: str, zone: str) -> Option<Moment> {
+    let v = value.trim()
+    if v.len() < 8 || !std.bytes.is_ascii(v) { return .None }
+    let day = venacava.days.parse(v[0..8].clone())?
+    if v.len() == 8 { return .Some(Moment { clock: day * venacava.days.DAY, kind: .Day, zone: "" }) }
+    if v.len() < 15 || (v.byte(8) != 'T' && v.byte(8) != 't') { return .None }
+    let h = venacava.days.digits(v, 9, 2)?
+    let m = venacava.days.digits(v, 11, 2)?
+    let s = venacava.days.digits(v, 13, 2)?
+    if h > 23 || m > 59 || s > 60 { return .None }
+    let clock = day * venacava.days.DAY + h * 3600 + m * 60 + std.num.min(s, 59)
+    if v.len() == 16 && (v.byte(15) == 'Z' || v.byte(15) == 'z') { return .Some(Moment { clock, kind: .Utc, zone: "" }) }
+    if v.len() != 15 { return .None }
+    .Some(if zone.is_empty() { Moment { clock, kind: .Floating, zone: "" } } else { Moment { clock, kind: .Zoned, zone: zone.clone() } })
+}
+
+/// Reads the value of a line such as `DTSTART;TZID=Europe/Madrid:20261229T090000`.
+pub fn of(l: venacava.lines.Line) -> Option<Moment> { parse(l.value, l.param("TZID")) }
+
+pub fn clock_text(clock: i64) -> str {
+    let day = venacava.days.down(clock, venacava.days.DAY)
+    let s = clock - day * venacava.days.DAY
+    let d = venacava.days.date(day)
+    "${venacava.days.wide(d.year, 4)}${venacava.days.wide(d.month, 2)}${venacava.days.wide(d.day, 2)}T${venacava.days.wide(s / 3600, 2)}${venacava.days.wide(s / 60 % 60, 2)}${venacava.days.wide(s % 60, 2)}"
+}
+
+pub fn Moment.text(m: Moment) -> str {
+    let whole = clock_text(m.clock)
+    match m.kind {
+        .Day => whole[0..8].clone()
+        .Utc => "${whole}Z"
+        .Floating | .Zoned => whole
+    }
+}
+
+/// A line with this moment, ready to be written: `DTSTART;TZID=Europe/Madrid:20261229T090000`.
+pub fn Moment.line(m: Moment, name: str) -> str {
+    match m.kind {
+        .Day => "$name;VALUE=DATE:${m.text()}"
+        .Zoned => "$name${venacava.lines.param("TZID", m.zone)}:${m.text()}"
+        .Utc | .Floating => "$name:${m.text()}"
+    }
+}
+
+/// The day that it is on, there.
+pub fn Moment.day(m: Moment) -> i64 { venacava.days.down(m.clock, venacava.days.DAY) }
+
+// Lengths
+
+/// A length of time. Days are kept apart, as not all of them have 24 hours.
+@derive(Copy, Eq, Show)
+pub struct Length { pub days: i64, pub seconds: i64 }
+
+/// Reads `P1D`, `PT1H30M`, `-PT15M` or `P2W`.
+pub fn parse_length(value: str) -> Option<Length> {
+    let v = std.text.ascii_upper_str(value.trim())
+    let i: u64 = 0
+    let below = v.starts_with("-")
+    if below || v.starts_with("+") { i = 1 }
+    if i >= v.len() || v.byte(i) != 'P' { return .None }
+    i += 1
+    let out = Length { days: 0, seconds: 0 }
+    let in_day = false
+    let some = false
+    while i < v.len() {
+        if v.byte(i) == 'T' {
+            in_day = true
+            i += 1
+            continue
+        }
+        let from = i
+        while i < v.len() && std.text.is_ascii_digit(v.byte(i)) { i += 1 }
+        if i == from || i - from > 9 || i == v.len() { return .None }
+        let n = venacava.days.digits(v, from, i - from)?
+        match v.byte(i) {
+            'W' if !in_day => out.days += n * 7
+            'D' if !in_day => out.days += n
+            'H' if in_day => out.seconds += n * 3600
+            'M' if in_day => out.seconds += n * 60
+            'S' if in_day => out.seconds += n
+            _ => return .None
+        }
+        some = true
+        i += 1
+    }
+    if !some { return .None }
+    .Some(if below { Length { days: 0 - out.days, seconds: 0 - out.seconds } } else { out })
+}
+
+// Time zones
+
+@derive(Copy)
+priv struct Change { at: i64, offset: i64 }
+
+/// How far the clocks of a place are ahead.
+priv enum Rules {
+    Here
+    Utc
+    System(time.TimeZone)
+    /// As the calendar itself tells it: the offset at first, and all changes.
+    Listed { first: i64, changes: Vec<Change> }
+}
+
+/// The time zones that are needed for one request. Each is looked up once.
+pub struct Zones {
+    priv here: venacava.zone.Zone
+    priv known: Vec<(str, Rules)>
+}
+
+pub fn Zones.new(here: venacava.zone.Zone) -> Zones { Zones { here: here.clone(), known: [] } }
+
+/// The last moment that fits when it is counted in billionths of a second.
+priv const FAR: i64 = 9_000_000_000
+
+priv fn here_offset(z: venacava.zone.Zone, t: i64) -> i64 {
+    z.offset(std.time.Timestamp { ns: std.num.clamp(t, 0 - FAR, FAR) * 1_000_000_000 })
+}
+
+priv fn Rules.offset(r: Rules, here: venacava.zone.Zone, t: i64) -> i64 {
+    match r {
+        .Here => here_offset(here, t)
+        .Utc => 0
+        .System(z) => z.offset_at(t).offset_secs.to_i64()
+        .Listed { first, changes } => {
+            let i = changes.len()
+            while i > 0 {
+                i -= 1
+                if changes[i].at <= t { return changes[i].offset }
+            }
+            first
+        }
+    }
+}
+
+/// The moment at which the clock shows `clock`. Where it does so twice, the first time counts.
+/// A time that is left out goes by the clock as it was before (RFC 5545, 3.3.5).
+priv fn Rules.instant(r: Rules, here: venacava.zone.Zone, clock: i64) -> i64 {
+    let before = r.offset(here, clock - venacava.days.DAY)
+    let after = r.offset(here, clock + venacava.days.DAY)
+    if before == after || r.offset(here, clock - before) == before { return clock - before }
+    if r.offset(here, clock - after) == after { return clock - after }
+    clock - before
+}
+
+/// Looks up the rules for a name, in the system or in the calendar itself.
+priv fn Zones.find(mut z: Zones, name: str, s: venacava.lines.Sheet) -> u64 needs { std.sys.Fs } {
+    for i in 0..z.known.len() { if z.known[i].0 == name { return i } }
+    // Two calendars can mean different things by a name of their own.
+    let own = own_name(name, s)
+    for i in 0..z.known.len() { if z.known[i].0 == own { return i } }
+    let rules = look_up(name, s)
+    if z.known.len() >= 100 { z.known.clear() }
+    z.known.push((if rules is .System(_) | .Utc { name.clone() } else { own }, rules))
+    z.known.len() - 1
+}
+
+priv fn own_name(name: str, s: venacava.lines.Sheet) -> str {
+    for p in s.inside(0, "VTIMEZONE") {
+        if s.plain(p, "TZID") == name {
+            let hash = std.hash.blake3(s.source(p))
+            return "$name\n${std.enc.hex_str(hash)}"
+        }
+    }
+    "$name\n"
+}
+
+priv fn look_up(name: str, s: venacava.lines.Sheet) -> Rules needs { std.sys.Fs } {
+    if name == "UTC" || name == "GMT" || name == "Etc/UTC" || name == "Z" { return .Utc }
+    if system(name) is .Some(z) { return .System(z) }
+    for p in s.inside(0, "VTIMEZONE") {
+        if s.plain(p, "TZID") != name { continue }
+        if system(s.plain(p, "X-LIC-LOCATION")) is .Some(z) { return .System(z) }
+        if listed(s, p) is .Some(r) { return r }
+    }
+    .Here
+}
+
+/// Some programs put a path of their own before the name: `/example.org/2026/Europe/Madrid`.
+priv fn system(name: str) -> Option<time.TimeZone> needs { std.sys.Fs } {
+    let parts: Vec<str> = []
+    for p in name.split("/") { if !p.is_empty() { parts.push(p.clone()) } }
+    let tries: Vec<str> = [name.clone()]
+    if name.starts_with("/") {
+        for n in [3u64, 2] {
+            if parts.len() >= n { tries.push(std.text.join(parts[parts.len() - n..].to_vec(), "/")) }
+        }
+    }
+    for t in tries {
+        if !time.is_valid_zone_name(t) { continue }
+        if (try time.load_system(t)).ok() is .Some(z) { return .Some(z) }
+    }
+    .None
+}
+
+/// `+0130` in seconds.
+priv fn offset_of(text: str) -> Option<i64> {
+    let t = text.trim()
+    if t.len() != 5 && t.len() != 7 { return .None }
+    let s = venacava.days.digits(t, 1, 2)? * 3600 + venacava.days.digits(t, 3, 2)? * 60 + (if t.len() == 7 { venacava.days.digits(t, 5, 2)? } else { 0 })
+    if t.byte(0) == '-' { .Some(0 - s) } else if t.byte(0) == '+' { .Some(s) } else { .None }
+}
+
+/// Reads a `VTIMEZONE`: from when on which offset holds, until the year 2100.
+priv fn listed(s: venacava.lines.Sheet, part: u64) -> Option<Rules> {
+    let end = venacava.days.number(2100, 1, 1) * venacava.days.DAY
+    let changes: Vec<Change> = []
+    // What held before the earliest of them.
+    let first: Option<(i64, i64)> = .None
+    for p in s.inside(part, "") {
+        let name = s.parts[p].name.clone()
+        if name != "STANDARD" && name != "DAYLIGHT" { continue }
+        let before = offset_of(s.raw(p, "TZOFFSETFROM"))?
+        let offset = offset_of(s.raw(p, "TZOFFSETTO"))?
+        let start = parse(s.raw(p, "DTSTART"), "")?.clock
+        changes.push(Change { at: start - before, offset })
+        let earlier = match first { .Some(f) => start - before < f.0, .None => true }
+        if earlier { first = .Some((start - before, before)) }
+        for i in s.every(p, "RDATE") {
+            for one in s.lines[i].value.split(",") {
+                if parse(one, "") is .Some(m) && changes.len() < 2000 { changes.push(Change { at: m.clock - before, offset }) }
+            }
+        }
+        let rule = venacava.repeats.Rule.parse(s.raw(p, "RRULE"), { u =>
+            let m = parse(u, "")?
+            .Some(if m.kind is .Utc { m.clock + before } else { m.clock })
+        })
+        if rule is .Some(r) {
+            let w = r.walk(start, 0)
+            for _ in 0..400 {
+                let t = w.next() ?? break
+                if t > end { break }
+                changes.push(Change { at: t - before, offset })
+            }
+        }
+    }
+    changes.sort_by { a, b => a.at.cmp(b.at) }
+    match first {
+        .Some(f) => .Some(Rules.Listed { first: f.1, changes })
+        .None => .None
+    }
+}
+
+/// The moment that something in a calendar comes to.
+pub fn Zones.instant(mut z: Zones, m: Moment, s: venacava.lines.Sheet) -> i64 needs { std.sys.Fs } {
+    match m.kind {
+        .Utc => m.clock
+        .Day | .Floating => Rules.instant(.Here, z.here, m.clock)
+        .Zoned => {
+            let i = z.find(m.zone, s)
+            z.known[i].1.instant(z.here, m.clock)
+        }
+    }
+}
+
+/// What the clock shows at a moment, in the time zone of `like`.
+pub fn Zones.clock(mut z: Zones, t: i64, like: Moment, s: venacava.lines.Sheet) -> i64 needs { std.sys.Fs } {
+    match like.kind {
+        .Utc => t
+        .Day | .Floating => t + here_offset(z.here, t)
+        .Zoned => {
+            let i = z.find(like.zone, s)
+            t + z.known[i].1.offset(z.here, t)
+        }
+    }
+}
+
+/// What the clock shows here.
+pub fn Zones.clock_here(z: Zones, t: i64) -> i64 { t + here_offset(z.here, t) }
+
+/// The moment at which the clock here shows `clock`.
+pub fn Zones.instant_here(z: Zones, clock: i64) -> i64 { Rules.instant(.Here, z.here, clock) }
+
+// Telling others about the own time zone
+
+/// The name of the time zone that this computer is set to, such as `Europe/Madrid`. `hint` is
+/// what the environment says. A name whose clocks are different from ours isn't the right one.
+pub fn name_here(hint: str, here: venacava.zone.Zone) -> str needs { std.sys.Fs } {
+    let tries: Vec<str> = [if hint.starts_with(":") { hint[1..].clone() } else { hint.clone() }]
+    if hint.is_empty() {
+        let link = std.sys.Fs.read_link("/etc/localtime") ?? ""
+        let at = link.find("zoneinfo/") ?? link.len()
+        if at < link.len() { tries.push(link[at + 9..].clone()) }
+        tries.push((std.sys.Fs.read_text("/etc/timezone") ?? "").trim().clone())
+    }
+    for t in tries {
+        let name = if t.starts_with("posix/") { t[6..].clone() } else { t.clone() }
+        let z = system(name) ?? continue
+        let same = true
+        for i in 0..60 {
+            let at = 1_700_000_000 + i.to_i64() * 40 * venacava.days.DAY
+            if z.offset_at(at).offset_secs.to_i64() != here_offset(here, at) { same = false }
+        }
+        if same { return name }
+    }
+    ""
+}
+
+priv fn offset_text(offset: i64) -> str {
+    let n = if offset < 0 { 0 - offset } else { offset }
+    "${if offset < 0 { "-" } else { "+" }}${venacava.days.wide(n / 3600, 2)}${venacava.days.wide(n / 60 % 60, 2)}"
+}
+
+/// The changes of the clocks here in one year.
+priv fn changes_in(here: venacava.zone.Zone, year: i64) -> Vec<Change> {
+    let out: Vec<Change> = []
+    let at = venacava.days.number(year, 1, 1) * venacava.days.DAY - here_offset(here, venacava.days.number(year, 1, 1) * venacava.days.DAY)
+    let last = here_offset(here, at)
+    for _ in 0..53 {
+        let next = at + 7 * venacava.days.DAY
+        let offset = here_offset(here, next)
+        if offset != last {
+            let low = at
+            let high = next
+            while high - low > 60 {
+                let middle = (low + high) / 120 * 60
+                if here_offset(here, middle) == last { low = middle } else { high = middle }
+            }
+            if venacava.days.date(venacava.days.down(high + last, venacava.days.DAY)).year == year { out.push(Change { at: high, offset }) }
+        }
+        last = offset
+        at = next
+    }
+    out
+}
+
+/// A change as a rule for every year, such as the last Sunday in March at two.
+priv fn yearly(clock: i64) -> str {
+    let day = venacava.days.down(clock, venacava.days.DAY)
+    let d = venacava.days.date(day)
+    let nth = if d.day + 7 > venacava.days.length(d.year, d.month) { -1 } else { (d.day - 1) / 7 + 1 }
+    "FREQ=YEARLY;BYMONTH=${d.month};BYDAY=$nth${venacava.repeats.DAY_NAMES[venacava.days.weekday(day).to_u64()]}"
+}
+
+/// A `VTIMEZONE` for the time zone here, from `year` on, for programs that don't know its name.
+pub fn zone_lines(name: str, here: venacava.zone.Zone, year: i64) -> Vec<str> {
+    let out: Vec<str> = ["BEGIN:VTIMEZONE", "TZID:$name"]
+    let start = std.num.clamp(year, 1980, 2030)
+    let changes = changes_in(here, start)
+    if changes.is_empty() {
+        let offset = offset_text(here_offset(here, venacava.days.number(start, 1, 1) * venacava.days.DAY))
+        for l in ["BEGIN:STANDARD", "DTSTART:19700101T000000", "TZOFFSETFROM:$offset", "TZOFFSETTO:$offset", "END:STANDARD", "END:VTIMEZONE"] { out.push(l.clone()) }
+        return out
+    }
+    // Whether they come on the same day each year.
+    let steady = true
+    let rules: Vec<str> = []
+    for c in changes { rules.push(yearly(c.at + here_offset(here, c.at - 60))) }
+    for y in start + 1..start + 7 {
+        let others = changes_in(here, y)
+        if others.len() != changes.len() { steady = false }
+        for i in 0..std.num.min(others.len(), rules.len()) {
+            if yearly(others[i].at + here_offset(here, others[i].at - 60)) != rules[i] { steady = false }
+        }
+    }
+    let all = if steady { changes } else {
+        let many: Vec<Change> = []
+        for y in start - 1..start + 10 { for c in changes_in(here, y) { many.push(c) } }
+        many
+    }
+    for i in 0..all.len() {
+        let before = here_offset(here, all[i].at - 60)
+        let kind = if all[i].offset > before { "DAYLIGHT" } else { "STANDARD" }
+        out.push("BEGIN:$kind")
+        out.push("DTSTART:${clock_text(all[i].at + before)}")
+        if steady { out.push("RRULE:${rules[i]}") }
+        out.push("TZOFFSETFROM:${offset_text(before)}")
+        out.push("TZOFFSETTO:${offset_text(all[i].offset)}")
+        out.push("END:$kind")
+    }
+    out.push("END:VTIMEZONE")
+    out
+}

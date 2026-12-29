@@ -1,0 +1,675 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 anartz
+/// Where calendars and contacts are kept. Each event and each contact is a file of its own, just
+/// as it was sent, so that they can be read and copied without this program.
+///
+///     data/users/ana/calendars/ID/items/...    one file for each event
+///     data/users/ana/calendars/ID/about.json   the name and the colour
+///     data/users/ana/calendars/ID/log          what is in the files, in short, and what changed when
+///     data/users/ana/contacts/ID/...           the same for contacts
+///
+/// The log can be deleted at any time. It is made again from the files.
+namespace venacava.shelf
+
+@derive(Copy, Eq, Show)
+pub enum Sort { Calendars, Contacts }
+
+pub fn Sort.folder(k: Sort) -> str { match k { .Calendars => "calendars", .Contacts => "contacts" } }
+
+pub fn sort_of(folder: str) -> Option<Sort> {
+    match folder {
+        "calendars" => .Some(Sort.Calendars)
+        "contacts" => .Some(Sort.Contacts)
+        _ => .None
+    }
+}
+
+/// What is worth to know about a file without opening it.
+pub struct Facts {
+    /// `VEVENT`, `VTODO` or `VJOURNAL`. Of contacts it is `person`, `photo` for a person with a
+    /// picture, or `group`.
+    pub kind: str
+    pub uid: str
+    pub title: str
+    /// What is shown beside it: the place, or the company.
+    pub note: str
+    /// What else a search should find.
+    pub more: str
+    /// All times of an event are between these two moments.
+    pub from: i64
+    pub to: i64
+}
+
+pub struct Item {
+    pub name: str
+    pub etag: str
+    pub size: u64
+    /// When the file was changed, as the disk says.
+    pub stamp: i64
+    /// Which change of the shelf this was.
+    pub number: u64
+    pub facts: Facts
+}
+
+/// Something that was there once.
+pub struct Gone { pub name: str, pub number: u64 }
+
+/// Something that a program wants to keep there, and that means nothing here.
+@derive(std.Json)
+pub struct Extra { pub space: str, pub name: str, pub text: str }
+
+@derive(std.Json)
+pub struct About {
+    pub name: str
+    pub colour: str
+    pub order: i64
+    /// Which kinds of entries belong here. Empty for contacts.
+    pub parts: Vec<str>
+    pub more: Vec<Extra>
+    /// The pages leave it out. Programs still see it.
+    pub hidden: Option<bool>
+}
+
+/// One calendar or one address book.
+pub struct Shelf {
+    pub id: str
+    pub sort: Sort
+    pub about: About
+    /// In no particular order.
+    pub items: Vec<Item>
+    pub gone: Vec<Gone>
+    /// The number of the latest change.
+    pub number: u64
+    /// What was deleted at this number or before isn't known any more.
+    pub floor: u64
+    /// Another one each time that the counting begins anew.
+    pub epoch: str
+    priv places: std.BTreeMap<str, u64>
+    priv dir: str
+    priv home: venacava.files.Home
+    /// Lines for the log that aren't written yet, and how many are.
+    priv news: std.bytes.Bytes
+    priv lines: u64
+    /// The log has to be written anew.
+    priv stale: bool
+    /// When the folder was changed, as the disk says. If that is different, somebody else did it.
+    priv seen: i64
+    priv zones: venacava.moments.Zones
+    priv used: u64
+    /// Something went wrong, so that what is in the memory may not be what is on the disk.
+    priv spoiled: bool
+}
+
+@derive(Copy, Eq, Show)
+pub enum Trouble {
+    Missing
+    Exists
+    BadName
+    /// That isn't a calendar or contact file at all.
+    Unreadable
+    /// It has several events in it, or none.
+    NotOne
+    /// It is an invitation or an answer to one, which is for programs and not to be kept.
+    Message
+    /// vCard 2.1.
+    OldVersion
+    /// This calendar is for other things.
+    WrongKind
+    /// There is another file about the same event.
+    SameUid
+    TooLarge
+    TooMany
+    Full
+    Broken
+}
+
+pub const MOST_BYTES: u64 = 4 * 1024 * 1024
+pub const MOST_ITEMS: u64 = 50_000
+pub const MOST_SHELVES: u64 = 100
+priv const MOST_GONE: u64 = 2000
+priv const KEPT_OPEN: u64 = 4
+priv const IDLE: u64 = 600_000_000_000
+
+priv fn why(e: std.sys.IoError) -> Trouble {
+    match venacava.files.why(e) {
+        .Missing => .Missing
+        .Exists => .Exists
+        .BadName => .BadName
+        .Full => .Full
+        _ => .Broken
+    }
+}
+
+/// Whether something here can be called that. Programs make up these names, not people.
+pub fn is_name(name: str) -> bool { venacava.paths.is_name(name) && name.len() <= 200 && !name.starts_with(".") }
+
+// All shelves
+
+/// Those that were used last stay in the memory. Only one is worked with at a time, so that two
+/// changes can't get into each other's way.
+pub struct Shelves {
+    priv kept: Mutex<Vec<Shelf>>
+    priv turn: std.sync.Semaphore
+    priv zone: venacava.zone.Zone
+}
+
+pub fn Shelves.new(zone: venacava.zone.Zone) -> Shelves {
+    Shelves { kept: Mutex.new([]), turn: std.sync.Semaphore.new(1), zone: zone.clone() }
+}
+
+pub fn Shelves.close(move x: Shelves) {
+    let Shelves { kept, .. } = move x
+    let _ = Mutex.into_inner(move kept)
+}
+
+/// A shelf that nobody else can use meanwhile. It has to be given back.
+pub linear struct Taken { pub shelf: Shelf }
+
+pub fn Shelves.take(x: Shelves, h: venacava.files.Home, sort: Sort, id: str) -> Taken
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Trouble } {
+    if !is_name(id) { fail Trouble.Missing }
+    x.turn.acquire(1)
+    errdefer x.turn.release(1)
+    let dir = "${h.folder(sort.folder())}/$id"
+    let old: Option<Shelf> = x.kept.with { mut kept =>
+        for i in 0..kept.len() { if kept[i].dir == dir { return (try kept.swap_remove(i)).ok() } }
+        Option.None
+    }
+    let shelf = if old is .Some(s) { s } else { load(h, sort, id, dir, x.zone)? }
+    shelf.look()?
+    Taken { shelf }
+}
+
+pub fn Shelves.give(x: Shelves, move t: Taken) needs { std.sys.Fs, std.sys.Clock } {
+    let Taken { shelf } = move t
+    shelf.save()
+    shelf.used = std.sys.Clock.now()
+    let time = shelf.used
+    x.kept.with { mut kept =>
+        if !shelf.spoiled { kept.push(shelf.clone()) }
+        kept.retain { s => s.used + IDLE > time }
+        while kept.len() > KEPT_OPEN {
+            let oldest: u64 = 0
+            for i in 1..kept.len() { if kept[i].used < kept[oldest].used { oldest = i } }
+            let _ = kept.swap_remove(oldest) ?? break
+        }
+    }
+    x.turn.release(1)
+}
+
+/// Forgets those that weren't used for a while.
+pub fn Shelves.rest(x: Shelves) needs { std.sys.Clock } {
+    let time = std.sys.Clock.now()
+    x.kept.with { mut kept => kept.retain { s => s.used + IDLE > time } }
+}
+
+/// The names of all shelves of one kind. There is always one: the first is made here.
+pub fn Shelves.all(x: Shelves, h: venacava.files.Home, sort: Sort) -> Vec<str> needs { std.sys.Fs, std.sys.Random } fails { Trouble } {
+    let top = h.folder(sort.folder())
+    let out: Vec<str> = []
+    let found = try std.sys.Fs.list_lossless(top)
+    if found is .Ok(list) {
+        for item in list.entries { if item.kind is .Dir && is_name(item.name) { out.push(item.name.clone()) } }
+    }
+    if out.is_empty() {
+        x.make(h, sort, "personal", first(sort)) catch {
+            Trouble.Exists => {},
+            _ => ?,
+        }
+        out.push("personal")
+    }
+    out.sort()
+    out
+}
+
+priv fn first(sort: Sort) -> About {
+    About { name: "Personal", colour: if sort is .Calendars { "#2563EB" } else { "" }, order: 1, parts: if sort is .Calendars { ["VEVENT", "VTODO", "VJOURNAL"] } else { [] }, more: [], hidden: .None }
+}
+
+/// Makes a new shelf.
+pub fn Shelves.make(x: Shelves, h: venacava.files.Home, sort: Sort, id: str, about: About) needs { std.sys.Fs, std.sys.Random } fails { Trouble } {
+    if !is_name(id) { fail Trouble.BadName }
+    let top = h.folder(sort.folder())
+    std.sys.Fs.create_dir_mode(top, 0o700) catch {
+        std.sys.IoError { kind: .Exists, .. } => {},
+        e => fail why(e),
+    }
+    if (std.sys.Fs.list_lossless(top) catch { e => fail why(e) }).entries.len() >= MOST_SHELVES { fail Trouble.TooMany }
+    if std.sys.Fs.exists("$top/$id") ?? true { fail Trouble.Exists }
+    // It is complete before it shows up.
+    let tmp = h.temporary() catch { _ => fail Trouble.Broken }
+    errdefer { std.sys.Fs.remove_tree(tmp) ?? () }
+    std.sys.Fs.create_dir_mode(tmp, 0o700) catch { e => fail why(e) }
+    std.sys.Fs.create_dir_mode("$tmp/items", 0o700) catch { e => fail why(e) }
+    std.sys.Fs.write_durable("$tmp/about.json", std.json.encode(about), .Ordered) catch { e => fail why(e) }
+    std.sys.Fs.rename(tmp, "$top/$id") catch { e => fail why(e) }
+}
+
+/// Makes a new shelf with a name that people give it.
+pub fn Shelves.make_named(x: Shelves, h: venacava.files.Home, sort: Sort, about: About) -> str needs { std.sys.Fs, std.sys.Random } fails { Trouble } {
+    let word = slug(about.name)
+    for n in 1..1000 {
+        let id = if n == 1 { word.clone() } else { "$word-$n" }
+        let made = try x.make(h, sort, id, about)
+        match made {
+            .Ok(_) => return id
+            .Err(e) => if e != .Exists { fail e }
+        }
+    }
+    fail Trouble.Exists
+}
+
+/// A name for addresses: small letters, digits and dashes.
+pub fn slug(name: str) -> str {
+    let plain = venacava.sorting.plain(name)
+    let out = std.bytes.Bytes.new()
+    for i in 0..std.num.min(plain.len(), 40) {
+        let b = plain.byte(i)
+        if std.text.is_ascii_alnum(b) { out.push_byte(b) } else if !out.is_empty() && out.view_of()[out.len() - 1] != '-' { out.push_byte('-') }
+    }
+    let text = out.into_str_lossy()
+    let clean = if text.ends_with("-") { text[0..text.len() - 1].clone() } else { text }
+    if clean.is_empty() { "other" } else { clean }
+}
+
+/// Puts a whole shelf into the trash. The answer is what brings it back.
+pub fn Shelves.remove(x: Shelves, h: venacava.files.Home, sort: Sort, id: str) -> str
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Trouble } {
+    let t = x.take(h, sort, id)?
+    t.shelf.save()
+    t.shelf.spoiled = true
+    let title = t.shelf.about.name.clone()
+    let dir = t.shelf.dir.clone()
+    defer x.give(move t)
+    h.set_aside(dir, true, venacava.files.What { sort: sort.folder(), shelf: id.clone(), name: "", title }) catch { _ => fail Trouble.Broken }
+}
+
+/// Puts back what was in the trash. The answer is the shelf that it is in now, and its name there.
+pub fn Shelves.bring_back(x: Shelves, h: venacava.files.Home, id: str, what: venacava.files.What) -> (str, str)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Trouble } {
+    let sort = sort_of(what.sort) ?? fail Trouble.Broken
+    let path = h.set_aside_path(id) catch { _ => fail Trouble.Missing }
+    if what.name.is_empty() {
+        let _ = x.all(h, sort)?
+        let top = h.folder(sort.folder())
+        for n in 1..1000 {
+            let name = if n == 1 { what.shelf.clone() } else { "${what.shelf}-$n" }
+            if std.sys.Fs.exists("$top/$name") ?? true { continue }
+            // Programs that had it before have to read all of it again.
+            std.sys.Fs.remove("$path/log") ?? ()
+            std.sys.Fs.rename(path, "$top/$name") catch { e => fail why(e) }
+            h.destroy(id) ?? ()
+            return (name, "")
+        }
+        fail Trouble.Exists
+    }
+    let data = std.sys.Fs.read(path) catch { e => fail why(e) }
+    let shelves = x.all(h, sort)?
+    let to = if shelves.contains(what.shelf) { what.shelf.clone() } else { shelves[0].clone() }
+    let t = x.take(h, sort, to)?
+    defer x.give(move t)
+    // If the same event has come back in the meantime, that one is replaced.
+    let uid = t.shelf.facts_of(data.view_of())?.uid
+    let name = t.shelf.with_uid(uid) ?? what.name.clone()
+    t.shelf.put(name, data.view_of(), true)?
+    h.destroy(id) ?? ()
+    (to, name)
+}
+
+// One shelf
+
+/// Texts in the log can't have tabs or line ends in them.
+priv fn clean(text: str) -> str { text.replace("\t", " ").replace("\n", " ").replace("\r", " ") }
+
+pub fn etag_of(data: [u8]) -> str {
+    let hash = std.hash.blake3(data)
+    std.enc.hex_str(hash[0..16])
+}
+
+priv fn load(h: venacava.files.Home, sort: Sort, id: str, dir: str, zone: venacava.zone.Zone) -> Shelf needs { std.sys.Fs, std.sys.Random } fails { Trouble } {
+    let there = std.sys.Fs.stat(dir) catch { e => fail why(e) }
+    if !(there.kind is .Dir) { fail Trouble.Missing }
+    let about = std.json.decode<About>(std.sys.Fs.read_text("$dir/about.json") ?? "") ?? first(sort)
+    let s = Shelf {
+        id: id.clone(), sort, about, items: [], gone: [], number: 0, floor: 0, epoch: "", places: std.BTreeMap.new(), dir: dir.clone(), home: h.clone()
+        news: std.bytes.Bytes.new(), lines: 0, stale: false, seen: -1, zones: venacava.moments.Zones.new(zone), used: 0, spoiled: false
+    }
+    let log = std.sys.Fs.read_text("$dir/log") ?? ""
+    if !s.read_log(log) {
+        s.items.clear()
+        s.gone.clear()
+        s.places.clear()
+        s.number = 0
+        s.floor = 0
+        s.seen = -1
+        s.stale = true
+        s.epoch = venacava.files.token(6) catch { _ => fail Trouble.Broken }
+    }
+    s
+}
+
+/// Whether the log could be read.
+priv fn Shelf.read_log(mut s: Shelf, log: str) -> bool {
+    let first = true
+    // Whatever comes after half a line has to be read from the files.
+    s.stale = !log.ends_with("\n")
+    for line in log.split("\n") {
+        if line.is_empty() { continue }
+        let f = line.split("\t")
+        s.lines += 1
+        if first {
+            if f.len() != 4 || f[0] != "venacava 1" { return false }
+            s.epoch = f[1].clone()
+            s.floor = std.num.parse_u64(f[2]) ?? return false
+            s.number = std.num.parse_u64(f[3]) ?? return false
+            first = false
+            continue
+        }
+        // What the folder was like when these lines were written.
+        if f[0] == "=" && f.len() == 2 {
+            s.seen = std.num.parse_i64(f[1]) ?? -1
+            continue
+        }
+        s.seen = -1
+        s.stale = true
+        let number = std.num.parse_u64(f[0]) ?? break
+        if f.len() == 2 {
+            s.take_out(f[1], number)
+            s.stale = false
+            continue
+        }
+        if f.len() != 12 { break }
+        s.set(Item {
+            name: f[1].clone()
+            etag: f[2].clone()
+            size: std.num.parse_u64(f[3]) ?? break
+            stamp: std.num.parse_i64(f[4]) ?? break
+            number
+            facts: Facts {
+                kind: f[5].clone()
+                from: std.num.parse_i64(f[6]) ?? break
+                to: std.num.parse_i64(f[7]) ?? break
+                uid: f[8].clone()
+                title: f[9].clone()
+                note: f[10].clone()
+                more: f[11].clone()
+            }
+        })
+        s.number = std.num.max(s.number, number)
+        s.stale = false
+    }
+    !first
+}
+
+priv fn Shelf.set(mut s: Shelf, item: Item) {
+    if s.places.get_cloned(item.name) is .Some(i) {
+        s.items[i] = item.clone()
+        return
+    }
+    s.gone.retain { g => g.name != item.name }
+    s.places.insert(item.name.clone(), s.items.len())
+    s.items.push(item.clone())
+}
+
+priv fn Shelf.take_out(mut s: Shelf, name: str, number: u64) {
+    s.number = std.num.max(s.number, number)
+    let i = s.places.remove(name) ?? return
+    let _ = s.items.swap_remove(i) ?? return
+    if i < s.items.len() { s.places.insert(s.items[i].name.clone(), i) }
+    s.gone.push(Gone { name: name.clone(), number })
+}
+
+priv fn Shelf.note(mut s: Shelf, x: Item) {
+    let f = x.facts
+    s.news.push_str("${x.number}\t${x.name}\t${x.etag}\t${x.size}\t${x.stamp}\t${f.kind}\t${f.from}\t${f.to}\t${f.uid}\t${f.title}\t${f.note}\t${f.more}\n")
+    s.lines += 1
+}
+
+priv fn stamp_of(path: str) -> i64 needs { std.sys.Fs } {
+    let s = (try std.sys.Fs.stat(path)).ok() ?? return -2
+    s.modified.ns
+}
+
+/// Writes what is new to the log. If that fails, the log is behind, and the next one to open
+/// the shelf sees that by the time of the folder.
+pub fn Shelf.save(mut s: Shelf) needs { std.sys.Fs } {
+    if s.news.is_empty() { return }
+    if s.stale || s.lines > 2 * (s.items.len() + s.gone.len()) + 500 {
+        s.rewrite()
+        return
+    }
+    s.seen = stamp_of("${s.dir}/items")
+    s.news.push_str("=\t${s.seen}\n")
+    s.lines += 1
+    let written = try {
+        let fd = std.sys.Fs.open("${s.dir}/log", .Append)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.write_all(fd, s.news.view_of())?
+        true
+    } catch { std.sys.IoError { .. } => false }
+    if !written { s.spoiled = true }
+    s.news.clear()
+}
+
+/// Writes the whole log anew, without what has become old.
+priv fn Shelf.rewrite(mut s: Shelf) needs { std.sys.Fs } {
+    if s.gone.len() > MOST_GONE {
+        s.gone.sort_by { a, b => b.number.cmp(a.number) }
+        s.floor = std.num.max(s.floor, s.gone[MOST_GONE].number)
+        s.gone.truncate(MOST_GONE)
+    }
+    s.news.clear()
+    s.news.push_str("venacava 1\t${s.epoch}\t${s.floor}\t${s.number}\n")
+    s.lines = 1 + s.gone.len()
+    for g in s.gone {
+        // Something can only go that was there.
+        s.news.push_str("${g.number}\t${g.name}\n")
+    }
+    for i in 0..s.items.len() {
+        let x = s.items[i].clone()
+        s.note(x)
+    }
+    s.seen = stamp_of("${s.dir}/items")
+    s.news.push_str("=\t${s.seen}\n")
+    s.lines += 1
+    std.sys.Fs.write_atomic("${s.dir}/log", s.news.view_of()) catch { std.sys.IoError { .. } => s.spoiled = true }
+    s.stale = false
+    s.news.clear()
+}
+
+/// Looks whether somebody else has changed something in the folder, such as a backup.
+priv fn Shelf.look(mut s: Shelf) needs { std.sys.Fs } fails { Trouble } {
+    let dir = "${s.dir}/items"
+    if s.seen == stamp_of(dir) { return }
+    let list = std.sys.Fs.list_lossless(dir) catch {
+        std.sys.IoError { kind: .NotFound, .. } => {
+            if !(std.sys.Fs.exists(s.dir) ?? false) { fail Trouble.Missing }
+            std.sys.Fs.create_dir_mode(dir, 0o700) catch { e => fail why(e) }
+            std.sys.Fs.list_lossless(dir) catch { e => fail why(e) }
+        },
+        e => fail why(e),
+    }
+    let there = std.BTreeSet<str>.new()
+    for e in list.entries {
+        if !(e.kind is .File) || !is_name(e.name) || s.items.len() >= MOST_ITEMS { continue }
+        let path = "$dir/${e.name}"
+        let st = std.sys.Fs.stat(path) catch { std.sys.IoError { .. } => continue }
+        if st.len > MOST_BYTES { continue }
+        let old = s.find(e.name)
+        if old is .Some(x) && x.size == st.len && x.stamp == st.modified.ns {
+            let _ = there.insert(e.name.clone())
+            continue
+        }
+        let data = std.sys.Fs.read(path) catch { std.sys.IoError { .. } => continue }
+        let facts = s.facts_of(data.view_of()) ?? continue
+        let _ = there.insert(e.name.clone())
+        let etag = etag_of(data.view_of())
+        let same = old is .Some(x) && x.etag == etag
+        if !same { s.number += 1 }
+        let item = Item { name: e.name.clone(), etag, size: st.len, stamp: st.modified.ns, number: if old is .Some(x) && same { x.number } else { s.number }, facts }
+        s.set(item)
+        s.note(item)
+    }
+    let lost: Vec<str> = []
+    for x in s.items { if !there.contains(x.name) { lost.push(x.name.clone()) } }
+    for name in lost {
+        s.number += 1
+        s.take_out(name, s.number)
+        s.news.push_str("${s.number}\t$name\n")
+        s.lines += 1
+    }
+    s.seen = stamp_of(dir)
+    // Even if nothing is different, this time has to be remembered.
+    if s.news.is_empty() { s.news.push_str("=\t${s.seen}\n") }
+    s.save()
+}
+
+pub fn Shelf.find(s: Shelf, name: str) -> Option<Item> {
+    let i = s.places.get_cloned(name)?
+    .Some(s.items[i].clone())
+}
+
+/// The name of the file about that event or contact.
+pub fn Shelf.with_uid(s: Shelf, uid: str) -> Option<str> {
+    let wanted = clean(uid)
+    if wanted.is_empty() { return .None }
+    for x in s.items { if x.facts.uid == wanted { return .Some(x.name.clone()) } }
+    .None
+}
+
+/// What changes whenever something here does.
+pub fn Shelf.mark(s: Shelf) -> str { "${s.epoch}-${s.number}" }
+
+/// The number of a mark that was given out before, and up to which one deletions are known by
+/// whoever has it, if what has changed since then is still known here.
+///
+/// Whoever reads a shelf in parts has a mark with both. In the end they are the same.
+pub fn Shelf.since(s: Shelf, mark: str) -> Option<(u64, u64)> {
+    let parts = mark.split("-")
+    if (parts.len() != 2 && parts.len() != 3) || parts[0] != s.epoch { return .None }
+    let n = std.num.parse_u64(parts[1]) ?? return .None
+    let known = if parts.len() == 3 { std.num.parse_u64(parts[2]) ?? return .None } else { n }
+    if n > s.number || known > s.number || known < s.floor { .None } else { .Some((n, known)) }
+}
+
+/// A mark for the part up to a certain number.
+pub fn Shelf.mark_at(s: Shelf, number: u64, known: u64) -> str { "${s.epoch}-$number-$known" }
+
+pub fn Shelf.path(s: Shelf, name: str) -> str { "${s.dir}/items/$name" }
+
+pub fn Shelf.read(s: Shelf, name: str) -> Vec<u8> needs { std.sys.Fs } fails { Trouble } {
+    if s.places.get_cloned(name).is_none() { fail Trouble.Missing }
+    std.sys.Fs.read(s.path(name)) catch { e => fail why(e) }
+}
+
+/// Reads a file and says what is in it, or why it can't be kept here.
+pub fn Shelf.facts_of(mut s: Shelf, data: [u8]) -> Facts needs { std.sys.Fs } fails { Trouble } {
+    let sheet = venacava.lines.Sheet.read(data) catch { _ => fail Trouble.Unreadable }
+    let f = match s.sort {
+        .Calendars => {
+            if venacava.events.fault(sheet) is .Some(x) {
+                fail match x {
+                    .NoEvent => if sheet.parts[0].name == "VCALENDAR" { Trouble.NotOne } else { Trouble.Unreadable }
+                    .SeveralEvents => Trouble.NotOne
+                    .Message => Trouble.Message
+                }
+            }
+            venacava.events.facts(mut s.zones, sheet)
+        }
+        .Contacts => {
+            if venacava.people.fault(sheet) is .Some(x) {
+                fail match x {
+                    .NoContact => Trouble.Unreadable
+                    .SeveralContacts => Trouble.NotOne
+                    .OldVersion => Trouble.OldVersion
+                }
+            }
+            venacava.people.facts(sheet)
+        }
+    }
+    f.uid = clean(f.uid)
+    f.title = clean(f.title)
+    f.note = clean(f.note)
+    f.more = clean(f.more)
+    f
+}
+
+/// Keeps a file under a name, in place of an older one if there is one. The answer is its etag.
+/// With `safe` it is on the disk for sure afterwards. For thousands at once that takes too long.
+pub fn Shelf.put(mut s: Shelf, name: str, data: [u8], safe: bool) -> str needs { std.sys.Fs, std.sys.Random } fails { Trouble } {
+    if !is_name(name) { fail Trouble.BadName }
+    if data.len() > MOST_BYTES { fail Trouble.TooLarge }
+    let facts = s.facts_of(data)?
+    if s.sort is .Calendars && !s.about.parts.is_empty() && !s.about.parts.contains(facts.kind) { fail Trouble.WrongKind }
+    let old = s.find(name)
+    // Some programs send everything again and again.
+    if old is .Some(x) && x.etag == etag_of(data) { return x.etag.clone() }
+    let is_new = old.is_none()
+    if is_new && s.items.len() >= MOST_ITEMS { fail Trouble.TooMany }
+    if s.with_uid(facts.uid) is .Some(other) && other != name { fail Trouble.SameUid }
+    s.write(name, data, facts, safe)?
+}
+
+/// `put` without the checks, for those that have made them.
+pub fn Shelf.write(mut s: Shelf, name: str, data: [u8], facts: Facts, safe: bool) -> str needs { std.sys.Fs, std.sys.Random } fails { Trouble } {
+    let path = s.path(name)
+    let tmp = s.home.temporary() catch { _ => fail Trouble.Broken }
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(tmp), .CreateNew, 0o600) catch { e => fail why(e) }
+    errdefer { std.sys.Fs.remove(tmp) ?? () }
+    let written = try {
+        std.sys.Fs.write_all(fd, data)?
+        if safe { std.sys.Fs.sync(fd, .Ordered)? }
+        std.sys.Fs.stat_fd(fd)?.modified.ns
+    }
+    std.sys.Fs.close_quiet(move fd)
+    let stamp = match written {
+        .Ok(t) => t
+        .Err(e) => fail why(e)
+    }
+    std.sys.Fs.rename(tmp, path) catch { e => fail why(e) }
+    s.number += 1
+    let item = Item { name: name.clone(), etag: etag_of(data), size: data.len(), stamp, number: s.number, facts: facts.clone() }
+    s.set(item)
+    s.note(item)
+    item.etag.clone()
+}
+
+/// Puts something into the trash. The answer is what brings it back.
+pub fn Shelf.remove(mut s: Shelf, name: str) -> str needs { std.sys.Fs, std.sys.Random, std.sys.Clock } fails { Trouble } {
+    let item = s.find(name) ?? fail Trouble.Missing
+    let id = s.home.set_aside(s.path(name), false, s.what(item)) catch { _ => fail Trouble.Broken }
+    s.number += 1
+    s.take_out(name, s.number)
+    s.news.push_str("${s.number}\t$name\n")
+    s.lines += 1
+    id
+}
+
+/// Forgets something that is elsewhere now.
+pub fn Shelf.drop(mut s: Shelf, name: str) needs { std.sys.Fs } fails { Trouble } {
+    if s.find(name).is_none() { fail Trouble.Missing }
+    std.sys.Fs.remove(s.path(name)) catch { e => fail why(e) }
+    s.number += 1
+    s.take_out(name, s.number)
+    s.news.push_str("${s.number}\t$name\n")
+    s.lines += 1
+}
+
+/// Puts a copy of how something is now into the trash, before a part of it is deleted.
+pub fn Shelf.keep_copy(mut s: Shelf, name: str) -> str needs { std.sys.Fs, std.sys.Random, std.sys.Clock } fails { Trouble } {
+    let item = s.find(name) ?? fail Trouble.Missing
+    let copy = s.home.temporary() catch { _ => fail Trouble.Broken }
+    errdefer { std.sys.Fs.remove(copy) ?? () }
+    let _ = std.sys.Fs.copy_file(s.path(name), copy) catch { e => fail why(e) }
+    s.home.set_aside(copy, false, s.what(item)) catch { _ => fail Trouble.Broken }
+}
+
+priv fn Shelf.what(s: Shelf, x: Item) -> venacava.files.What {
+    venacava.files.What { sort: s.sort.folder(), shelf: s.id.clone(), name: x.name.clone(), title: x.facts.title.clone() }
+}
+
+/// Changes the name, the colour and the like.
+pub fn Shelf.describe(mut s: Shelf, about: About) needs { std.sys.Fs } fails { Trouble } {
+    std.sys.Fs.write_durable("${s.dir}/about.json", std.json.encode(about), .Ordered) catch { e => fail why(e) }
+    s.about = about.clone()
+}

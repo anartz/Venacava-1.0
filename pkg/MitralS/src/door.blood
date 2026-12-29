@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 anartz
 /// The door of a server: it takes a fresh connection and gives back one that is encrypted.
-namespace mitral
+namespace MitralS
 
 /// Where the certificates come from.
 pub enum Source {

@@ -1,0 +1,61 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 anartz
+namespace venacava.cards
+
+priv fn card(lines: str) -> str { "BEGIN:VCARD\r\nVERSION:3.0\r\n${lines}END:VCARD\r\n" }
+
+/// The lines that a change brought, and those that it took away.
+priv fn edited(text: str, edit: (mut Card) -> ()) -> str fails { venacava.lines.Unreadable } {
+    let s = venacava.lines.Sheet.read(text)?
+    let c = of(s, 0)
+    edit(mut c)
+    let old = text.split("\r\n")
+    let new = std.text.from_utf8_lossy(changed(s, c, 0)).split("\r\n")
+    let out: Vec<str> = []
+    for l in old { if !new.contains(l) { out.push("-$l") } }
+    for l in new { if !old.contains(l) && !l.starts_with("REV:") { out.push("+$l") } }
+    std.text.join(out, " ")
+}
+
+test "a new contact" {
+    let c = Card.empty()
+    c.given = "Ada"
+    c.family = "Lovelace"
+    c.company = "Engines, Ltd"
+    c.phones = [Row { kind: "cell", value: "+44 20 7946 0000", was: "" }, Row { kind: "other", value: "", was: "" }]
+    c.places = [Place { kind: "home", street: "1 St James's Square\r\nTop floor", city: "London", state: "", code: "SW1Y", country: "UK", was: "" }]
+    c.birthday = "--12-10"
+    let s = venacava.lines.Sheet.read(fresh(c, "u1", 0)?)?
+    assert s.raw(0, "FN") == "Ada Lovelace" && s.raw(0, "N") == "Lovelace;Ada;;;" && s.raw(0, "ORG") == "Engines\\, Ltd"
+    assert s.every(0, "TEL").len() == 1 && s.unfolded(s.find(0, "TEL").get()?) == "TEL;TYPE=CELL:+44 20 7946 0000"
+    assert s.raw(0, "ADR") == ";;1 St James's Square\\nTop floor;London;;SW1Y;UK"
+    let back = of(s, 0)
+    assert back.birthday == "--12-10" && back.places[0].street == "1 St James's Square\nTop floor" && back.name() == "Ada Lovelace"
+    assert venacava.people.fault(s).is_none() && venacava.people.facts(s).uid == "u1"
+}
+
+test "only what was changed is different in the file" {
+    let text = card("N:King;Ada;Augusta;Lady;\r\nFN:Lady Ada Augusta King\r\nORG:Engines;Numbers\r\nTEL;TYPE=CELL;TYPE=pref;X-A=1:1\r\nitem1.TEL;TYPE=HOME:2\r\nitem1.X-ABLabel:Boat\r\nitem2.EMAIL;TYPE=INTERNET:a@example.org\r\nitem2.X-ABLabel:_$$!<Other>!$$_\r\nPHOTO;ENCODING=b;TYPE=JPEG:AAAA\r\nX-SOCIAL:me\r\n")
+    assert edited(text, { _ => () })? == ""
+    assert edited(text, { c => c.family = "Byron" })? == "-N:King;Ada;Augusta;Lady; -FN:Lady Ada Augusta King +N:Byron;Ada;Augusta;Lady; +FN:Lady Ada Augusta Byron"
+    assert edited(text, { c => c.company = "Looms" })? == "-ORG:Engines;Numbers +ORG:Looms;Numbers"
+    assert edited(text, { c => c.phones[0].value = "11" })? == "-TEL;TYPE=CELL;TYPE=pref;X-A=1:1 +TEL;TYPE=CELL;TYPE=pref;X-A=1:11"
+    assert edited(text, { c => c.phones[1].kind = "work" })? == "-item1.TEL;TYPE=HOME:2 -item1.X-ABLabel:Boat +item1.TEL;TYPE=WORK:2"
+    assert edited(text, { c => c.phones[0].value = "" })? == "-TEL;TYPE=CELL;TYPE=pref;X-A=1:1"
+    assert edited(text, { c => c.emails[0].value = "" })? == "-item2.EMAIL;TYPE=INTERNET:a@example.org -item2.X-ABLabel:_$$!<Other>!$$_"
+    assert edited(text, { c => c.without_photo = true })? == "-PHOTO;ENCODING=b;TYPE=JPEG:AAAA"
+}
+
+test "names that are not in parts" {
+    let person = card("FN:Ford Prefect\r\nN:;;;;\r\n")
+    assert of(venacava.lines.Sheet.read(person)?, 0).given == "Ford Prefect"
+    assert edited(person, { _ => () })? == ""
+    let company = card("FN:Milliways\r\nN:;;;;\r\nORG:Milliways\r\n")
+    assert edited(company, { c => c.company = "The Restaurant" })? == "-FN:Milliways -ORG:Milliways +FN:The Restaurant +ORG:The Restaurant"
+    // Older programs insist on a name in parts, so it gets one.
+    let four = "BEGIN:VCARD\r\nVERSION:4.0\r\nFN:X\r\nTEL;VALUE=uri;TYPE=\"cell,voice\":tel:+1-555\r\nBDAY:19850412\r\nEND:VCARD\r\n"
+    assert edited(four, { c =>
+        c.phones[0].value = "+1-556"
+        c.birthday = "--04-12"
+    })? == "-TEL;VALUE=uri;TYPE=\"cell,voice\":tel:+1-555 -BDAY:19850412 +TEL;TYPE=\"cell,voice\":+1-556 +BDAY:--0412 +N:;X;;;"
+}

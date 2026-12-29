@@ -1,0 +1,70 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 anartz
+namespace venacava.repeats
+
+/// The first days of a rule that begins on a Tuesday, September 2, 1997, at nine, as in RFC 5545.
+priv fn days(text: str, most: u64) -> str {
+    let r = Rule.parse(text, { _ => .None }) ?? return "refused"
+    let start = venacava.days.number(1997, 9, 2) * 86_400 + 9 * 3600
+    let w = r.walk(start, start)
+    let out: Vec<str> = []
+    while out.len() < most {
+        let t = w.next() ?? break
+        out.push(venacava.days.text(t / 86_400)[2..].clone())
+    }
+    std.text.join(out, " ")
+}
+
+test "examples of the standard" {
+    assert days("FREQ=DAILY;INTERVAL=10;COUNT=5", 9) == "97-09-02 97-09-12 97-09-22 97-10-02 97-10-12"
+    assert days("FREQ=WEEKLY;INTERVAL=2;COUNT=8;WKST=SU;BYDAY=TU,TH", 9) == "97-09-02 97-09-04 97-09-16 97-09-18 97-09-30 97-10-02 97-10-14 97-10-16"
+    assert days("FREQ=MONTHLY;INTERVAL=2;COUNT=4;BYDAY=1SU,-1SU", 9) == "97-09-07 97-09-28 97-11-02 97-11-30"
+    assert days("FREQ=MONTHLY;BYMONTHDAY=-3", 4) == "97-09-28 97-10-29 97-11-28 97-12-29"
+    assert days("FREQ=YEARLY;INTERVAL=3;COUNT=4;BYYEARDAY=1,100,200", 9) == "00-01-01 00-04-09 00-07-18 03-01-01"
+    assert days("FREQ=YEARLY;BYWEEKNO=20;BYDAY=MO", 3) == "98-05-11 99-05-17 00-05-15"
+    assert days("FREQ=MONTHLY;BYDAY=FR;BYMONTHDAY=13", 3) == "98-02-13 98-03-13 98-11-13"
+    assert days("FREQ=MONTHLY;COUNT=3;BYDAY=TU,WE,TH;BYSETPOS=3", 9) == "97-09-04 97-10-07 97-11-06"
+    assert days("FREQ=YEARLY;INTERVAL=4;BYMONTH=11;BYDAY=TU;BYMONTHDAY=2,3,4,5,6,7,8", 3) == "97-11-04 01-11-06 05-11-08"
+}
+
+test "rules without days and rules that make no sense" {
+    assert days("FREQ=YEARLY;BYMONTH=2;BYMONTHDAY=30", 3) == ""
+    assert days("FREQ=SECONDLY;BYMONTH=2;BYMONTHDAY=30", 3) == ""
+    for bad in ["", "FREQ=NEVER", "INTERVAL=2", "FREQ=DAILY;INTERVAL=0", "FREQ=DAILY;COUNT=x", "FREQ=WEEKLY;BYDAY=XX", "FREQ=WEEKLY;BYDAY=ñ", "FREQ=DAILY;UNTIL=x", "FREQ=MONTHLY;BYMONTHDAY=32", "FREQ=DAILY;BYODD=1"] {
+        assert days(bad, 3) == "refused"
+    }
+}
+
+test "going straight to a later time finds the same ones" (seed: u64) {
+    let rules: Vec<str> = ["FREQ=DAILY;INTERVAL=3", "FREQ=WEEKLY;INTERVAL=2;BYDAY=MO,SU;WKST=SU", "FREQ=MONTHLY;INTERVAL=5;BYDAY=-1FR", "FREQ=YEARLY;INTERVAL=2;BYMONTH=2,7", "FREQ=HOURLY;INTERVAL=7", "FREQ=MONTHLY;BYMONTHDAY=31"]
+    for text in rules {
+        let r = Rule.parse(text, { _ => .None }) ?? continue
+        let start = (seed % 20_000).to_i64() * 86_400 + 30_000
+        let from = start + (seed % 700).to_i64() * 86_400 * 3
+        let slow = r.walk(start, start)
+        let fast = r.walk(start, from)
+        let a = slow.next()
+        while a is .Some(t) && t < from { a = slow.next() }
+        let b = fast.next()
+        while b is .Some(t) && t < from { b = fast.next() }
+        assert a == b && a.is_some()
+    }
+}
+
+test "a rule written and read again" {
+    for text in ["FREQ=WEEKLY;INTERVAL=2;BYDAY=MO,TH;WKST=SU", "FREQ=MONTHLY;COUNT=5;BYDAY=-1FR", "FREQ=YEARLY;BYMONTHDAY=-1,5;BYMONTH=2,3;BYSETPOS=-1"] {
+        assert (Rule.parse(text, { _ => .None }) ?? Rule.plain(.Day)).text("") == text
+    }
+}
+
+test "days as numbers" {
+    assert venacava.days.number(1970, 1, 1) == 0 && venacava.days.number(2000, 2, 29) == 11_016
+    for n in 0..4000 {
+        let day = n.to_i64() * 331 - 700_000
+        let d = venacava.days.date(day)
+        assert venacava.days.number(d.year, d.month, d.day) == day
+    }
+    assert venacava.days.weekday(venacava.days.number(2026, 12, 29)) == 1
+    assert venacava.days.parse("2026-02-29") is .None && venacava.days.parse("20240229") == .Some(venacava.days.number(2024, 2, 29))
+    assert venacava.days.parse_clock("9:05") == .Some(32_700) && venacava.days.parse_clock("24:00") is .None
+}

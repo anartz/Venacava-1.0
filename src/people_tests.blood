@@ -1,0 +1,36 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 anartz
+namespace venacava.people
+
+test "a contact from a phone" {
+    let s = venacava.lines.Sheet.read("BEGIN:VCARD\r\nVERSION:3.0\r\nN:Baker;Emma;;Dr.;\r\nFN:Dr. Emma Baker\r\nORG:Blue Door Books;Sales\r\nitem1.TEL;type=pref:+44 20 7946 0123\r\nitem1.X-ABLabel:Boat\r\nTEL;type=CELL;type=VOICE:(415) 555-0101\r\nEMAIL;type=INTERNET;type=HOME:emma@example.com\r\nADR;type=WORK:;;12 High Street\\nFloor 2;London;;N1 9GU;UK\r\nBDAY;X-APPLE-OMIT-YEAR=1604:1604-04-12\r\nURL;type=WORK:https://example.com\r\nNOTE:First line\\nsecond\\, line\r\nUID:abc\r\nEND:VCARD\r\n")?
+    let p = read(s, 0)
+    assert p.name == "Dr. Emma Baker" && p.given == "Emma" && p.family == "Baker" && p.company == "Blue Door Books, Sales"
+    assert p.phones.len() == 2 && p.phones[0].label == "Boat" && p.phones[1].kind == "cell"
+    assert p.addresses[0].street == "12 High Street\nFloor 2" && p.addresses[0].city == "London" && p.addresses[0].kind == "work"
+    assert p.birthday == "--04-12" && p.notes == "First line\nsecond, line" && !p.photo
+    let f = facts(s)
+    assert f.title == "Dr. Emma Baker" && f.note == "Blue Door Books" && f.more.contains("4155550101") && f.kind == "person"
+}
+
+test "contacts without a full name still have one" {
+    assert facts(venacava.lines.Sheet.read("BEGIN:VCARD\nVERSION:4.0\nN:Baker;Emma;;;\nEND:VCARD\n")?).title == "Emma Baker"
+    assert facts(venacava.lines.Sheet.read("BEGIN:VCARD\nVERSION:4.0\nFN:\nORG:Blue Door;\nKIND:org\nEND:VCARD\n")?).title == "Blue Door"
+    assert fault(venacava.lines.Sheet.read("BEGIN:VCARD\nVERSION:2.1\nEND:VCARD\n")?) == .Some(Fault.OldVersion)
+}
+
+test "old contacts from Android become new ones" {
+    let old = "BEGIN:VCARD\r\nVERSION:2.1\r\nN;CHARSET=UTF-8;ENCODING=QUOTED-PRINTABLE:Garc=C3=ADa;Jos=C3=A9;;;\r\nFN;CHARSET=UTF-8;ENCODING=QUOTED-PRINTABLE:Jos=C3=A9 =\r\nGarc=C3=ADa\r\nTEL;CELL;PREF:555-0101\r\nNOTE;ENCODING=QUOTED-PRINTABLE:one, two=0D=0Athree\r\nPHOTO;ENCODING=BASE64;JPEG:/9j/\r\n 4AAQ\r\n\r\nEND:VCARD\r\n"
+    let s = venacava.lines.Sheet.read(modern(old))?
+    let p = read(s, 0)
+    assert p.name == "José García" && p.family == "García" && p.phones[0].kind == "cell" && p.notes == "one, two\nthree"
+    assert p.photo && (photo(s, 0) ?? []).len() == 6 && fault(s) is .None
+    let new = "BEGIN:VCARD\nVERSION:3.0\nFN:A\nEND:VCARD\n"
+    assert std.text.from_utf8_lossy(modern(new)) == new
+}
+
+test "many contacts in one file" {
+    let text = "BEGIN:VCARD\r\nFN:A\r\nEND:VCARD\r\n\r\nBEGIN:VCARD\r\nFN:B\r\nEND:VCARD"
+    let all = cut(text)
+    assert all.len() == 2 && text[all[1].0..all[1].1] == "BEGIN:VCARD\r\nFN:B\r\nEND:VCARD"
+}

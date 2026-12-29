@@ -1,0 +1,174 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 anartz
+/// The calendar and the contacts over a real connection, from the pages and from the devices.
+namespace venacava
+
+priv const PERSONAL: str = "/my/ana/calendars/personal/"
+
+/// A request of a device. `more` are headers, each with its line end.
+priv fn dav(method: str, path: str, who: str, more: str, body: str) -> str {
+    "$method $path HTTP/1.1\r\nHost: cloud\r\nConnection: close\r\nAuthorization: Basic ${std.enc.base64_str(who, .Standard)}\r\n${more}Content-Length: ${body.len()}\r\n\r\n$body"
+}
+
+priv fn event(uid: str, title: str, more: str) -> str {
+    "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//Test//EN\r\nBEGIN:VEVENT\r\nUID:$uid\r\nDTSTAMP:20260101T000000Z\r\nDTSTART:20260310T100000Z\r\nDTEND:20260310T110000Z\r\nSUMMARY:$title\r\n${more}END:VEVENT\r\nEND:VCALENDAR\r\n"
+}
+
+/// Somebody who is signed in. The seal goes with every form.
+priv struct Browser { cookie: str, seal: str }
+
+/// Makes the first account, signs it in and opens the calendar and the contacts, which makes the first ones.
+priv fn first(a: venacava.app.App, door: std.os.Fd) -> Browser needs { std.sys.Host } fails { std.sys.IoError } {
+    let made = ask(a, door, post("/setup", "", "code=the-code&name=ana&password=long+enough"))?
+    let cookie = "Cookie: ${behind(made.head, "Set-Cookie: ", ";")}\r\n"
+    assert ask(a, door, get("/contacts", cookie))?.status == "200"
+    let page = ask(a, door, get("/calendar/calendars", cookie))?
+    Browser { cookie, seal: behind(page.body, "name='seal' value='", "'") }
+}
+
+priv fn Browser.send(b: Browser, path: str, body: str) -> str { post(path, b.cookie, "seal=${b.seal}&$body") }
+
+test "an event goes from a page to a device and back" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("venacava")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        std.sys.Fs.make_dir_all("${dir.path()}/users")?
+        let a = venacava.app.App.open(dir.path(), "the-code", "UTC", MitralS.Settings { source: .Plain, names: [], dir: "" })?
+        defer venacava.app.App.close(move a)
+        let door = http.listen_on(http.LOOPBACK, 0)?
+        defer std.sys.Net.close_quiet(move door)
+        let b = first(a, door)?
+        let ana = "ana:long enough"
+
+        // From the form to a device.
+        let typed = "title=Dinner+%26+talk&from_day=2026-03-10&from_time=19:00&to_day=2026-03-10&to_time=21:00&repeats=week&interval=1&ends=count&count=3&cal=personal"
+        assert ask(a, door, post("/do/event", b.cookie, typed))?.status == "403"
+        assert ask(a, door, b.send("/do/event", typed))?.status == "303"
+        let list = ask(a, door, dav("PROPFIND", PERSONAL, ana, "Depth: 1\r\n", ""))?
+        assert list.status == "207"
+        let file = ""
+        for piece in list.body.split("<D:href>") {
+            if piece.starts_with(PERSONAL) && piece.contains(".ics</D:href>") { file = behind(piece, "", "<") }
+        }
+        let made = ask(a, door, dav("GET", file, ana, "", ""))?
+        assert made.status == "200" && made.body.contains("SUMMARY:Dinner & talk\r\n") && made.body.contains("RRULE:FREQ=WEEKLY;COUNT=3")
+
+        // From a device to the pages, with something that Vena Cava doesn't know.
+        let text = event("lunch", "Lunch <b>", "X-ODD;P=\"a;b\":kept\r\n")
+        let put = ask(a, door, dav("PUT", "${PERSONAL}lunch.ics", ana, "If-None-Match: *\r\n", text))?
+        assert put.status == "201"
+        assert ask(a, door, dav("GET", "${PERSONAL}lunch.ics", ana, "", ""))?.body == text
+        let day = ask(a, door, get("/calendar?day=2026-03-10", b.cookie))?
+        assert day.status == "200" && day.body.contains("Lunch &lt;b&gt;") && !day.body.contains("Lunch <b>") && day.body.contains("Dinner &amp; talk")
+
+        // Conditions are kept to, and the same event isn't taken twice.
+        assert ask(a, door, dav("PUT", "${PERSONAL}lunch.ics", ana, "If-None-Match: *\r\n", text))?.status == "412"
+        assert ask(a, door, dav("PUT", "${PERSONAL}lunch.ics", ana, "If-Match: \"other\"\r\n", text))?.status == "412"
+        assert ask(a, door, dav("DELETE", "${PERSONAL}lunch.ics", ana, "If-Match: \"other\"\r\n", ""))?.status == "412"
+        assert ask(a, door, dav("PUT", "${PERSONAL}again.ics", ana, "", text))?.status == "409"
+
+        // An edit on the page leaves the unknown line where it is.
+        let form = ask(a, door, get("/calendar/edit/personal/lunch.ics", b.cookie))?
+        let etag = behind(form.body, "name='etag' value='", "'").replace("&quot;", "\"")
+        let was = behind(form.body, "name='was' value='", "'")
+        let changed = "file=lunch.ics&old_cal=personal&cal=personal&was=$was&title=Late+lunch&from_day=2026-03-10&from_time=13:00&to_day=2026-03-10&to_time=14:00&repeats=never"
+        assert ask(a, door, b.send("/do/event", "etag=old&$changed"))?.status == "409"
+        assert ask(a, door, b.send("/do/event", "etag=${etag.replace("\"", "%22")}&$changed"))?.status == "303"
+        let edited = ask(a, door, dav("GET", "${PERSONAL}lunch.ics", ana, "", ""))?.body
+        assert edited.contains("SUMMARY:Late lunch\r\n") && edited.contains("X-ODD;P=\"a;b\":kept\r\n") && edited.contains("20260310T130000")
+
+        // Deleted on the page, back from the trash.
+        assert ask(a, door, b.send("/do/unevent", "cal=personal&file=lunch.ics&what=all"))?.status == "303"
+        assert ask(a, door, dav("GET", "${PERSONAL}lunch.ics", ana, "", ""))?.status == "404"
+        let bin = ask(a, door, get("/trash", b.cookie))?
+        assert bin.body.contains("Late lunch")
+        assert ask(a, door, b.send("/do/restore", "id=${behind(bin.body, "name='id' value='", "'")}"))?.status == "303"
+        assert ask(a, door, dav("GET", "${PERSONAL}lunch.ics", ana, "", ""))?.body == edited
+    }
+}
+
+test "nobody gets at the calendars of others, and nothing odd gets in" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("venacava")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        std.sys.Fs.make_dir_all("${dir.path()}/users")?
+        let a = venacava.app.App.open(dir.path(), "the-code", "UTC", MitralS.Settings { source: .Plain, names: [], dir: "" })?
+        defer venacava.app.App.close(move a)
+        let door = http.listen_on(http.LOOPBACK, 0)?
+        defer std.sys.Net.close_quiet(move door)
+        let b = first(a, door)?
+        let ana = "ana:long enough"
+        let tom = "tom:also long enough"
+        assert ask(a, door, b.send("/do/user", "name=tom&password=also+long+enough"))?.status == "303"
+        assert ask(a, door, dav("PUT", "${PERSONAL}secret.ics", ana, "", event("s", "Secret", "")))?.status == "201"
+
+        for method in ["GET", "PUT", "DELETE", "PROPFIND", "REPORT", "PROPPATCH", "MKCALENDAR", "MKCOL"] {
+            for path in ["${PERSONAL}secret.ics", PERSONAL, "/my/ana/", "/my/ana/contacts/personal/x.vcf"] {
+                let r = ask(a, door, dav(method, path, tom, "", ""))?
+                assert (r.status == "403" || r.status == "404") && !r.body.contains("Secret")
+            }
+        }
+        for how in ["COPY", "MOVE"] {
+            let r = ask(a, door, dav(how, "${PERSONAL}secret.ics", tom, "Destination: http://cloud/my/tom/calendars/personal/mine.ics\r\n", ""))?
+            assert r.status == "403" || r.status == "404"
+        }
+        assert ask(a, door, dav("PROPFIND", "/my/ana/", "ana:wrong password", "", ""))?.status == "401"
+        assert ask(a, door, dav("GET", "${PERSONAL}secret.ics", ana, "", ""))?.status == "200"
+
+        // No way out of the folder, by whatever spelling.
+        for path in ["${PERSONAL}..%2f..%2fvenacava.json", "${PERSONAL}%2e%2e/x.ics", "/my/ana/calendars/../../venacava.json", "/my/ana/calendars/%2e%2e/x.ics"] {
+            for request in [dav("GET", path, ana, "", ""), dav("PUT", path, ana, "", event("p", "Path", ""))] {
+                let r = ask(a, door, request)?
+                assert r.status.starts_with("4") && !r.body.contains("argon2id")
+            }
+        }
+
+        for path in ["/calendar/event/..%2f..%2f/venacava.json", "/calendar/event/personal/..%2fabout.json", "/calendar/edit/%2e%2e/x.ics", "/calendar/export/%2e%2e", "/calendar/export/personal/..%2flog", "/contacts/%2e%2e/venacava.json"] {
+            let r = ask(a, door, get(path, b.cookie))?
+            assert r.status.starts_with("4") && !r.body.contains("argon2id")
+        }
+
+        // Names come out escaped, in answers and on pages.
+        let named = "<D:mkcol xmlns:D='DAV:' xmlns:C='urn:ietf:params:xml:ns:caldav'><D:set><D:prop><D:resourcetype><D:collection/><C:calendar/></D:resourcetype><D:displayname>&lt;i&gt; &amp; &quot;more&quot;</D:displayname></D:prop></D:set></D:mkcol>"
+        assert ask(a, door, dav("MKCOL", "/my/ana/calendars/odd/", ana, "", named))?.status == "201"
+        let told = ask(a, door, dav("PROPFIND", "/my/ana/calendars/odd/", ana, "Depth: 0\r\n", ""))?
+        assert told.body.contains("&lt;i&gt; &amp; ") && !told.body.contains("<i>")
+        let page = ask(a, door, get("/calendar/calendars", b.cookie))?
+        assert page.body.contains("&lt;i&gt; &amp; ") && !page.body.contains("<i> &")
+
+        // What is no calendar, no XML or too much is refused.
+        assert ask(a, door, dav("PUT", "${PERSONAL}a.ics", ana, "", "hello"))?.status == "403"
+        assert ask(a, door, dav("PUT", "${PERSONAL}a.ics", ana, "", ""))?.status == "403"
+        assert ask(a, door, dav("PUT", "/my/ana/contacts/personal/a.vcf", ana, "", event("e", "Not a card", "")))?.status == "403"
+        assert ask(a, door, dav("PROPFIND", PERSONAL, ana, "", "<a><b></a>"))?.status == "400"
+        // Entities of one's own mean nothing here: they are neither made larger nor read from files.
+        let trick = "<!DOCTYPE a [<!ENTITY y SYSTEM 'file:///etc/hostname'><!ENTITY z 'zzzz'>]><D:propertyupdate xmlns:D='DAV:'><D:set><D:prop><D:displayname>&y;&z;</D:displayname></D:prop></D:set></D:propertyupdate>"
+        assert ask(a, door, dav("PROPPATCH", PERSONAL, ana, "", trick))?.status == "207"
+        assert ask(a, door, dav("PROPFIND", PERSONAL, ana, "Depth: 0\r\n", ""))?.body.contains("displayname>&amp;y;&amp;z;<")
+        let huge = "PUT ${PERSONAL}big.ics HTTP/1.1\r\nHost: cloud\r\nConnection: close\r\nAuthorization: Basic ${std.enc.base64_str(ana, .Standard)}\r\nExpect: 100-continue\r\nContent-Length: 900000000\r\n\r\n"
+        assert ask(a, door, huge)?.status == "413"
+    }
+}
+
+test "a contact goes from a device to the pages and back" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("venacava")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        std.sys.Fs.make_dir_all("${dir.path()}/users")?
+        let a = venacava.app.App.open(dir.path(), "the-code", "UTC", MitralS.Settings { source: .Plain, names: [], dir: "" })?
+        defer venacava.app.App.close(move a)
+        let door = http.listen_on(http.LOOPBACK, 0)?
+        defer std.sys.Net.close_quiet(move door)
+        let b = first(a, door)?
+        let ana = "ana:long enough"
+        let book = "/my/ana/contacts/personal/"
+        assert ask(a, door, dav("PROPFIND", "/my/ana/contacts/", ana, "Depth: 1\r\n", ""))?.body.contains("<D:href>$book</D:href>")
+        let card = "BEGIN:VCARD\r\nVERSION:4.0\r\nUID:g\r\nFN:Grace <Hall>\r\nTEL;TYPE=cell:+1 415 555 0101\r\nX-ODD:kept\r\nEND:VCARD\r\n"
+        assert ask(a, door, dav("PUT", "${book}g.vcf", ana, "", card))?.status == "201"
+        assert ask(a, door, dav("GET", "${book}g.vcf", ana, "", ""))?.body == card
+        let page = ask(a, door, get("/contacts", b.cookie))?
+        assert page.status == "200" && page.body.contains("Grace &lt;Hall&gt;") && !page.body.contains("Grace <Hall>")
+        let found = ask(a, door, dav("REPORT", book, ana, "Depth: 1\r\n", "<A:addressbook-query xmlns:A='urn:ietf:params:xml:ns:carddav' xmlns:D='DAV:'><D:prop><D:getetag/></D:prop><A:filter><A:prop-filter name='FN'><A:text-match>grace</A:text-match></A:prop-filter></A:filter></A:addressbook-query>"))?
+        assert found.status == "207" && found.body.contains("g.vcf")
+    }
+}

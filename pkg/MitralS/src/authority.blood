@@ -3,7 +3,7 @@
 /// An authority of one's own, for names that no public one can vouch for: `localhost`, addresses
 /// at home, `cloud.local`. Browsers trust its certificates once `authority.pem` is installed on
 /// the device.
-namespace mitral
+namespace MitralS
 
 /// Why there is no certificate.
 pub enum Trouble {

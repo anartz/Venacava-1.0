@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 anartz
-namespace mitral
+namespace MitralS
 
 priv const SECOND: u64 = 1_000_000_000
 
@@ -8,7 +8,7 @@ priv fn local(dir: str, names: Vec<str>) -> Settings { Settings { source: .Local
 
 test "the authority stays the same, so that devices need it only once" {
     provide { std.sys.Host } {
-        let dir = std.r#test.TempDir.with_prefix("mitral")?
+        let dir = std.r#test.TempDir.with_prefix("MitralS")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let place = "${dir.path()}/keys"
         let first = Authority.open(place, "Test")?
@@ -24,7 +24,7 @@ test "the authority stays the same, so that devices need it only once" {
 
 test "a door needs names, and good ones" {
     provide { std.sys.Host } {
-        let dir = std.r#test.TempDir.with_prefix("mitral")?
+        let dir = std.r#test.TempDir.with_prefix("MitralS")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let wrong: Vec<Vec<str>> = [[], ["not a name"], ["localhost", ""]]
         for names in wrong {
@@ -63,7 +63,7 @@ priv fn visit(listener: std.os.Fd, authority: str) -> str needs { std.sys.Host }
 
 test "a client gets in, also after the certificates changed" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
-        let dir = std.r#test.TempDir.with_prefix("mitral")?
+        let dir = std.r#test.TempDir.with_prefix("MitralS")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let d = Door.open(local(dir.path(), ["localhost", "127.0.0.1"]))?
         defer Door.close(move d)

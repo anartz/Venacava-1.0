@@ -69,3 +69,58 @@ pub fn Lang.day(l: Lang, year: i64, month: u64, day: u64) -> str {
         .Es => "$day ${MONTHS_ES[at][0..3]} $year"
     }
 }
+
+priv const DAYS_EN: [str; 7] = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"]
+priv const DAYS_ES: [str; 7] = ["lunes", "martes", "miércoles", "jueves", "viernes", "sábado", "domingo"]
+priv const SHORT_ES: [str; 7] = ["lun", "mar", "mié", "jue", "vie", "sáb", "dom"]
+
+/// The name of a day of the week. 0 is a Monday.
+pub fn Lang.weekday(l: Lang, n: i64) -> str {
+    let at = std.num.clamp(n, 0, 6).to_u64()
+    l.say(DAYS_EN[at], DAYS_ES[at])
+}
+
+pub fn Lang.weekday_short(l: Lang, n: i64) -> str {
+    let at = std.num.clamp(n, 0, 6).to_u64()
+    l.say(DAYS_EN[at][0..3].clone(), SHORT_ES[at])
+}
+
+/// The name of a month alone. 1 is January.
+pub fn Lang.month_name(l: Lang, n: i64) -> str {
+    let at = std.num.clamp(n, 1, 12).to_u64() - 1
+    l.say(MONTHS_EN[at], MONTHS_ES[at])
+}
+
+/// `Tuesday, December 29, 2026`, `martes, 29 de diciembre de 2026`, of the number of a day.
+pub fn Lang.long_day(l: Lang, number: i64) -> str {
+    let d = venacava.days.date(number)
+    let name = l.weekday(venacava.days.weekday(number))
+    match l {
+        .En => "$name, ${l.month_name(d.month)} ${d.day}, ${d.year}"
+        .Es => "$name, ${d.day} de ${l.month_name(d.month)} de ${d.year}"
+    }
+}
+
+/// The same as `day`, of the number of a day.
+pub fn Lang.short_day(l: Lang, number: i64) -> str {
+    let d = venacava.days.date(number)
+    l.day(d.year, d.month.to_u64(), d.day.to_u64())
+}
+
+/// With a capital letter at the beginning.
+pub fn title(text: str) -> str {
+    if text.is_empty() { return "" }
+    let cut: u64 = 1
+    while !text.is_char_boundary(cut) { cut += 1 }
+    "${std.text.upper(text[0..cut])}${text[cut..]}"
+}
+
+/// `one, two and three`.
+pub fn Lang.listing(l: Lang, all: Vec<str>) -> str {
+    let out = ""
+    for i in 0..all.len() {
+        if i > 0 { out.push(if i + 1 < all.len() { ", " } else { l.say(" and ", " y ") }) }
+        out.push(all[i])
+    }
+    out
+}

@@ -1,0 +1,244 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 anartz
+/// A contact as its form shows it, and how its file changes when somebody saves the form. Lines
+/// that the form knows nothing about stay as they are.
+namespace venacava.cards
+
+/// A phone, an address for mail or a website.
+pub struct Row {
+    pub kind: str
+    pub value: str
+    /// What stood there when the form was made. That tells which line it is.
+    pub was: str
+}
+
+pub struct Place {
+    pub kind: str
+    pub street: str
+    pub city: str
+    pub state: str
+    pub code: str
+    pub country: str
+    /// `Place.key` when the form was made.
+    pub was: str
+}
+
+pub struct Card {
+    pub given: str
+    pub family: str
+    pub company: str
+    pub job: str
+    pub phones: Vec<Row>
+    pub emails: Vec<Row>
+    pub sites: Vec<Row>
+    pub places: Vec<Place>
+    /// `1985-04-12`, or `--04-12` without a year.
+    pub birthday: str
+    pub notes: str
+    /// A new picture, as a JPEG.
+    pub photo: Option<Vec<u8>>
+    pub without_photo: bool
+}
+
+pub fn Card.empty() -> Card {
+    Card { given: "", family: "", company: "", job: "", phones: [], emails: [], sites: [], places: [], birthday: "", notes: "", photo: .None, without_photo: false }
+}
+
+pub fn Place.key(p: Place) -> str { "${p.street}|${p.city}|${p.state}|${p.code}|${p.country}".replace("\r", "").replace("\n", " ") }
+
+pub fn Place.is_empty(p: Place) -> bool { p.street.is_empty() && p.city.is_empty() && p.state.is_empty() && p.code.is_empty() && p.country.is_empty() }
+
+priv fn rows_of(ways: Vec<venacava.people.Way>) -> Vec<Row> { ways.map { w => Row { kind: w.kind.clone(), value: w.value.clone(), was: w.value.clone() } } }
+
+priv fn place_of(a: venacava.people.Address) -> Place {
+    let p = Place { kind: a.kind.clone(), street: a.street.clone(), city: a.city.clone(), state: a.state.clone(), code: a.code.clone(), country: a.country.clone(), was: "" }
+    p.was = p.key()
+    p
+}
+
+priv fn lines_of(text: str) -> str { text.replace("\r\n", "\n").replace("\r", "\n").trim_end().clone() }
+
+pub fn of(s: venacava.lines.Sheet, part: u64) -> Card {
+    let p = venacava.people.read(s, part)
+    // Some files have the whole name only.
+    let whole = s.plain(part, "FN").trim().clone()
+    let company = first_of(s, part)
+    let given = if p.given.is_empty() && p.family.is_empty() && whole != company { whole } else { p.given.clone() }
+    Card {
+        given, family: p.family.clone(), company, job: p.job.trim().clone()
+        phones: rows_of(p.phones), emails: rows_of(p.emails), sites: rows_of(p.sites), places: p.addresses.map { a => place_of(a) }
+        birthday: p.birthday.clone(), notes: lines_of(p.notes), photo: .None, without_photo: false
+    }
+}
+
+/// The company, without the department.
+priv fn first_of(s: venacava.lines.Sheet, part: u64) -> str { venacava.lines.pieces(s.raw(part, "ORG"), ';')[0].trim().clone() }
+
+/// What to call somebody, by what the form has.
+pub fn Card.name(c: Card) -> str {
+    let whole = "${c.given} ${c.family}".trim().clone()
+    if !whole.is_empty() { return whole }
+    if !c.company.is_empty() { return c.company.clone() }
+    for r in c.emails { if !r.value.is_empty() { return r.value.clone() } }
+    for r in c.phones { if !r.value.is_empty() { return r.value.clone() } }
+    ""
+}
+
+// Writing
+
+/// A new contact.
+pub fn fresh(new: Card, uid: str, now: i64) -> Vec<u8> fails { venacava.lines.Unreadable } {
+    let s = venacava.lines.Sheet.read("BEGIN:VCARD\r\nVERSION:3.0\r\nPRODID:-//Vena Cava//EN\r\nUID:$uid\r\nEND:VCARD\r\n")?
+    changed(s, new, now)
+}
+
+priv fn change(name: str, lines: Vec<str>) -> venacava.lines.Change { venacava.lines.Change { name: name.clone(), lines: lines.clone() } }
+
+priv fn text_line(name: str, text: str) -> Vec<str> { if text.is_empty() { [] } else { ["$name:${venacava.lines.escaped(text)}"] } }
+
+/// The file with what the form has now.
+pub fn changed(s: venacava.lines.Sheet, new: Card, now: i64) -> Vec<u8> {
+    let old = of(s, 0)
+    let four = s.raw(0, "VERSION").trim() == "4.0"
+    let changes: Vec<venacava.lines.Change> = []
+    let named = old.given != new.given || old.family != new.family
+    if named || s.find(0, "N").is_none() {
+        let n = venacava.lines.pieces(s.raw(0, "N"), ';')
+        while n.len() < 5 { n.push("") }
+        n[0] = new.family.clone()
+        n[1] = new.given.clone()
+        changes.push(change("N", ["N:${std.text.join(n.map { x => venacava.lines.escaped(x) }, ";")}"]))
+        if named || s.raw(0, "FN").is_empty() {
+            let parts: Vec<str> = []
+            for i in [3u64, 1, 2, 0, 4] { if !n[i].trim().is_empty() { parts.push(n[i].trim().clone()) } }
+            let whole = std.text.join(parts, " ")
+            changes.push(change("FN", ["FN:${venacava.lines.escaped(if whole.is_empty() { new.name() } else { whole })}"]))
+        }
+    }
+    if old.company != new.company {
+        let all = venacava.lines.pieces(s.raw(0, "ORG"), ';')
+        all[0] = new.company.clone()
+        let some = all.any { x => !x.trim().is_empty() }
+        changes.push(change("ORG", if some { ["ORG:${std.text.join(all.map { x => venacava.lines.escaped(x) }, ";")}"] } else { [] }))
+        if !named && s.plain(0, "FN").trim() == old.company { changes.push(change("FN", ["FN:${venacava.lines.escaped(new.name())}"])) }
+    }
+    if old.job != new.job { changes.push(change("TITLE", text_line("TITLE", new.job))) }
+    if old.notes != new.notes { changes.push(change("NOTE", text_line("NOTE", new.notes))) }
+    if old.birthday != new.birthday { changes.push(change("BDAY", birthday_line(new.birthday, four))) }
+
+    // Labels go with the lines that they belong to.
+    let groups: Vec<str> = []
+    let p = venacava.people.read(s, 0)
+    if rows_changed(s, "TEL", p.phones, new.phones, mut groups) is .Some(lines) { changes.push(change("TEL", lines)) }
+    if rows_changed(s, "EMAIL", p.emails, new.emails, mut groups) is .Some(lines) { changes.push(change("EMAIL", lines)) }
+    if rows_changed(s, "URL", p.sites, new.sites, mut groups) is .Some(lines) { changes.push(change("URL", lines)) }
+    if places_changed(s, p.addresses, new.places, mut groups) is .Some(lines) { changes.push(change("ADR", lines)) }
+
+    if new.photo is .Some(data) { changes.push(change("PHOTO", [venacava.people.photo_line(data, if four { "4.0" } else { "3.0" })])) }
+    else if new.without_photo { changes.push(change("PHOTO", [])) }
+    changes.push(change("REV", ["REV:${venacava.moments.clock_text(now)}Z"]))
+    s.changed(0, changes, { i => s.lines[i].name.starts_with("X-AB") && groups.contains(s.lines[i].group) }, [])
+}
+
+/// Without a year, phones of Apple take 1604, and version 4 has a way of its own.
+priv fn birthday_line(day: str, four: bool) -> Vec<str> {
+    if day.is_empty() { return [] }
+    if day.starts_with("--") {
+        let rest = day[2..].clone()
+        return [if four { "BDAY:--${rest.replace("-", "")}" } else { "BDAY;X-APPLE-OMIT-YEAR=1604:1604-$rest" }]
+    }
+    [if four { "BDAY:${day.replace("-", "")}" } else { "BDAY:$day" }]
+}
+
+/// The lines for the phones and the like, if any of them is different.
+priv fn rows_changed(s: venacava.lines.Sheet, name: str, old: Vec<venacava.people.Way>, new: Vec<Row>, mut groups: Vec<str>) -> Option<Vec<str>> {
+    let rows = new.filter { r => !r.value.is_empty() }
+    let same = rows.len() == old.len()
+    for i in 0..std.num.min(rows.len(), old.len()) { if rows[i].value != old[i].value || rows[i].kind != old[i].kind { same = false } }
+    if same { return .None }
+    let out: Vec<str> = []
+    let used: Vec<u64> = []
+    for r in rows {
+        let at = pick(old, r, used) ?? {
+            out.push("$name${type_param(r.kind)}:${written(name, r.value)}")
+            continue
+        }
+        used.push(at)
+        let w = old[at]
+        if w.value == r.value && w.kind == r.kind { out.push(s.unfolded(w.line)) } else {
+            out.push("${head(s.lines[w.line], if w.kind == r.kind { .None } else { .Some(r.kind.clone()) })}:${written(name, r.value)}")
+            if w.kind != r.kind { groups.push(s.lines[w.line].group.clone()) }
+        }
+    }
+    for i in 0..old.len() { if !used.contains(i) { groups.push(s.lines[old[i].line].group.clone()) } }
+    groups.retain { g => !g.is_empty() }
+    .Some(out)
+}
+
+/// Which of the old lines a row is.
+priv fn pick(old: Vec<venacava.people.Way>, r: Row, used: Vec<u64>) -> Option<u64> {
+    if r.was.is_empty() { return .None }
+    for exact in [true, false] {
+        for i in 0..old.len() {
+            if !used.contains(i) && old[i].value == r.was && (!exact || old[i].kind == r.kind) { return .Some(i) }
+        }
+    }
+    .None
+}
+
+/// Addresses of websites have commas of their own, which stay without escapes.
+priv fn written(name: str, value: str) -> str {
+    let one = std.text.join(value.split_whitespace(), " ")
+    if name == "URL" { one } else { venacava.lines.escaped(one) }
+}
+
+priv fn type_param(kind: str) -> str { if kind == "other" { "" } else { ";TYPE=${std.text.ascii_upper_str(kind)}" } }
+
+/// A line up to its value, with another kind if need be. Everything else that it says stays.
+priv fn head(l: venacava.lines.Line, kind: Option<str>) -> str {
+    let out = if l.group.is_empty() { l.name.clone() } else { "${l.group}.${l.name}" }
+    for p in l.params {
+        // The value is written as a text now.
+        if p.name == "VALUE" { continue }
+        if p.name == "TYPE" && kind.is_some() {
+            for one in p.value.split(",") {
+                let t = std.text.ascii_upper_str(one.trim())
+                let is_kind = t == "CELL" || t == "IPHONE" || t == "HOME" || t == "WORK" || t == "FAX" || t == "OTHER"
+                if !is_kind && !t.is_empty() { out.push(";TYPE=$t") }
+            }
+            continue
+        }
+        out.push(venacava.lines.param(p.name, p.value))
+    }
+    if kind is .Some(k) { out.push(type_param(k)) }
+    out
+}
+
+priv fn places_changed(s: venacava.lines.Sheet, old: Vec<venacava.people.Address>, new: Vec<Place>, mut groups: Vec<str>) -> Option<Vec<str>> {
+    let rows = new.filter { p => !p.is_empty() }
+    let before = old.map { a => place_of(a) }
+    let same = rows.len() == before.len()
+    for i in 0..std.num.min(rows.len(), before.len()) { if rows[i].key() != before[i].was || rows[i].kind != before[i].kind { same = false } }
+    if same { return .None }
+    let out: Vec<str> = []
+    let used: Vec<u64> = []
+    for p in rows {
+        let value = ";"
+        for x in [lines_of(p.street), p.city.clone(), p.state.clone(), p.code.clone(), p.country.clone()] { value.push(";${venacava.lines.escaped(x)}") }
+        let at: Option<u64> = .None
+        for i in 0..before.len() { if at.is_none() && !p.was.is_empty() && !used.contains(i) && before[i].was == p.was { at = .Some(i) } }
+        let i = at ?? {
+            out.push("ADR${type_param(p.kind)}:$value")
+            continue
+        }
+        used.push(i)
+        let line = old[i].line
+        if p.key() == p.was && p.kind == before[i].kind { out.push(s.unfolded(line)) } else {
+            out.push("${head(s.lines[line], if p.kind == before[i].kind { .None } else { .Some(p.kind.clone()) })}:$value")
+            if p.kind != before[i].kind { groups.push(s.lines[line].group.clone()) }
+        }
+    }
+    for i in 0..old.len() { if !used.contains(i) { groups.push(s.lines[old[i].line].group.clone()) } }
+    groups.retain { g => !g.is_empty() }
+    .Some(out)
+}

@@ -1,0 +1,64 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 anartz
+namespace venacava.events
+
+priv fn sheet(inside: str) -> venacava.lines.Sheet fails { venacava.lines.Unreadable } {
+    venacava.lines.Sheet.read("BEGIN:VCALENDAR\nVERSION:2.0\n${inside}END:VCALENDAR\n")?
+}
+
+/// The times from a day in 2026 on, as they are in UTC.
+priv fn shown(s: venacava.lines.Sheet, month: i64, day: i64, most: u64) -> str needs { std.sys.Fs } {
+    let z = venacava.moments.Zones.new(venacava.zone.Zone.utc())
+    let from = venacava.days.number(2026, month, day) * 86_400
+    let out: Vec<str> = []
+    for t in times(mut z, s, from, from + 400 * 86_400, most) {
+        out.push("${venacava.moments.clock_text(t.from)[4..13]}+${(t.to - t.from) / 3600}")
+    }
+    std.text.join(out, " ")
+}
+
+const VIENNA: str = "BEGIN:VTIMEZONE\nTZID:Office\nBEGIN:DAYLIGHT\nDTSTART:19810329T020000\nRRULE:FREQ=YEARLY;BYMONTH=3;BYDAY=-1SU\nTZOFFSETFROM:+0100\nTZOFFSETTO:+0200\nEND:DAYLIGHT\nBEGIN:STANDARD\nDTSTART:19961027T030000\nRRULE:FREQ=YEARLY;BYMONTH=10;BYDAY=-1SU\nTZOFFSETFROM:+0200\nTZOFFSETTO:+0100\nEND:STANDARD\nEND:VTIMEZONE\n"
+
+test "a weekly event stays at its hour when the clocks change, with some times left out or moved" {
+    provide { std.sys.Host } {
+        let s = sheet("${VIENNA}BEGIN:VEVENT\nUID:a\nSUMMARY:Yoga\nDTSTART;TZID=Office:20260316T190000\nDTEND;TZID=Office:20260316T210000\nRRULE:FREQ=WEEKLY;COUNT=5\nEXDATE;TZID=Office:20260323T190000\nEND:VEVENT\nBEGIN:VEVENT\nUID:a\nSUMMARY:Yoga outside\nRECURRENCE-ID;TZID=Office:20260406T190000\nDTSTART;TZID=Office:20260407T080000\nDURATION:PT1H\nEND:VEVENT\n")?
+        assert shown(s, 1, 1, 9) == "0316T1800+2 0330T1700+2 0407T0600+1 0413T1700+2"
+        let z = venacava.moments.Zones.new(venacava.zone.Zone.utc())
+        let f = facts(mut z, s)
+        assert f.kind == "VEVENT" && f.title == "Yoga" && f.more.contains("outside") && fault(s) is .None
+        assert f.from == venacava.days.number(2026, 3, 16) * 86_400 + 18 * 3600 && f.to < venacava.days.number(2026, 4, 17) * 86_400
+    }
+}
+
+test "whole days, tasks and odd ones" {
+    provide { std.sys.Host } {
+        let trip = sheet("BEGIN:VEVENT\nUID:a\nDTSTART;VALUE=DATE:20260801\nDTEND;VALUE=DATE:20260804\nRRULE:FREQ=YEARLY\nEND:VEVENT\n")?
+        assert shown(trip, 8, 3, 5) == "0801T0000+72 0801T0000+72"
+        assert shown(trip, 8, 4, 5) == "0801T0000+72"
+        let day = sheet("BEGIN:VEVENT\nUID:a\nDTSTART;VALUE=DATE:20260801\nRDATE;VALUE=DATE:20260901,20261001\nEXDATE;VALUE=DATE:20260901\nEND:VEVENT\n")?
+        assert shown(day, 1, 1, 5) == "0801T0000+24 1001T0000+24"
+        // The first time counts although it isn't a Monday.
+        let odd = sheet("BEGIN:VEVENT\nUID:a\nDTSTART:20260804T100000Z\nRRULE:FREQ=WEEKLY;BYDAY=MO;COUNT=3\nEND:VEVENT\n")?
+        assert shown(odd, 1, 1, 9) == "0804T1000+0 0810T1000+0 0817T1000+0"
+        let task = sheet("BEGIN:VTODO\nUID:a\nDUE:20260804T100000Z\nEND:VTODO\n")?
+        assert shown(task, 1, 1, 9) == "0804T1000+0"
+        let whenever = sheet("BEGIN:VTODO\nUID:a\nEND:VTODO\n")?
+        let z = venacava.moments.Zones.new(venacava.zone.Zone.utc())
+        assert shown(whenever, 1, 1, 9) == "" && facts(mut z, whenever).to == NEVER
+    }
+}
+
+test "files that aren't one event" {
+    assert fault(sheet("")?) == .Some(Fault.NoEvent)
+    assert fault(sheet("BEGIN:VEVENT\nUID:a\nEND:VEVENT\nBEGIN:VEVENT\nUID:b\nEND:VEVENT\n")?) == .Some(Fault.SeveralEvents)
+    assert fault(sheet("METHOD:REQUEST\nBEGIN:VEVENT\nUID:a\nEND:VEVENT\n")?) == .Some(Fault.Message)
+}
+
+test "lengths and moments" {
+    assert venacava.moments.parse_length("P1DT2H") == .Some(venacava.moments.Length { days: 1, seconds: 7200 })
+    assert venacava.moments.parse_length("-PT15M") == .Some(venacava.moments.Length { days: 0, seconds: -900 })
+    for bad in ["", "P", "PT", "1D", "P1", "P1H", "PT1D", "P99999999999D"] { assert venacava.moments.parse_length(bad) is .None }
+    for bad in ["", "2026", "20260230", "20260201T25", "20260201T250000", "20260201X100000", "ñññññ"] { assert venacava.moments.parse(bad, "") is .None }
+    let m = venacava.moments.parse("20260201T100000", "Europe/Madrid") ?? fail std.NotFound {}
+    assert m.line("DTSTART") == "DTSTART;TZID=Europe/Madrid:20260201T100000"
+}

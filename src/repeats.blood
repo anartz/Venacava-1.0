@@ -1,0 +1,404 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 anartz
+/// Rules for what happens again and again (RFC 5545, 3.3.10). Times are seconds as the clock on
+/// the wall shows them, since a meeting at nine stays at nine when the clocks change.
+namespace venacava.repeats
+
+@derive(Copy, Eq, Ord, Show)
+pub enum Every { Second, Minute, Hour, Day, Week, Month, Year }
+
+/// A day of the week, such as the second Tuesday (`nth` is 2), the last one (-1) or each (0).
+@derive(Copy, Eq, Show)
+pub struct Weekday { pub nth: i64, pub day: i64 }
+
+pub struct Rule {
+    pub every: Every
+    pub interval: i64
+    pub count: Option<i64>
+    /// The last moment that counts.
+    pub until: Option<i64>
+    pub seconds: Vec<i64>
+    pub minutes: Vec<i64>
+    pub hours: Vec<i64>
+    pub weekdays: Vec<Weekday>
+    pub month_days: Vec<i64>
+    pub year_days: Vec<i64>
+    pub weeks: Vec<i64>
+    pub months: Vec<i64>
+    pub positions: Vec<i64>
+    pub week_start: i64
+}
+
+priv const DAY: i64 = 86_400
+/// No calendar goes further than this year. Rules without an end stop there.
+priv const LAST_YEAR: i64 = 2999
+/// How many days, months and so on are looked through without finding anything. Some rules have
+/// no days at all, such as each February 30.
+priv const PATIENCE: u64 = 20_000
+
+/// More times a day than one a minute are left out, or a year of them would fill the memory.
+priv const MOST_A_DAY: u64 = 1440
+
+pub fn Rule.plain(every: Every) -> Rule {
+    Rule { every, interval: 1, count: .None, until: .None, seconds: [], minutes: [], hours: [], weekdays: [], month_days: [], year_days: [], weeks: [], months: [], positions: [], week_start: 0 }
+}
+
+pub const DAY_NAMES: [str; 7] = ["MO", "TU", "WE", "TH", "FR", "SA", "SU"]
+
+priv fn day_named(name: str) -> Option<i64> {
+    for i in 0..7 { if DAY_NAMES[i] == name { return .Some(i.to_i64()) } }
+    .None
+}
+
+/// Numbers with commas in between, none of them out of its range.
+priv fn numbers(text: str, least: i64, most: i64, below: bool) -> Option<Vec<i64>> {
+    let out: Vec<i64> = []
+    for part in text.split(",") {
+        let n = std.num.parse_i64(if part.starts_with("+") { part[1..].clone() } else { part.clone() }) ?? return .None
+        let size = if n < 0 { 0 - n } else { n }
+        if size < least || size > most || (n < 0 && !below) { return .None }
+        if !out.contains(n) { out.push(n) }
+    }
+    out.sort()
+    .Some(out)
+}
+
+/// Reads a rule. `until` gives the moment that a date in it stands for.
+pub fn Rule.parse(text: str, until: str -> Option<i64>) -> Option<Rule> {
+    let r = Rule.plain(.Year)
+    let has_every = false
+    for part in std.text.upper(text.trim()).split(";") {
+        if part.is_empty() { continue }
+        let cut = part.find("=") ?? return .None
+        let value = part[cut + 1..].trim().clone()
+        match part[0..cut] {
+            "FREQ" => {
+                has_every = true
+                r.every = match value {
+                    "SECONDLY" => .Second
+                    "MINUTELY" => .Minute
+                    "HOURLY" => .Hour
+                    "DAILY" => .Day
+                    "WEEKLY" => .Week
+                    "MONTHLY" => .Month
+                    "YEARLY" => .Year
+                    _ => return .None
+                }
+            }
+            "INTERVAL" => {
+                let n = std.num.parse_i64(value) ?? return .None
+                if n < 1 || n > 1_000_000 { return .None }
+                r.interval = n
+            }
+            "COUNT" => {
+                let n = std.num.parse_i64(value) ?? return .None
+                if n < 1 { return .None }
+                r.count = .Some(n)
+            }
+            "UNTIL" => r.until = .Some(until(value)?)
+            "BYSECOND" => r.seconds = numbers(value, 0, 60, false)?
+            "BYMINUTE" => r.minutes = numbers(value, 0, 59, false)?
+            "BYHOUR" => r.hours = numbers(value, 0, 23, false)?
+            "BYMONTHDAY" => r.month_days = numbers(value, 1, 31, true)?
+            "BYYEARDAY" => r.year_days = numbers(value, 1, 366, true)?
+            "BYWEEKNO" => r.weeks = numbers(value, 1, 53, true)?
+            "BYMONTH" => r.months = numbers(value, 1, 12, false)?
+            "BYSETPOS" => r.positions = numbers(value, 1, 366, true)?
+            "WKST" => r.week_start = day_named(value)?
+            "BYDAY" => for one in value.split(",") {
+                let name = one.trim().clone()
+                if name.len() < 2 || !std.bytes.is_ascii(name) { return .None }
+                let day = day_named(name[name.len() - 2..].clone())?
+                let nth: i64 = 0
+                if name.len() > 2 { nth = numbers(name[0..name.len() - 2].clone(), 1, 53, true)?[0] }
+                let w = Weekday { nth, day }
+                if !r.weekdays.contains(w) { r.weekdays.push(w) }
+            }
+            // Later rules may have more to say, which can't be guessed.
+            _ => if !part.starts_with("X-") { return .None }
+        }
+    }
+    if !has_every { return .None }
+    .Some(r)
+}
+
+priv fn listed(name: str, xs: Vec<i64>) -> str {
+    if xs.is_empty() { return "" }
+    let out = ";$name="
+    for i in 0..xs.len() {
+        if i > 0 { out.push(",") }
+        out.push_i64(xs[i])
+    }
+    out
+}
+
+/// The rule as text, with `until` as it has to be written.
+pub fn Rule.text(r: Rule, until: str) -> str {
+    let name = match r.every {
+        .Second => "SECONDLY"
+        .Minute => "MINUTELY"
+        .Hour => "HOURLY"
+        .Day => "DAILY"
+        .Week => "WEEKLY"
+        .Month => "MONTHLY"
+        .Year => "YEARLY"
+    }
+    let out = "FREQ=$name"
+    if r.interval != 1 { out.push(";INTERVAL=${r.interval}") }
+    if r.count is .Some(n) { out.push(";COUNT=$n") }
+    if !until.is_empty() { out.push(";UNTIL=$until") }
+    if !r.weekdays.is_empty() {
+        out.push(";BYDAY=")
+        for i in 0..r.weekdays.len() {
+            let w = r.weekdays[i]
+            if i > 0 { out.push(",") }
+            if w.nth != 0 { out.push_i64(w.nth) }
+            out.push(DAY_NAMES[w.day.to_u64()])
+        }
+    }
+    out.push(listed("BYSECOND", r.seconds))
+    out.push(listed("BYMINUTE", r.minutes))
+    out.push(listed("BYHOUR", r.hours))
+    out.push(listed("BYMONTHDAY", r.month_days))
+    out.push(listed("BYYEARDAY", r.year_days))
+    out.push(listed("BYWEEKNO", r.weeks))
+    out.push(listed("BYMONTH", r.months))
+    out.push(listed("BYSETPOS", r.positions))
+    if r.week_start != 0 { out.push(";WKST=${DAY_NAMES[r.week_start.to_u64()]}") }
+    out
+}
+
+/// Goes through the times of a rule, one after the other.
+pub struct Walk {
+    /// The rule, with what follows from its first time filled in.
+    priv rule: Rule
+    priv start: i64
+    /// The day, week, month or year that comes next. For parts of a day it is a moment.
+    priv at: i64
+    /// Times that are found already, the last one first.
+    priv ready: Vec<i64>
+    priv given: i64
+    priv done: bool
+    /// The times of a day.
+    priv times: Vec<i64>
+}
+
+priv fn unit(e: Every) -> i64 {
+    match e {
+        .Hour => 3600
+        .Minute => 60
+        _ => 1
+    }
+}
+
+/// The number of the period that a day is in.
+priv fn Rule.period(r: Rule, day: i64) -> i64 {
+    match r.every {
+        .Year => venacava.days.date(day).year
+        .Month => {
+            let d = venacava.days.date(day)
+            d.year * 12 + d.month - 1
+        }
+        // The first day of its week.
+        .Week => day - venacava.days.rest(venacava.days.weekday(day) - r.week_start, 7)
+        _ => day
+    }
+}
+
+/// The times from `start` on. What is before `from` may be left out, if that saves time.
+pub fn Rule.walk(rule: Rule, start: i64, from: i64) -> Walk {
+    let r = rule.clone()
+    let day = venacava.days.down(start, DAY)
+    let clock = venacava.days.rest(start, DAY)
+    let d = venacava.days.date(day)
+    if r.weeks.is_empty() && r.year_days.is_empty() && r.month_days.is_empty() && r.weekdays.is_empty() {
+        match r.every {
+            .Year => {
+                if r.months.is_empty() { r.months.push(d.month) }
+                r.month_days.push(d.day)
+            }
+            .Month => r.month_days.push(d.day)
+            .Week => r.weekdays.push(Weekday { nth: 0, day: venacava.days.weekday(day) })
+            _ => {}
+        }
+    }
+    let times: Vec<i64> = []
+    if r.every >= Every.Day {
+        if r.hours.is_empty() { r.hours.push(clock / 3600) }
+        if r.minutes.is_empty() { r.minutes.push(clock / 60 % 60) }
+        if r.seconds.is_empty() { r.seconds.push(clock % 60) }
+        for h in r.hours { for m in r.minutes { for s in r.seconds { times.push(h * 3600 + m * 60 + s) } } }
+        times.sort()
+        times.truncate(MOST_A_DAY)
+    } else {
+        if r.every is .Hour && r.minutes.is_empty() { r.minutes.push(clock / 60 % 60) }
+        if !(r.every is .Second) && r.seconds.is_empty() { r.seconds.push(clock % 60) }
+    }
+    let at = if r.every >= Every.Day { r.period(day) } else { venacava.days.down(start, unit(r.every)) }
+    if r.count.is_none() && from > start {
+        // Without a number of times nothing has to be counted, so that the way there is free.
+        let goal = if r.every >= Every.Day { r.period(venacava.days.down(from, DAY)) } else { venacava.days.down(from, unit(r.every)) }
+        let step = if r.every is .Week { r.interval * 7 } else { r.interval }
+        // One less, as the times of one period can reach into the next.
+        at += std.num.max((goal - at) / step - 1, 0) * step
+    }
+    Walk { rule: r, start, at, ready: [], given: 0, done: false, times }
+}
+
+/// Whether `n`, or `n` counted from the end of `size`, is among them.
+priv fn has(xs: Vec<i64>, n: i64, size: i64) -> bool { xs.contains(n) || xs.contains(n - size - 1) }
+
+/// The number of the week that a day is in, and how many weeks its year has. The first week is
+/// the one that has four days or more in the new year.
+priv fn week_of(day: i64, start: i64) -> (i64, i64) {
+    // The fourth day of a week decides which year it belongs to.
+    let middle = day - venacava.days.rest(venacava.days.weekday(day) - start, 7) + 3
+    let year = venacava.days.date(middle).year
+    let first = venacava.days.number(year, 1, 1)
+    let n = (middle - first) / 7 + 1
+    let length: i64 = if venacava.days.is_leap(year) { 366 } else { 365 }
+    let ahead = venacava.days.rest(middle - first, 7)
+    (n, (length - 1 - ahead) / 7 + 1)
+}
+
+priv fn Rule.has_weekday(r: Rule, day: i64, d: venacava.days.Date) -> bool {
+    let name = venacava.days.weekday(day)
+    for w in r.weekdays {
+        if w.day != name { continue }
+        if w.nth == 0 || r.every < Every.Month { return true }
+        // Counted within the month, or within the year if that isn't about months.
+        let by_month = r.every is .Month || !r.months.is_empty()
+        let n = if by_month { d.day } else { day - venacava.days.number(d.year, 1, 1) + 1 }
+        let size: i64 = if by_month { venacava.days.length(d.year, d.month) } else if venacava.days.is_leap(d.year) { 366 } else { 365 }
+        if w.nth == (n - 1) / 7 + 1 || w.nth == -1 - (size - n) / 7 { return true }
+    }
+    false
+}
+
+/// Whether the rule allows this day.
+priv fn Rule.has_day(r: Rule, day: i64) -> bool {
+    let d = venacava.days.date(day)
+    if !r.months.is_empty() && !r.months.contains(d.month) { return false }
+    if !r.month_days.is_empty() && !has(r.month_days, d.day, venacava.days.length(d.year, d.month)) { return false }
+    if !r.weekdays.is_empty() && !r.has_weekday(day, d) { return false }
+    if !r.year_days.is_empty() {
+        let size: i64 = if venacava.days.is_leap(d.year) { 366 } else { 365 }
+        if !has(r.year_days, day - venacava.days.number(d.year, 1, 1) + 1, size) { return false }
+    }
+    if !r.weeks.is_empty() {
+        let (n, all) = week_of(day, r.week_start)
+        if !has(r.weeks, n, all) { return false }
+    }
+    true
+}
+
+/// The times in the period that comes next.
+priv fn Walk.look(mut w: Walk) -> Vec<i64> {
+    let out: Vec<i64> = []
+    if w.rule.every < Every.Day {
+        let size = unit(w.rule.every)
+        let moment = w.at * size
+        let day = venacava.days.down(moment, DAY)
+        let clock = moment - day * DAY
+        // What doesn't fit is passed over whole: the day, the hour or the minute.
+        let over: i64 = if !w.rule.has_day(day) {
+            DAY - clock
+        } else if !w.rule.hours.is_empty() && !w.rule.hours.contains(clock / 3600) {
+            3600 - clock % 3600
+        } else if w.rule.every is .Second && !w.rule.minutes.is_empty() && !w.rule.minutes.contains(clock / 60 % 60) {
+            60 - clock % 60
+        } else {
+            0
+        }
+        if over > 0 {
+            let step = size * w.rule.interval
+            w.at += (over + step - 1) / step * w.rule.interval
+            return out
+        }
+        w.at += w.rule.interval
+        if w.rule.every is .Second {
+            if w.rule.seconds.is_empty() || w.rule.seconds.contains(clock % 60) { out.push(moment) }
+        } else if w.rule.every is .Minute {
+            if w.rule.minutes.is_empty() || w.rule.minutes.contains(clock / 60 % 60) {
+                for s in w.rule.seconds { out.push(moment + s) }
+            }
+        } else {
+            for m in w.rule.minutes { for s in w.rule.seconds { out.push(moment + m * 60 + s) } }
+        }
+        return out
+    }
+    let first = w.at
+    let count: i64 = 1
+    match w.rule.every {
+        .Year => {
+            first = venacava.days.number(w.at, 1, 1)
+            count = if venacava.days.is_leap(w.at) { 366 } else { 365 }
+            w.at += w.rule.interval
+        }
+        .Month => {
+            let year = venacava.days.down(w.at, 12)
+            let month = venacava.days.rest(w.at, 12) + 1
+            first = venacava.days.number(year, month, 1)
+            count = venacava.days.length(year, month)
+            w.at += w.rule.interval
+        }
+        .Week => {
+            count = 7
+            w.at += w.rule.interval * 7
+        }
+        _ => w.at += w.rule.interval
+    }
+    let day = first
+    while day < first + count {
+        // Months that don't count are passed over whole.
+        if w.rule.every is .Year && !w.rule.months.is_empty() {
+            let d = venacava.days.date(day)
+            if !w.rule.months.contains(d.month) {
+                day += venacava.days.length(d.year, d.month) - d.day + 1
+                continue
+            }
+        }
+        if w.rule.has_day(day) { for t in w.times { out.push(day * DAY + t) } }
+        day += 1
+    }
+    out
+}
+
+/// The next time, or nothing after the last one.
+pub fn Walk.next(mut w: Walk) -> Option<i64> {
+    let tries: u64 = 0
+    while !w.done {
+        if w.ready.try_pop() is .Some(t) {
+            if t < w.start { continue }
+            if w.rule.until is .Some(end) && t > end { break }
+            if w.rule.count is .Some(n) && w.given >= n { break }
+            w.given += 1
+            return .Some(t)
+        }
+        tries += 1
+        if tries > PATIENCE || w.year() > LAST_YEAR { break }
+        let found = w.look()
+        if !w.rule.positions.is_empty() {
+            let some: Vec<i64> = []
+            let size = found.len().to_i64()
+            for i in 0..found.len() {
+                if has(w.rule.positions, i.to_i64() + 1, size) { some.push(found[i]) }
+            }
+            found = some
+        }
+        found.reverse()
+        w.ready = found
+    }
+    w.done = true
+    .None
+}
+
+/// About the year that comes next.
+priv fn Walk.year(w: Walk) -> i64 {
+    match w.rule.every {
+        .Year => w.at
+        .Month => w.at / 12
+        .Week | .Day => w.at / 365 + 1970
+        _ => w.at * unit(w.rule.every) / DAY / 365 + 1970
+    }
+}

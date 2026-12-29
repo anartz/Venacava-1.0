@@ -1,0 +1,1125 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 anartz
+/// CalDAV (RFC 4791) and CardDAV (RFC 6352), by which phones and computers keep their calendars
+/// and contacts in step with the ones here. Both are WebDAV with a few more questions to ask.
+///
+///     /my/ana/                    who Ana is, and where to find the rest
+///     /my/ana/calendars/ID/NAME   an event
+///     /my/ana/contacts/ID/NAME    a contact
+namespace venacava.caldav
+
+priv const DAV: str = "DAV:"
+priv const CAL: str = "urn:ietf:params:xml:ns:caldav"
+priv const CARD: str = "urn:ietf:params:xml:ns:carddav"
+priv const SERVER: str = "http://calendarserver.org/ns/"
+priv const APPLE: str = "http://apple.com/ns/ical/"
+priv const SPACES: str = "xmlns:D=\"DAV:\" xmlns:C=\"urn:ietf:params:xml:ns:caldav\" xmlns:A=\"urn:ietf:params:xml:ns:carddav\" xmlns:S=\"http://calendarserver.org/ns/\" xmlns:I=\"http://apple.com/ns/ical/\""
+/// Requests can name thousands of events.
+priv const MOST_XML: u64 = 4 * 1024 * 1024
+/// Answers are sent in pieces of this size.
+priv const PIECE: u64 = 131_072
+priv const TOKEN: str = "urn:venacava:sync:"
+priv const MOST_PROPERTIES: u64 = 50
+priv const MOST_IN_PROPERTY: u64 = 65_536
+
+pub fn principal(user: str) -> str { "/my/$user/" }
+
+/// Whether a request is for this part of the program.
+pub fn is_for(r: venacava.wire.Request) -> bool {
+    let asks = r.method == "PROPFIND" || r.method == "REPORT" || r.method == "OPTIONS" || r.method == "PROPPATCH"
+    r.path == "/my" || r.path.starts_with("/my/") || r.path == "/.well-known/caldav" || r.path == "/.well-known/carddav" || (r.path == "/" && asks)
+}
+
+/// What an address stands for.
+priv enum Target {
+    Root
+    Principal
+    Home(venacava.shelf.Sort)
+    Shelf { sort: venacava.shelf.Sort, id: str }
+    Item { sort: venacava.shelf.Sort, id: str, name: str }
+}
+
+/// Why something isn't done, and how that is called in XML.
+priv struct Refusal { status: u16, reason: str }
+
+priv fn no(status: u16) -> Refusal { Refusal { status, reason: "" } }
+
+priv fn of_shelf(t: venacava.shelf.Trouble, sort: venacava.shelf.Sort) -> Refusal {
+    let own = if sort is .Calendars { "C" } else { "A" }
+    match t {
+        .Missing => no(404)
+        .Exists => Refusal { status: 405, reason: "<D:resource-must-be-null/>" }
+        .BadName => no(403)
+        .Unreadable => Refusal { status: 403, reason: if sort is .Calendars { "<C:valid-calendar-data/>" } else { "<A:valid-address-data/>" } }
+        .NotOne | .Message => Refusal { status: 403, reason: if sort is .Calendars { "<C:valid-calendar-object-resource/>" } else { "<A:valid-address-data/>" } }
+        .OldVersion => Refusal { status: 403, reason: "<A:supported-address-data/>" }
+        .WrongKind => Refusal { status: 403, reason: "<C:supported-calendar-component/>" }
+        .SameUid => Refusal { status: 409, reason: "<$own:no-uid-conflict/>" }
+        .TooLarge => Refusal { status: 413, reason: "<$own:max-resource-size/>" }
+        .TooMany | .Full => Refusal { status: 507, reason: "<D:quota-not-exceeded/>" }
+        .Broken => no(500)
+    }
+}
+
+/// Whoever makes a request.
+priv struct Call { user: str, home: venacava.files.Home, target: Target }
+
+pub fn serve(a: venacava.app.App, mut c: venacava.wire.Conn, r: venacava.wire.Request) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { venacava.wire.Hangup } {
+    let h = venacava.wire.Headers.new()
+    h.set("DAV", "1, 3, extended-mkcol, access-control, calendar-access, addressbook")
+    if r.path.starts_with("/.well-known/") {
+        h.set("Location", "/my/")
+        h.set("Cache-Control", "max-age=86400")
+        c.reply(301, h, "")?
+        return
+    }
+    if r.method == "OPTIONS" {
+        h.set("Allow", "OPTIONS, GET, HEAD, PUT, DELETE, COPY, MOVE, MKCOL, MKCALENDAR, PROPFIND, PROPPATCH, REPORT")
+        c.reply(200, h, "")?
+        return
+    }
+    handle(a, mut c, r) catch {
+        Refusal { status, reason } => {
+            if c.has_started() { fail venacava.wire.Hangup {} }
+            if status == 401 { h.set("WWW-Authenticate", "Basic realm=\"Vena Cava\", charset=\"UTF-8\"") }
+            if status == 429 { h.set("Retry-After", "30") }
+            if reason.is_empty() {
+                h.set("Content-Type", "text/plain; charset=utf-8")
+                c.reply(status, h, "${http.reason(status)}\n")?
+            } else {
+                h.set("Content-Type", "application/xml; charset=utf-8")
+                c.reply(status, h, "${venacava.dav.HEAD}<D:error $SPACES>$reason</D:error>\n")?
+            }
+        },
+        _ => ?,
+    }
+}
+
+/// Reads an address. Only the own things can be seen, so others are refused before they are
+/// looked for.
+priv fn target_of(path: str, user: str) -> Target fails { Refusal } {
+    let parts: Vec<str> = []
+    for p in path.split("/") {
+        if p.is_empty() { continue }
+        let name = ""
+        std.enc.push_percent_decode(mut name, p) catch { std.Malformed { .. } => fail no(400) }
+        parts.push(name)
+    }
+    if parts.is_empty() || (parts.len() == 1 && parts[0] == "my") { return .Root }
+    if parts[0] != "my" || parts.len() > 5 { fail no(404) }
+    if parts[1] != user { fail no(403) }
+    if parts.len() == 2 { return .Principal }
+    let sort = venacava.shelf.sort_of(parts[2]) ?? fail no(404)
+    if parts.len() == 3 { return .Home(sort) }
+    if parts.len() == 4 { return .Shelf { sort, id: parts[3].clone() } }
+    .Item { sort, id: parts[3].clone(), name: parts[4].clone() }
+}
+
+priv fn encoded(name: str) -> str {
+    let out = ""
+    std.url.encode_component(mut out, name)
+    out
+}
+
+priv fn href(user: str, t: Target) -> str {
+    match t {
+        .Root => "/my/"
+        .Principal => "/my/$user/"
+        .Home(sort) => "/my/$user/${sort.folder()}/"
+        .Shelf { sort, id } => "/my/$user/${sort.folder()}/${encoded(id)}/"
+        .Item { sort, id, name } => "/my/$user/${sort.folder()}/${encoded(id)}/${encoded(name)}"
+    }
+}
+
+priv fn handle(a: venacava.app.App, mut c: venacava.wire.Conn, r: venacava.wire.Request) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { venacava.wire.Hangup, Refusal } {
+    let user = venacava.dav.enter(a, r) catch { venacava.dav.No { status } => fail no(status) }
+    let call = Call { home: a.store.home(user), target: target_of(r.path, user)?, user }
+    match r.method {
+        "GET" | "HEAD" => get(a, mut c, r, call)?
+        "PROPFIND" => find(a, mut c, r, call)?
+        "PROPPATCH" => patch(a, mut c, call)?
+        "REPORT" => report(a, mut c, r, call)?
+        "PUT" => put(a, mut c, r, call)?
+        "DELETE" => delete(a, mut c, r, call)?
+        "MKCALENDAR" | "MKCOL" => make(a, mut c, r, call)?
+        "MOVE" | "COPY" => transfer(a, mut c, r, call)?
+        _ => fail no(405)
+    }
+}
+
+// Single files
+
+priv fn kind_of(sort: venacava.shelf.Sort) -> str { if sort is .Calendars { "text/calendar; charset=utf-8" } else { "text/vcard; charset=utf-8" } }
+
+priv fn get(a: venacava.app.App, mut c: venacava.wire.Conn, r: venacava.wire.Request, call: Call) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { venacava.wire.Hangup, Refusal } {
+    let h = venacava.wire.Headers.new()
+    match call.target {
+        .Item { sort, id, name } => {
+            let data = read_item(a, call.home, sort, id, name)?
+            let etag = "\"${venacava.shelf.etag_of(data.view_of())}\""
+            h.set("ETag", etag)
+            if venacava.sending.has_version(r, etag) {
+                c.reply(304, h, "")?
+                return
+            }
+            h.set("Content-Type", kind_of(sort))
+            c.reply(200, h, data.view_of())?
+        }
+        _ => {
+            h.set("Content-Type", "text/plain; charset=utf-8")
+            c.reply(200, h, "This address is for programs that know CalDAV or CardDAV.\nEsta dirección es para programas que admiten CalDAV o CardDAV.\n")?
+        }
+    }
+}
+
+priv fn read_item(a: venacava.app.App, home: venacava.files.Home, sort: venacava.shelf.Sort, id: str, name: str) -> Vec<u8> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Refusal } {
+    let t = a.shelves.take(home, sort, id) catch { e => fail of_shelf(e, sort) }
+    defer a.shelves.give(move t)
+    t.shelf.read(name) catch { e => fail of_shelf(e, sort) }
+}
+
+/// Fails unless the conditions of a request hold for what is there now.
+priv fn check(r: venacava.wire.Request, old: Option<venacava.shelf.Item>) fails { Refusal } {
+    if r.header("If-None-Match") is .Some(x) && old is .Some(o) && (x.trim() == "*" || x.contains(o.etag)) { fail no(412) }
+    if r.header("If-Match") is .Some(x) {
+        let o = old ?? fail no(412)
+        if x.trim() != "*" && !x.contains("\"${o.etag}\"") { fail no(412) }
+    }
+}
+
+priv fn put(a: venacava.app.App, mut c: venacava.wire.Conn, r: venacava.wire.Request, call: Call) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { venacava.wire.Hangup, Refusal } {
+    let .Item { sort, id, name } = call.target else { fail no(405) }
+    if r.header("Content-Range").is_some() { fail no(400) }
+    let data = c.read_all(venacava.shelf.MOST_BYTES)? ?? fail of_shelf(.TooLarge, sort)
+    let there = false
+    let etag = ""
+    {
+        let t = a.shelves.take(call.home, sort, id) catch { e => fail if e is .Missing { no(409) } else { of_shelf(e, sort) } }
+        defer a.shelves.give(move t)
+        let old = t.shelf.find(name)
+        check(r, old)?
+        there = old.is_some()
+        etag = t.shelf.put(name, data.view_of(), true) catch {
+            venacava.shelf.Trouble.SameUid => {
+                // It helps programs to know which one is in the way.
+                let other = t.shelf.with_uid((t.shelf.facts_of(data.view_of()) catch { e => fail of_shelf(e, sort) }).uid) ?? ""
+                let own = if sort is .Calendars { "C" } else { "A" }
+                fail Refusal { status: 409, reason: "<$own:no-uid-conflict><D:href>${href(call.user, .Item { sort, id: id.clone(), name: other })}</D:href></$own:no-uid-conflict>" }
+            },
+            e => fail of_shelf(e, sort),
+        }
+    }
+    let h = venacava.wire.Headers.new()
+    h.set("ETag", "\"$etag\"")
+    c.reply(if there { 204 } else { 201 }, h, "")?
+}
+
+priv fn delete(a: venacava.app.App, mut c: venacava.wire.Conn, r: venacava.wire.Request, call: Call) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { venacava.wire.Hangup, Refusal } {
+    match call.target {
+        .Item { sort, id, name } => {
+            let t = a.shelves.take(call.home, sort, id) catch { e => fail of_shelf(e, sort) }
+            defer a.shelves.give(move t)
+            let old = t.shelf.find(name)
+            if old.is_none() { fail no(404) }
+            check(r, old)?
+            let _ = t.shelf.remove(name) catch { e => fail of_shelf(e, sort) }
+        }
+        .Shelf { sort, id } => { let _ = a.shelves.remove(call.home, sort, id) catch { e => fail of_shelf(e, sort) } }
+        _ => fail no(403)
+    }
+    c.reply(204, venacava.wire.Headers.new(), "")?
+}
+
+/// Copies or moves an event or contact, also into another calendar.
+priv fn transfer(a: venacava.app.App, mut c: venacava.wire.Conn, r: venacava.wire.Request, call: Call) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { venacava.wire.Hangup, Refusal } {
+    let .Item { sort, id, name } = call.target else { fail no(403) }
+    let to = r.header("Destination") ?? fail no(400)
+    if !to.starts_with("/") {
+        let rest = to[(to.find("://") ?? fail no(400)) + 3..].clone()
+        let slash = rest.find("/") ?? fail no(400)
+        if !std.text.eq_ignore_ascii_case(rest[0..slash], r.header_or("Host", "")) { fail no(502) }
+        to = rest[slash..].clone()
+    }
+    let .Item { sort: other_sort, id: other_id, name: other_name } = target_of(to, call.user)? else { fail no(403) }
+    if other_sort != sort || (other_id == id && other_name == name) { fail no(403) }
+    let data = read_item(a, call.home, sort, id, name)?
+    let there = false
+    // The same event can't be twice in one calendar, so it goes from its place first there.
+    let within = other_id == id && r.method == "MOVE"
+    {
+        let t = a.shelves.take(call.home, sort, other_id) catch { e => fail if e is .Missing { no(409) } else { of_shelf(e, sort) } }
+        defer a.shelves.give(move t)
+        there = t.shelf.find(other_name).is_some()
+        if there && r.header_or("Overwrite", "T") == "F" { fail no(412) }
+        if within { t.shelf.drop(name) catch { e => fail of_shelf(e, sort) } }
+        let _ = t.shelf.put(other_name, data.view_of(), true) catch { e => fail of_shelf(e, sort) }
+    }
+    if r.method == "MOVE" && !within {
+        let t = a.shelves.take(call.home, sort, id) catch { e => fail of_shelf(e, sort) }
+        defer a.shelves.give(move t)
+        t.shelf.drop(name) catch { e => fail of_shelf(e, sort) }
+    }
+    c.reply(if there { 204 } else { 201 }, venacava.wire.Headers.new(), "")?
+}
+
+// Reading XML
+
+priv fn read_xml(mut c: venacava.wire.Conn) -> Vec<venacava.dav.Element> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { venacava.wire.Hangup, Refusal } {
+    let data = venacava.dav.body(mut c, MOST_XML) catch {
+        venacava.dav.No { status } => fail no(status),
+        _ => ?,
+    }
+    if data.is_empty() { return [] }
+    venacava.dav.elements(data.view_of()) catch { venacava.dav.No { status } => fail no(status) }
+}
+
+/// The elements right within another one.
+priv fn children(all: Vec<venacava.dav.Element>, at: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let i = at + 1
+    while i < all.len() && all[i].depth > all[at].depth {
+        if all[i].depth == all[at].depth + 1 { out.push(i) }
+        i += 1
+    }
+    out
+}
+
+/// The one of them that is called that.
+priv fn child(all: Vec<venacava.dav.Element>, at: u64, name: str) -> Option<u64> {
+    for i in children(all, at) { if all[i].name.local == name { return .Some(i) } }
+    .None
+}
+
+/// Which properties a program wants to have.
+priv struct Wish {
+    /// All that there are, or all names of them.
+    all: bool
+    names: bool
+    wanted: Vec<venacava.dav.Name>
+    /// Between which moments repeated events are to be written out.
+    expand: Option<(i64, i64)>
+}
+
+priv fn wish_in(all: Vec<venacava.dav.Element>) -> Wish {
+    let w = Wish { all: true, names: false, wanted: [], expand: .None }
+    if all.is_empty() { return w }
+    if child(all, 0, "propname").is_some() { w.names = true }
+    let at = child(all, 0, "prop") ?? return w
+    w.all = false
+    for i in children(all, at) {
+        w.wanted.push(all[i].name.clone())
+        if all[i].name.local == "calendar-data" && child(all, i, "expand") is .Some(k) {
+            w.expand = range_of(all[k])
+        }
+    }
+    w
+}
+
+/// The attributes `start` and `end`, of which one may be missing.
+priv fn range_of(e: venacava.dav.Element) -> Option<(i64, i64)> {
+    let from = venacava.events.ALWAYS
+    let to = venacava.events.NEVER
+    if !e.attr("start").is_empty() { from = venacava.moments.parse(e.attr("start"), "")?.clock }
+    if !e.attr("end").is_empty() { to = venacava.moments.parse(e.attr("end"), "")?.clock }
+    if to < from { return .None }
+    .Some((from, to))
+}
+
+// Writing XML
+
+/// An answer that is sent while it is being made, if it is long.
+priv struct Answer { out: std.bytes.Bytes }
+
+priv fn headers() -> venacava.wire.Headers {
+    let h = venacava.wire.Headers.new()
+    h.set("Content-Type", "application/xml; charset=utf-8")
+    h.set("DAV", "1, 3, extended-mkcol, access-control, calendar-access, addressbook")
+    h
+}
+
+priv fn Answer.new() -> Answer {
+    let x = Answer { out: std.bytes.Bytes.new() }
+    x.out.push_str(venacava.dav.HEAD)
+    x.out.push_str("<D:multistatus $SPACES>\n")
+    x
+}
+
+priv fn Answer.flow(mut x: Answer, mut c: venacava.wire.Conn) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { venacava.wire.Hangup } {
+    if x.out.len() < PIECE { return }
+    if !c.has_started() { c.start(207, headers(), .None)? }
+    c.send(x.out.view_of())?
+    x.out.clear()
+}
+
+priv fn Answer.end(mut x: Answer, mut c: venacava.wire.Conn) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { venacava.wire.Hangup } {
+    x.out.push_str("</D:multistatus>\n")
+    if c.has_started() {
+        c.send(x.out.view_of())?
+        c.done()?
+    } else {
+        c.reply(207, headers(), x.out.view_of())?
+    }
+}
+
+priv fn push_href(mut out: std.bytes.Bytes, address: str) {
+    out.push_str("<D:href>")
+    xml.escape_text(mut out, address)
+    out.push_str("</D:href>")
+}
+
+/// What there is to say about something: the shelf that it is, or the entry.
+priv struct Known {
+    about: Option<venacava.shelf.About>
+    mark: str
+    item: Option<venacava.shelf.Item>
+}
+
+priv fn nothing() -> Known { Known { about: .None, mark: "", item: .None } }
+
+/// Writes one element with text in it.
+priv fn text_in(mut out: std.bytes.Bytes, tag: str, text: str) {
+    out.push_str("<$tag>")
+    xml.escape_text(mut out, text)
+    out.push_str("</$tag>")
+}
+
+/// Puts a property there with its value. Whether there is one is the answer.
+priv fn push_property(mut out: std.bytes.Bytes, call: Call, t: Target, k: Known, n: venacava.dav.Name) -> bool {
+    let sort: Option<venacava.shelf.Sort> = match t {
+        .Home(s) => .Some(s)
+        .Shelf { sort, .. } => .Some(sort)
+        .Item { sort, .. } => .Some(sort)
+        _ => .None
+    }
+    let me = principal(call.user)
+    if n.space == DAV {
+        match n.local {
+            "resourcetype" => {
+                out.push_str(match t {
+                    .Item { .. } => "<D:resourcetype/>"
+                    .Principal => "<D:resourcetype><D:collection/><D:principal/></D:resourcetype>"
+                    .Shelf { sort: s, .. } => if s is .Calendars { "<D:resourcetype><D:collection/><C:calendar/></D:resourcetype>" } else { "<D:resourcetype><D:collection/><A:addressbook/></D:resourcetype>" }
+                    _ => "<D:resourcetype><D:collection/></D:resourcetype>"
+                })
+                return true
+            }
+            "current-user-principal" => {
+                out.push_str("<D:current-user-principal><D:href>$me</D:href></D:current-user-principal>")
+                return true
+            }
+            "principal-URL" => {
+                if !(t is .Principal) { return false }
+                out.push_str("<D:principal-URL><D:href>$me</D:href></D:principal-URL>")
+                return true
+            }
+            "owner" => {
+                if t is .Root { return false }
+                out.push_str("<D:owner><D:href>$me</D:href></D:owner>")
+                return true
+            }
+            "principal-collection-set" => {
+                out.push_str("<D:principal-collection-set><D:href>/my/</D:href></D:principal-collection-set>")
+                return true
+            }
+            "current-user-privilege-set" => {
+                let names: Vec<str> = if t is .Root | .Principal { ["read", "read-current-user-privilege-set"] } else { ["all", "read", "write", "write-properties", "write-content", "bind", "unbind", "read-current-user-privilege-set"] }
+                out.push_str("<D:current-user-privilege-set>")
+                for x in names { out.push_str("<D:privilege><D:$x/></D:privilege>") }
+                out.push_str("</D:current-user-privilege-set>")
+                return true
+            }
+            "displayname" => {
+                match t {
+                    .Item { .. } => return false
+                    .Shelf { .. } => {
+                        let about = k.about ?? return false
+                        text_in(mut out, "D:displayname", about.name)
+                    }
+                    .Principal => text_in(mut out, "D:displayname", call.user)
+                    _ => text_in(mut out, "D:displayname", "Vena Cava")
+                }
+                return true
+            }
+            "supported-report-set" => {
+                let .Shelf { sort: s, .. } = t else { return false }
+                let names: Vec<str> = if s is .Calendars { ["C:calendar-query", "C:calendar-multiget", "C:free-busy-query", "D:sync-collection"] } else { ["A:addressbook-query", "A:addressbook-multiget", "D:sync-collection"] }
+                out.push_str("<D:supported-report-set>")
+                for x in names { out.push_str("<D:supported-report><D:report><$x/></D:report></D:supported-report>") }
+                out.push_str("</D:supported-report-set>")
+                return true
+            }
+            "sync-token" => {
+                if !(t is .Shelf { .. }) { return false }
+                text_in(mut out, "D:sync-token", "$TOKEN${k.mark}")
+                return true
+            }
+            "getetag" | "getcontenttype" | "getcontentlength" | "getlastmodified" => {
+                let x = k.item ?? return false
+                match n.local {
+                    "getetag" => text_in(mut out, "D:getetag", "\"${x.etag}\"")
+                    "getcontenttype" => {
+                        let kind = if sort is .Some(s) && s is .Calendars { "text/calendar; charset=utf-8; component=${x.facts.kind}" } else { "text/vcard; charset=utf-8" }
+                        text_in(mut out, "D:getcontenttype", kind)
+                    }
+                    "getcontentlength" => text_in(mut out, "D:getcontentlength", "${x.size}")
+                    _ => text_in(mut out, "D:getlastmodified", http.format_date(std.time.Timestamp { ns: x.stamp }))
+                }
+                return true
+            }
+            _ => return false
+        }
+    }
+    if n.space == CAL && n.local == "calendar-home-set" && !(t is .Item { .. }) {
+        out.push_str("<C:calendar-home-set><D:href>${me}calendars/</D:href></C:calendar-home-set>")
+        return true
+    }
+    if n.space == CARD && n.local == "addressbook-home-set" && !(t is .Item { .. }) {
+        out.push_str("<A:addressbook-home-set><D:href>${me}contacts/</D:href></A:addressbook-home-set>")
+        return true
+    }
+    if n.space == CAL && n.local == "calendar-user-address-set" && t is .Principal {
+        out.push_str("<C:calendar-user-address-set><D:href>$me</D:href></C:calendar-user-address-set>")
+        return true
+    }
+    let .Shelf { sort: s, .. } = t else { return false }
+    let about = k.about ?? return false
+    if n.space == SERVER && n.local == "getctag" {
+        text_in(mut out, "S:getctag", k.mark)
+        return true
+    }
+    if s is .Calendars {
+        if n.space == APPLE && n.local == "calendar-color" && !about.colour.is_empty() {
+            text_in(mut out, "I:calendar-color", about.colour)
+            return true
+        }
+        if n.space == APPLE && n.local == "calendar-order" {
+            text_in(mut out, "I:calendar-order", "${about.order}")
+            return true
+        }
+        if n.space == CAL {
+            match n.local {
+                "supported-calendar-component-set" => {
+                    out.push_str("<C:supported-calendar-component-set>")
+                    let kinds: Vec<str> = if about.parts.is_empty() { ["VEVENT", "VTODO", "VJOURNAL"] } else { about.parts.clone() }
+                    for x in kinds {
+                        out.push_str("<C:comp name=\"")
+                        xml.escape_attr(mut out, x)
+                        out.push_str("\"/>")
+                    }
+                    out.push_str("</C:supported-calendar-component-set>")
+                    return true
+                }
+                "supported-calendar-data" => {
+                    out.push_str("<C:supported-calendar-data><C:calendar-data content-type=\"text/calendar\" version=\"2.0\"/></C:supported-calendar-data>")
+                    return true
+                }
+                "supported-collation-set" => {
+                    out.push_str("<C:supported-collation-set><C:supported-collation>i;ascii-casemap</C:supported-collation><C:supported-collation>i;octet</C:supported-collation><C:supported-collation>i;unicode-casemap</C:supported-collation></C:supported-collation-set>")
+                    return true
+                }
+                "max-resource-size" => {
+                    text_in(mut out, "C:max-resource-size", "${venacava.shelf.MOST_BYTES}")
+                    return true
+                }
+                _ => {}
+            }
+        }
+    } else if n.space == CARD {
+        match n.local {
+            "supported-address-data" => {
+                out.push_str("<A:supported-address-data><A:address-data-type content-type=\"text/vcard\" version=\"3.0\"/><A:address-data-type content-type=\"text/vcard\" version=\"4.0\"/></A:supported-address-data>")
+                return true
+            }
+            "supported-collation-set" => {
+                out.push_str("<A:supported-collation-set><A:supported-collation>i;ascii-casemap</A:supported-collation><A:supported-collation>i;octet</A:supported-collation><A:supported-collation>i;unicode-casemap</A:supported-collation></A:supported-collation-set>")
+                return true
+            }
+            "max-resource-size" => {
+                text_in(mut out, "A:max-resource-size", "${venacava.shelf.MOST_BYTES}")
+                return true
+            }
+            _ => {}
+        }
+    }
+    for x in about.more {
+        if x.space != n.space || x.name != n.local { continue }
+        out.push_str("<X:${x.name} xmlns:X=\"")
+        xml.escape_attr(mut out, x.space)
+        out.push_str("\">")
+        xml.escape_text(mut out, x.text)
+        out.push_str("</X:${x.name}>")
+        return true
+    }
+    false
+}
+
+/// What is told to those who want everything. The rest has to be asked for by name.
+priv const PLAIN: Vec<str> = ["resourcetype", "displayname", "getetag", "getcontenttype", "getcontentlength", "getlastmodified", "current-user-principal", "owner", "sync-token", "supported-report-set"]
+
+/// Writes about one thing. `data` is the whole file, if it was asked for and read.
+priv fn push_answer(mut out: std.bytes.Bytes, call: Call, t: Target, k: Known, w: Wish, data: Option<str>) {
+    out.push_str("<D:response>")
+    push_href(mut out, href(call.user, t))
+    let missing: Vec<venacava.dav.Name> = []
+    let found = std.bytes.Bytes.new()
+    if w.all {
+        for name in PLAIN {
+            let n = venacava.dav.Name { space: DAV, local: name.clone() }
+            if w.names {
+                let value = std.bytes.Bytes.new()
+                if push_property(mut value, call, t, k, n) { found.push_str("<D:$name/>") }
+            } else {
+                let _ = push_property(mut found, call, t, k, n)
+            }
+        }
+    }
+    for n in w.wanted {
+        if (n.local == "calendar-data" && n.space == CAL) || (n.local == "address-data" && n.space == CARD) {
+            if data is .Some(text) { text_in(mut found, if n.space == CAL { "C:calendar-data" } else { "A:address-data" }, text) } else { missing.push(n.clone()) }
+            continue
+        }
+        if !push_property(mut found, call, t, k, n) { missing.push(n.clone()) }
+    }
+    if !found.is_empty() || missing.is_empty() {
+        out.push_str("<D:propstat><D:prop>")
+        out.push_bytes(found.view_of())
+        out.push_str("</D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat>")
+    }
+    if !missing.is_empty() { venacava.dav.push_names(mut out, missing, 404) }
+    out.push_str("</D:response>\n")
+}
+
+/// Something that isn't there, or any more.
+priv fn push_gone(mut out: std.bytes.Bytes, address: str, status: u16) {
+    out.push_str("<D:response>")
+    push_href(mut out, address)
+    out.push_str("<D:status>HTTP/1.1 $status ${http.reason(status)}</D:status></D:response>\n")
+}
+
+priv fn known(s: venacava.shelf.Shelf) -> Known { Known { about: .Some(s.about.clone()), mark: s.mark(), item: .None } }
+
+priv fn known_item(x: venacava.shelf.Item) -> Known { Known { about: .None, mark: "", item: .Some(x.clone()) } }
+
+// Looking around
+
+priv fn find(a: venacava.app.App, mut c: venacava.wire.Conn, r: venacava.wire.Request, call: Call) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { venacava.wire.Hangup, Refusal } {
+    let asked = read_xml(mut c)?
+    if !asked.is_empty() && (asked[0].name.local != "propfind" || asked[0].name.space != DAV) { fail no(400) }
+    let w = wish_in(asked)
+    let depth = r.header_or("Depth", "infinity")
+    let x = Answer.new()
+    match call.target {
+        .Root => {
+            push_answer(mut x.out, call, .Root, nothing(), w, .None)
+            if depth != "0" { push_answer(mut x.out, call, .Principal, nothing(), w, .None) }
+        }
+        .Principal => {
+            push_answer(mut x.out, call, .Principal, nothing(), w, .None)
+            if depth != "0" { for sort in [venacava.shelf.Sort.Calendars, .Contacts] { push_answer(mut x.out, call, .Home(sort), nothing(), w, .None) } }
+        }
+        .Home(sort) => {
+            push_answer(mut x.out, call, .Home(sort), nothing(), w, .None)
+            if depth != "0" {
+                for id in (a.shelves.all(call.home, sort) catch { e => fail of_shelf(e, sort) }) {
+                    let t = a.shelves.take(call.home, sort, id) catch { _ => continue }
+                    let k = known(t.shelf)
+                    a.shelves.give(move t)
+                    push_answer(mut x.out, call, .Shelf { sort, id: id.clone() }, k, w, .None)
+                }
+            }
+        }
+        .Shelf { sort, id } => {
+            // The first one is made when somebody looks for it.
+            if id == "personal" { let _ = a.shelves.all(call.home, sort) ?? [] }
+            let items: Vec<venacava.shelf.Item> = []
+            let k = nothing()
+            {
+                let t = a.shelves.take(call.home, sort, id) catch { e => fail of_shelf(e, sort) }
+                defer a.shelves.give(move t)
+                k = known(t.shelf)
+                if depth != "0" { items = t.shelf.items.clone() }
+            }
+            push_answer(mut x.out, call, .Shelf { sort, id: id.clone() }, k, w, .None)
+            for item in items {
+                push_answer(mut x.out, call, .Item { sort, id: id.clone(), name: item.name.clone() }, known_item(item), w, .None)
+                x.flow(mut c)?
+            }
+        }
+        .Item { sort, id, name } => {
+            let k = nothing()
+            {
+                let t = a.shelves.take(call.home, sort, id) catch { e => fail of_shelf(e, sort) }
+                defer a.shelves.give(move t)
+                k.item = .Some(t.shelf.find(name) ?? fail no(404))
+            }
+            push_answer(mut x.out, call, .Item { sort, id: id.clone(), name: name.clone() }, k, w, .None)
+        }
+    }
+    x.end(mut c)?
+}
+
+// Changing what a calendar is like
+
+/// Takes the wishes in `<prop>` over into `about`. Those that can't be met come back.
+priv fn take_over(all: Vec<venacava.dav.Element>, at: u64, mut about: venacava.shelf.About, remove: bool, new: bool) -> Vec<venacava.dav.Name> {
+    let refused: Vec<venacava.dav.Name> = []
+    for i in children(all, at) {
+        let e = all[i]
+        let n = e.name.clone()
+        let text = if remove { "" } else { e.text.trim().clone() }
+        let long = text.len() > MOST_IN_PROPERTY
+        if n.space == DAV && n.local == "displayname" { about.name = venacava.events.brief(text, 200) }
+        else if n.space == APPLE && n.local == "calendar-color" && is_colour(text) { about.colour = text }
+        else if n.space == APPLE && n.local == "calendar-order" { about.order = std.num.parse_i64(text) ?? 0 }
+        else if new && n.space == CAL && n.local == "supported-calendar-component-set" {
+            about.parts.clear()
+            for k in children(all, i) { if venacava.events.is_kind(all[k].attr("name")) { about.parts.push(all[k].attr("name")) } }
+        } else if n.space == DAV || long || !children(all, i).is_empty() || (n.space == CAL && n.local.starts_with("supported-")) || (n.space == SERVER && n.local == "getctag") {
+            if !(new && n.local == "resourcetype") { refused.push(n) }
+        } else {
+            about.more.retain { x => x.space != n.space || x.name != n.local }
+            if remove { continue }
+            if about.more.len() >= MOST_PROPERTIES { refused.push(n) } else { about.more.push(venacava.shelf.Extra { space: n.space.clone(), name: n.local.clone(), text }) }
+        }
+    }
+    refused
+}
+
+/// `#RRGGBB`, with two more digits from Apple. Nothing is one too.
+priv fn is_colour(text: str) -> bool {
+    if text.is_empty() { return true }
+    if (text.len() != 7 && text.len() != 9 && text.len() != 4) || text.byte(0) != '#' { return false }
+    for i in 1..text.len() { if !std.text.is_ascii_hexdigit(text.byte(i)) { return false } }
+    true
+}
+
+priv fn patch(a: venacava.app.App, mut c: venacava.wire.Conn, call: Call) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { venacava.wire.Hangup, Refusal } {
+    let all = read_xml(mut c)?
+    if all.is_empty() || all[0].name.local != "propertyupdate" { fail no(400) }
+    let named: Vec<venacava.dav.Name> = []
+    for e in all { if e.depth == 4 { named.push(e.name.clone()) } }
+    let refused: Vec<venacava.dav.Name> = []
+    match call.target {
+        .Shelf { sort, id } => {
+            let t = a.shelves.take(call.home, sort, id) catch { e => fail of_shelf(e, sort) }
+            defer a.shelves.give(move t)
+            let about = t.shelf.about.clone()
+            for i in children(all, 0) {
+                if child(all, i, "prop") is .Some(at) {
+                    for n in take_over(all, at, mut about, all[i].name.local == "remove", false) { refused.push(n.clone()) }
+                }
+            }
+            // It is all or nothing.
+            if refused.is_empty() { t.shelf.describe(about) catch { e => fail of_shelf(e, sort) } }
+        }
+        _ => refused = named.clone()
+    }
+    let x = Answer.new()
+    x.out.push_str("<D:response>")
+    push_href(mut x.out, href(call.user, call.target))
+    let fine = named.clone()
+    fine.retain { n => !refused.contains(n) }
+    if !fine.is_empty() { venacava.dav.push_names(mut x.out, fine, if refused.is_empty() { 200 } else { 424 }) }
+    if !refused.is_empty() { venacava.dav.push_names(mut x.out, refused, 403) }
+    x.out.push_str("</D:response>\n")
+    x.end(mut c)?
+}
+
+priv fn make(a: venacava.app.App, mut c: venacava.wire.Conn, r: venacava.wire.Request, call: Call) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { venacava.wire.Hangup, Refusal } {
+    let .Shelf { sort, id } = call.target else { fail no(403) }
+    if r.method == "MKCALENDAR" && !(sort is .Calendars) { fail Refusal { status: 403, reason: "<C:calendar-collection-location-ok/>" } }
+    let all = read_xml(mut c)?
+    let about = venacava.shelf.About { name: "", colour: if sort is .Calendars { "#2563EB" } else { "" }, order: 0, parts: if sort is .Calendars { ["VEVENT", "VTODO", "VJOURNAL"] } else { [] }, more: [], hidden: .None }
+    if !all.is_empty() {
+        for i in children(all, 0) {
+            if child(all, i, "prop") is .Some(at) {
+                if child(all, at, "resourcetype") is .Some(k) {
+                    // A calendar among the contacts wouldn't be found again.
+                    let other = if sort is .Calendars { "addressbook" } else { "calendar" }
+                    if child(all, k, other).is_some() { fail Refusal { status: 403, reason: "<D:valid-resourcetype/>" } }
+                }
+                let refused = take_over(all, at, mut about, false, true)
+                if !refused.is_empty() {
+                    let out = std.bytes.Bytes.new()
+                    out.push_str("<D:mkcol-response>")
+                    venacava.dav.push_names(mut out, refused, 403)
+                    out.push_str("</D:mkcol-response>")
+                    fail Refusal { status: 403, reason: out.into_str_lossy() }
+                }
+            }
+        }
+    }
+    if about.name.is_empty() { about.name = venacava.events.brief(id, 200) }
+    let _ = a.shelves.all(call.home, sort) catch { e => fail of_shelf(e, sort) }
+    a.shelves.make(call.home, sort, id, about) catch { e => fail of_shelf(e, sort) }
+    let h = venacava.wire.Headers.new()
+    h.set("Cache-Control", "no-cache")
+    c.reply(201, h, "")?
+}
+
+// Questions
+
+priv fn report(a: venacava.app.App, mut c: venacava.wire.Conn, r: venacava.wire.Request, call: Call) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { venacava.wire.Hangup, Refusal } {
+    let all = read_xml(mut c)?
+    if all.is_empty() { fail no(400) }
+    let what = all[0].name.local.clone()
+    let w = wish_in(all)
+    match what {
+        "calendar-multiget" | "addressbook-multiget" => fetch(a, mut c, call, all, w)?
+        "sync-collection" => changes(a, mut c, call, all, w)?
+        "calendar-query" | "addressbook-query" => query(a, mut c, call, all, w)?
+        "free-busy-query" => busy(a, mut c, call, all)?
+        "principal-property-search" => people(mut c, call, all, w)?
+        "principal-search-property-set" => {
+            let out = std.bytes.Bytes.new()
+            out.push_str(venacava.dav.HEAD)
+            out.push_str("<D:principal-search-property-set xmlns:D=\"DAV:\"><D:principal-search-property><D:prop><D:displayname/></D:prop><D:description xml:lang=\"en\">Name</D:description></D:principal-search-property></D:principal-search-property-set>\n")
+            c.reply(200, headers(), out.view_of())?
+        }
+        _ => fail Refusal { status: 403, reason: "<D:supported-report/>" }
+    }
+}
+
+/// Looks for users by name. Nobody finds anybody but themselves, as others aren't their business.
+priv fn people(mut c: venacava.wire.Conn, call: Call, all: Vec<venacava.dav.Element>, w: Wish) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { venacava.wire.Hangup } {
+    let fits = true
+    for i in children(all, 0) {
+        if all[i].name.local != "property-search" { continue }
+        let about_name = child(all, i, "prop") is .Some(k) && child(all, k, "displayname").is_some()
+        let wanted = match child(all, i, "match") { .Some(k) => std.text.lower(all[k].text.trim()), .None => "" }
+        if !about_name || !call.user.contains(wanted) { fits = false }
+    }
+    let x = Answer.new()
+    if fits { push_answer(mut x.out, call, .Principal, nothing(), w, .None) }
+    x.end(mut c)?
+}
+
+/// The data of an entry as it is told, if somebody wants to have it.
+priv fn told(w: Wish, data: Vec<u8>, mut z: venacava.moments.Zones) -> Option<str> needs { std.sys.Fs } {
+    if w.expand is .Some(range) {
+        let s = venacava.lines.Sheet.read(data.view_of()) ?? return .None
+        return .Some(venacava.events.expanded(mut z, s, range.0, range.1))
+    }
+    .Some(std.text.from_utf8_lossy(data.view_of()))
+}
+
+priv fn wants_data(w: Wish) -> bool {
+    for n in w.wanted { if (n.local == "calendar-data" && n.space == CAL) || (n.local == "address-data" && n.space == CARD) { return true } }
+    false
+}
+
+/// An entry, with its file if that is wanted.
+priv fn look_at(a: venacava.app.App, home: venacava.files.Home, sort: venacava.shelf.Sort, id: str, name: str, whole: bool) -> (venacava.shelf.Item, Vec<u8>) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { venacava.shelf.Trouble } {
+    let t = a.shelves.take(home, sort, id)?
+    defer a.shelves.give(move t)
+    let item = t.shelf.find(name) ?? fail venacava.shelf.Trouble.Missing
+    (item, if whole { t.shelf.read(name)? } else { [] })
+}
+
+/// The entries whose addresses are given.
+priv fn fetch(a: venacava.app.App, mut c: venacava.wire.Conn, call: Call, all: Vec<venacava.dav.Element>, w: Wish) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { venacava.wire.Hangup, Refusal } {
+    let x = Answer.new()
+    let z = venacava.moments.Zones.new(a.zone)
+    for i in children(all, 0) {
+        if all[i].name.local != "href" { continue }
+        let address = all[i].text.trim().clone()
+        let at = address.find("://") ?? address.len()
+        if at < address.len() {
+            let rest = address[at + 3..].clone()
+            address = rest[rest.find("/") ?? rest.len()..].clone()
+        }
+        let target = target_of(address, call.user) ?? Target.Root
+        let there = false
+        if target is .Item { sort, id, name } {
+            if (try look_at(a, call.home, sort, id, name, wants_data(w))).ok() is .Some(found) {
+                there = true
+                push_answer(mut x.out, call, target, known_item(found.0), w, if found.1.is_empty() { .None } else { told(w, found.1, mut z) })
+            }
+        }
+        if !there { push_gone(mut x.out, address, 404) }
+        x.flow(mut c)?
+    }
+    x.end(mut c)?
+}
+
+/// What has changed since the last time.
+priv fn changes(a: venacava.app.App, mut c: venacava.wire.Conn, call: Call, all: Vec<venacava.dav.Element>, w: Wish) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { venacava.wire.Hangup, Refusal } {
+    let .Shelf { sort, id } = call.target else { fail Refusal { status: 403, reason: "<D:supported-report/>" } }
+    let token = match child(all, 0, "sync-token") { .Some(i) => all[i].text.trim().clone(), .None => "" }
+    let most = std.u64.MAX
+    if child(all, 0, "limit") is .Some(i) && child(all, i, "nresults") is .Some(k) { most = std.num.max(std.num.parse_u64(all[k].text.trim()) ?? most, 1) }
+    let items: Vec<venacava.shelf.Item> = []
+    let gone: Vec<venacava.shelf.Gone> = []
+    let mark = ""
+    {
+        let t = a.shelves.take(call.home, sort, id) catch { e => fail of_shelf(e, sort) }
+        defer a.shelves.give(move t)
+        mark = t.shelf.mark()
+        let known = t.shelf.number
+        if token.is_empty() {
+            items = t.shelf.items.clone()
+        } else {
+            if !token.starts_with(TOKEN) { fail Refusal { status: 403, reason: "<D:valid-sync-token/>" } }
+            let since = t.shelf.since(token[TOKEN.len()..].clone()) ?? fail Refusal { status: 403, reason: "<D:valid-sync-token/>" }
+            known = since.1
+            for x in t.shelf.items { if x.number > since.0 { items.push(x.clone()) } }
+            for x in t.shelf.gone { if x.number > since.0 { gone.push(x.clone()) } }
+        }
+        if items.len() + gone.len() > most {
+            // The first ones, in the order of their changes. The rest comes with the next question.
+            let numbers: Vec<u64> = []
+            for x in items { numbers.push(x.number) }
+            for x in gone { numbers.push(x.number) }
+            numbers.sort()
+            let last = numbers[most - 1]
+            items.retain { x => x.number <= last }
+            gone.retain { x => x.number <= last }
+            mark = t.shelf.mark_at(last, known)
+        } else {
+            most = 0
+        }
+    }
+    let x = Answer.new()
+    let z = venacava.moments.Zones.new(a.zone)
+    for item in mut items {
+        let target = Target.Item { sort, id: id.clone(), name: item.name.clone() }
+        let data: Option<str> = .None
+        if wants_data(w) {
+            let raw = read_item(a, call.home, sort, id, item.name) ?? continue
+            item.etag = venacava.shelf.etag_of(raw.view_of())
+            data = told(w, raw, mut z)
+        }
+        push_answer(mut x.out, call, target, known_item(item), w, data)
+        x.flow(mut c)?
+    }
+    for g in gone { push_gone(mut x.out, href(call.user, .Item { sort, id: id.clone(), name: g.name.clone() }), 404) }
+    if most > 0 {
+        x.out.push_str("<D:response>")
+        push_href(mut x.out, href(call.user, call.target))
+        x.out.push_str("<D:status>HTTP/1.1 507 Insufficient Storage</D:status><D:error><D:number-of-matches-within-limits/></D:error></D:response>\n")
+    }
+    text_in(mut x.out, "D:sync-token", "$TOKEN$mark")
+    x.end(mut c)?
+}
+
+/// The entries that a filter lets through.
+priv fn query(a: venacava.app.App, mut c: venacava.wire.Conn, call: Call, all: Vec<venacava.dav.Element>, w: Wish) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { venacava.wire.Hangup, Refusal } {
+    let sort: venacava.shelf.Sort = if all[0].name.local == "calendar-query" { .Calendars } else { .Contacts }
+    let ids: Vec<str> = match call.target {
+        .Shelf { sort: s, id } => if s == sort { [id.clone()] } else { fail Refusal { status: 403, reason: "<D:supported-report/>" } }
+        .Item { sort: s, id, .. } => if s == sort { [id.clone()] } else { fail Refusal { status: 403, reason: "<D:supported-report/>" } }
+        .Home(s) => if s == sort { a.shelves.all(call.home, sort) catch { e => fail of_shelf(e, sort) } } else { fail Refusal { status: 403, reason: "<D:supported-report/>" } }
+        _ => fail Refusal { status: 403, reason: "<D:supported-report/>" }
+    }
+    let filter = child(all, 0, "filter")
+    if filter is .Some(f) { check_filter(all, f)? }
+    let most = std.u64.MAX
+    if child(all, 0, "limit") is .Some(i) && child(all, i, "nresults") is .Some(k) { most = std.num.max(std.num.parse_u64(all[k].text.trim()) ?? most, 1) }
+    let x = Answer.new()
+    let z = venacava.moments.Zones.new(a.zone)
+    let n: u64 = 0
+    for id in ids {
+        let items: Vec<venacava.shelf.Item> = []
+        {
+            let t = a.shelves.take(call.home, sort, id) catch { e => fail of_shelf(e, sort) }
+            defer a.shelves.give(move t)
+            for item in t.shelf.items { if may_match(all, filter, item) { items.push(item.clone()) } }
+        }
+        let deep = filter is .Some(f) && looks_inside(all, f)
+        if call.target is .Item { name, .. } { items.retain { i => i.name == name } }
+        for item in mut items {
+            if n >= most { break }
+            let data: Option<str> = .None
+            if deep || wants_data(w) {
+                let raw = read_item(a, call.home, sort, id, item.name) ?? continue
+                if deep {
+                    let s = venacava.lines.Sheet.read(raw.view_of()) ?? continue
+                    let f = filter ?? 0
+                    if !(if sort is .Calendars { event_matches(all, f, s, mut z) } else { contact_matches(all, f, s) }) { continue }
+                }
+                item.etag = venacava.shelf.etag_of(raw.view_of())
+                if wants_data(w) { data = told(w, raw, mut z) }
+            }
+            push_answer(mut x.out, call, .Item { sort, id: id.clone(), name: item.name.clone() }, known_item(item), w, data)
+            x.flow(mut c)?
+            n += 1
+        }
+    }
+    x.end(mut c)?
+}
+
+/// Fails for filters that can't be understood, so that nobody takes the answer for a right one.
+priv fn check_filter(all: Vec<venacava.dav.Element>, at: u64) fails { Refusal } {
+    let i = at + 1
+    while i < all.len() && all[i].depth > all[at].depth {
+        let e = all[i]
+        let own = if e.name.space == CARD { "A" } else { "C" }
+        if e.name.local == "time-range" && (range_of(e).is_none() || (e.attr("start").is_empty() && e.attr("end").is_empty())) { fail Refusal { status: 403, reason: "<C:valid-filter/>" } }
+        if (e.name.local == "comp-filter" || e.name.local == "prop-filter" || e.name.local == "param-filter") && e.attr("name").is_empty() { fail Refusal { status: 403, reason: "<$own:valid-filter/>" } }
+        let collation = e.attr("collation")
+        if e.name.local == "text-match" && !collation.is_empty() && collation != "i;ascii-casemap" && collation != "i;octet" && collation != "i;unicode-casemap" && collation != "default" {
+            fail Refusal { status: 403, reason: "<$own:supported-collation/>" }
+        }
+        i += 1
+    }
+}
+
+/// The part of a filter that is about events, below the one about the calendar.
+priv fn event_filter(all: Vec<venacava.dav.Element>, filter: u64) -> Option<u64> {
+    let whole = child(all, filter, "comp-filter")?
+    child(all, whole, "comp-filter")
+}
+
+/// What the list of all entries tells already. Whatever it leaves out surely doesn't match.
+priv fn may_match(all: Vec<venacava.dav.Element>, filter: Option<u64>, x: venacava.shelf.Item) -> bool {
+    let f = filter ?? return true
+    let e = event_filter(all, f) ?? return true
+    if child(all, e, "is-not-defined").is_some() { return true }
+    if std.text.ascii_upper_str(all[e].attr("name")) != x.facts.kind { return false }
+    if child(all, e, "time-range") is .Some(i) && range_of(all[i]) is .Some(range) {
+        if x.facts.from >= range.1 || x.facts.to < range.0 { return false }
+    }
+    true
+}
+
+/// Whether the files have to be opened to tell.
+priv fn looks_inside(all: Vec<venacava.dav.Element>, filter: u64) -> bool {
+    if all[filter].name.space == CARD { return !children(all, filter).is_empty() }
+    let whole = child(all, filter, "comp-filter") ?? return false
+    for i in children(all, whole) {
+        if all[i].name.local != "comp-filter" || !children(all, i).is_empty() { return true }
+    }
+    children(all, whole).len() > 1
+}
+
+priv fn event_matches(all: Vec<venacava.dav.Element>, filter: u64, s: venacava.lines.Sheet, mut z: venacava.moments.Zones) -> bool needs { std.sys.Fs } {
+    let whole = child(all, filter, "comp-filter") ?? return true
+    if std.text.ascii_upper_str(all[whole].attr("name")) != "VCALENDAR" { return false }
+    component_matches(all, whole, s, [0], mut z)
+}
+
+/// Whether one of these parts is as a filter wants it (RFC 4791, 9.7.1).
+priv fn component_matches(all: Vec<venacava.dav.Element>, at: u64, s: venacava.lines.Sheet, parts: Vec<u64>, mut z: venacava.moments.Zones) -> bool needs { std.sys.Fs } {
+    if child(all, at, "is-not-defined").is_some() { return parts.is_empty() }
+    if parts.is_empty() { return false }
+    if child(all, at, "time-range") is .Some(i) && range_of(all[i]) is .Some(range) {
+        let name = s.parts[parts[0]].name
+        if venacava.events.is_kind(name) {
+            // A task without any time belongs to all times.
+            let timeless = name == "VTODO" && s.find(parts[0], "DTSTART").is_none() && s.find(parts[0], "DUE").is_none()
+            if !timeless && venacava.events.times(mut z, s, range.0, range.1, 1).is_empty() { return false }
+        } else if name == "VALARM" && !(parts.any { p => venacava.events.rings(mut z, s, p, range.0, range.1) }) {
+            return false
+        }
+    }
+    for p in parts {
+        let fits = true
+        for i in children(all, at) {
+            let name = std.text.ascii_upper_str(all[i].attr("name"))
+            if all[i].name.local == "prop-filter" {
+                if !property_matches(all, i, s, p, name) { fits = false }
+            } else if all[i].name.local == "comp-filter" {
+                if !component_matches(all, i, s, s.inside(p, name), mut z) { fits = false }
+            }
+        }
+        if fits { return true }
+    }
+    false
+}
+
+/// Whether one of the lines with that name is as a filter wants it.
+priv fn property_matches(all: Vec<venacava.dav.Element>, at: u64, s: venacava.lines.Sheet, part: u64, name: str) -> bool {
+    // A group in front may be a part of the name.
+    let dot = name.rfind(".") ?? name.len()
+    let bare = if dot < name.len() { name[dot + 1..].clone() } else { name.clone() }
+    let found = s.every(part, bare)
+    let wishes = children(all, at)
+    if child(all, at, "is-not-defined").is_some() { return found.is_empty() }
+    if found.is_empty() { return false }
+    if wishes.is_empty() { return true }
+    let any = all[at].name.space == CARD && all[at].attr("test") != "allof"
+    for i in found {
+        let l = s.lines[i]
+        let right: u64 = 0
+        for k in wishes {
+            let e = all[k]
+            let good = match e.name.local {
+                "text-match" => text_matches(e, venacava.lines.plain(l.value))
+                "time-range" => {
+                    let range = range_of(e) ?? (0i64, 0i64)
+                    match venacava.moments.of(l) { .Some(m) => m.clock >= range.0 && m.clock < range.1, .None => false }
+                }
+                "param-filter" => {
+                    let key = std.text.ascii_upper_str(e.attr("name"))
+                    let values: Vec<str> = []
+                    for p in l.params { if p.name == key { values.push(p.value.clone()) } }
+                    if child(all, k, "is-not-defined").is_some() { values.is_empty() }
+                    else if child(all, k, "text-match") is .Some(m) { values.any { v => text_matches(all[m], v) } }
+                    else { !values.is_empty() }
+                }
+                _ => true
+            }
+            if good { right += 1 }
+        }
+        if right == wishes.len() || (any && right > 0) { return true }
+    }
+    false
+}
+
+priv fn text_matches(e: venacava.dav.Element, value: str) -> bool {
+    let exact = e.attr("collation") == "i;octet"
+    let have = if exact { value.clone() } else { std.text.lower(value) }
+    let want = if exact { e.text.clone() } else { std.text.lower(e.text) }
+    let found = match e.attr("match-type") {
+        "equals" => have == want
+        "starts-with" => have.starts_with(want)
+        "ends-with" => have.ends_with(want)
+        _ => have.contains(want)
+    }
+    found != (e.attr("negate-condition") == "yes")
+}
+
+priv fn contact_matches(all: Vec<venacava.dav.Element>, filter: u64, s: venacava.lines.Sheet) -> bool {
+    let wishes = children(all, filter)
+    if wishes.is_empty() { return true }
+    let right: u64 = 0
+    for i in wishes { if property_matches(all, i, s, 0, std.text.ascii_upper_str(all[i].attr("name"))) { right += 1 } }
+    if all[filter].attr("test") == "allof" { right == wishes.len() } else { right > 0 }
+}
+
+priv fn stamp(t: i64) -> str { "${venacava.moments.clock_text(t)}Z" }
+
+/// At which times somebody isn't free (RFC 4791, 7.10).
+priv fn busy(a: venacava.app.App, mut c: venacava.wire.Conn, call: Call, all: Vec<venacava.dav.Element>) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { venacava.wire.Hangup, Refusal } {
+    let .Shelf { sort, id } = call.target else { fail Refusal { status: 403, reason: "<D:supported-report/>" } }
+    let i = child(all, 0, "time-range") ?? fail no(400)
+    let range = range_of(all[i]) ?? fail no(400)
+    let names: Vec<str> = []
+    {
+        let t = a.shelves.take(call.home, sort, id) catch { e => fail of_shelf(e, sort) }
+        defer a.shelves.give(move t)
+        for x in t.shelf.items { if x.facts.kind == "VEVENT" && x.facts.from < range.1 && x.facts.to >= range.0 { names.push(x.name.clone()) } }
+    }
+    let z = venacava.moments.Zones.new(a.zone)
+    let spans: Vec<(i64, i64)> = []
+    for name in names {
+        let s = venacava.lines.Sheet.read((read_item(a, call.home, sort, id, name) ?? continue).view_of()) ?? continue
+        for t in venacava.events.times(mut z, s, range.0, range.1, 5000) {
+            if s.raw(t.part, "TRANSP") == "TRANSPARENT" || s.raw(t.part, "STATUS") == "CANCELLED" || t.to <= t.from { continue }
+            spans.push((std.num.max(t.from, range.0), std.num.min(t.to, range.1)))
+        }
+    }
+    spans.sort_by { x, y => x.0.cmp(y.0) }
+    let joined: Vec<(i64, i64)> = []
+    for x in spans {
+        let n = joined.len()
+        if n > 0 && x.0 <= joined[n - 1].1 { joined[n - 1].1 = std.num.max(joined[n - 1].1, x.1) } else { joined.push((x.0, x.1)) }
+    }
+    let out = std.bytes.Bytes.new()
+    for l in ["BEGIN:VCALENDAR", "VERSION:2.0", "PRODID:-//Vena Cava//EN", "BEGIN:VFREEBUSY", "DTSTAMP:${stamp(std.sys.Clock.wall().ns / 1_000_000_000)}", "DTSTART:${stamp(range.0)}", "DTEND:${stamp(range.1)}"] { venacava.lines.push(mut out, l) }
+    for x in joined { venacava.lines.push(mut out, "FREEBUSY:${stamp(x.0)}/${stamp(x.1)}") }
+    for l in ["END:VFREEBUSY", "END:VCALENDAR"] { venacava.lines.push(mut out, l) }
+    let h = venacava.wire.Headers.new()
+    h.set("Content-Type", "text/calendar; charset=utf-8")
+    c.reply(200, h, out.view_of())?
+}

@@ -1,0 +1,466 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 anartz
+/// An event as its form shows it, and how its file changes when somebody saves the form. Lines
+/// that the form knows nothing about stay as they are.
+namespace venacava.drafts
+
+pub struct Draft {
+    pub title: str
+    pub place: str
+    pub notes: str
+    /// It is about whole days.
+    pub day: bool
+    /// What the clock here shows, in seconds. The end of whole days is the last of them.
+    pub from: i64
+    pub to: i64
+    /// `never`, `day`, `week`, `month`, `nth` (the second Tuesday), `last` (the last Tuesday) or
+    /// `year`. What the form can't show is `kept`.
+    pub repeats: str
+    pub interval: i64
+    /// 0 for Monday.
+    pub weekdays: Vec<i64>
+    /// `never`, `until` or `count`.
+    pub ends: str
+    /// The number of the last day.
+    pub until: i64
+    pub count: i64
+    /// `none`, `kept`, or one of `MINUTES`.
+    pub reminder: str
+}
+
+priv const DAY: i64 = 86_400
+
+/// How many minutes before an event a reminder can come.
+pub const MINUTES: Vec<i64> = [0, 5, 10, 15, 30, 60, 120, 1440, 2880, 10080]
+
+/// How calendars write that. For whole days it is at nine in the morning.
+pub fn trigger(minutes: i64, day: bool) -> str {
+    if day {
+        return if minutes < 1440 { "PT9H" } else if minutes == 1440 { "-PT15H" } else { "-P${minutes / 1440 - 1}DT15H" }
+    }
+    if minutes == 0 { "PT0S" } else if minutes < 60 { "-PT${minutes}M" } else if minutes < 1440 { "-PT${minutes / 60}H" } else { "-P${minutes / 1440}D" }
+}
+
+priv fn seconds(value: str) -> Option<i64> {
+    let l = venacava.moments.parse_length(value)?
+    .Some(l.days * DAY + l.seconds)
+}
+
+pub fn Draft.empty() -> Draft {
+    Draft { title: "", place: "", notes: "", day: false, from: 0, to: 0, repeats: "never", interval: 1, weekdays: [], ends: "never", until: 0, count: 10, reminder: "none" }
+}
+
+priv fn trim_lines(text: str) -> str { text.replace("\r\n", "\n").replace("\r", "\n").trim_end().clone() }
+
+/// Reads a part of a calendar.
+pub fn of(mut z: venacava.moments.Zones, s: venacava.lines.Sheet, part: u64) -> Draft needs { std.sys.Fs } {
+    let d = Draft.empty()
+    d.title = s.plain(part, "SUMMARY").trim().clone()
+    d.place = trim_lines(s.plain(part, "LOCATION"))
+    d.notes = trim_lines(s.plain(part, "DESCRIPTION"))
+    let x = venacava.events.span(mut z, s, part) ?? return d
+    d.day = x.start.kind is .Day
+    if d.day {
+        d.from = x.start.clock
+        d.to = x.start.clock + std.num.max(x.length.days + x.length.seconds / DAY - 1, 0) * DAY
+    } else {
+        d.from = z.clock_here(x.from)
+        d.to = z.clock_here(x.end(mut z, s, x.start.clock, x.from))
+    }
+    d.reminder = reminder_of(s, part, d.day)
+    let text = s.raw(part, "RRULE")
+    if s.find(part, "RECURRENCE-ID").is_some() || (text.is_empty() && s.find(part, "RDATE").is_none()) { return d }
+    d.repeats = "kept"
+    d.weekdays = [venacava.days.weekday(x.start.day())]
+    let r = venacava.events.rule(mut z, s, part, x.start) ?? return d
+    if r.count is .Some(n) {
+        d.ends = "count"
+        d.count = n
+    } else if r.until is .Some(t) {
+        d.ends = "until"
+        d.until = venacava.days.down(t, DAY)
+    }
+    if s.find(part, "RDATE").is_some() || s.every(part, "RRULE").len() > 1 || r.interval > 999 { return d }
+    d.interval = r.interval
+    d.repeats = shape(r, x.start.day())
+    if d.repeats == "week" && !r.weekdays.is_empty() {
+        d.weekdays = r.weekdays.map { w => w.day }
+        d.weekdays.sort()
+    }
+    d
+}
+
+/// Puts right what a form without scripts can't. `old` is what the form showed at first.
+pub fn Draft.settle(mut d: Draft, old: Draft) {
+    // Whoever moves the beginning alone means the whole event.
+    if d.from != old.from && d.to == old.to && d.day == old.day { d.to = d.from + old.to - old.from }
+    if d.repeats != "week" { return }
+    let day = venacava.days.weekday(venacava.days.down(d.from, DAY))
+    // Whoever moves a meeting from Tuesday to Wednesday means all of them.
+    if d.weekdays == old.weekdays && d.weekdays == [venacava.days.weekday(venacava.days.down(old.from, DAY))] { d.weekdays = [day] }
+    if d.weekdays.is_empty() { d.weekdays = [day] }
+    // It begins on the first of its days, or there would be one time more.
+    for i in 0..7 {
+        let by = i.to_i64()
+        if d.weekdays.contains((day + by) % 7) {
+            d.from += by * DAY
+            d.to += by * DAY
+            return
+        }
+    }
+}
+
+/// Which of the choices of the form a rule is.
+priv fn shape(r: venacava.repeats.Rule, start: i64) -> str {
+    if !(r.seconds.is_empty() && r.minutes.is_empty() && r.hours.is_empty() && r.year_days.is_empty() && r.weeks.is_empty() && r.positions.is_empty()) { return "kept" }
+    let on = venacava.days.date(start)
+    let any_day = r.weekdays.is_empty() && r.month_days.is_empty()
+    let same_day = r.weekdays.is_empty() && r.month_days == [on.day]
+    match r.every {
+        .Day => if any_day && r.months.is_empty() { return "day" }
+        .Week => if r.month_days.is_empty() && r.months.is_empty() && !(r.weekdays.any { w => w.nth != 0 }) { return "week" }
+        .Month => if r.months.is_empty() {
+            if any_day || same_day { return "month" }
+            if r.month_days.is_empty() && r.weekdays.len() == 1 && r.weekdays[0].day == venacava.days.weekday(start) {
+                if r.weekdays[0].nth == nth(on) { return "nth" }
+                if r.weekdays[0].nth == -1 && is_last(on) { return "last" }
+            }
+        }
+        .Year => if (any_day && (r.months.is_empty() || r.months == [on.month])) || (same_day && r.months == [on.month]) { return "year" }
+        _ => {}
+    }
+    "kept"
+}
+
+/// Which one of its weekday in the month a day is.
+pub fn nth(d: venacava.days.Date) -> i64 { (d.day - 1) / 7 + 1 }
+
+pub fn is_last(d: venacava.days.Date) -> bool { d.day + 7 > venacava.days.length(d.year, d.month) }
+
+priv fn reminder_of(s: venacava.lines.Sheet, part: u64, day: bool) -> str {
+    let alarms = s.inside(part, "VALARM")
+    if alarms.is_empty() { return "none" }
+    if alarms.len() > 1 { return "kept" }
+    let i = s.find(alarms[0], "TRIGGER") ?? return "kept"
+    if std.text.ascii_upper_str(s.lines[i].param("RELATED")) == "END" { return "kept" }
+    let ahead = seconds(s.lines[i].value) ?? return "kept"
+    for m in MINUTES { if seconds(trigger(m, day)) == .Some(ahead) { return "$m" } }
+    "kept"
+}
+
+// Writing
+
+/// What is the same for all files that are written here.
+pub struct Hand {
+    /// The name of the time zone here, or an empty text if nobody knows it.
+    pub zone: str
+    pub here: venacava.zone.Zone
+    pub now: i64
+}
+
+priv fn Hand.stamp(h: Hand) -> str { "${venacava.moments.clock_text(h.now)}Z" }
+
+/// A new event.
+pub fn Hand.fresh(h: Hand, mut z: venacava.moments.Zones, new: Draft, uid: str) -> Vec<u8> needs { std.sys.Fs } fails { venacava.lines.Unreadable } {
+    let text = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//Vena Cava//EN\r\nBEGIN:VEVENT\r\nUID:$uid\r\nCREATED:${h.stamp()}\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
+    let s = venacava.lines.Sheet.read(text)?
+    h.changed(mut z, s, 1, new)?
+}
+
+priv fn change(name: str, lines: Vec<str>) -> venacava.lines.Change { venacava.lines.Change { name: name.clone(), lines: lines.clone() } }
+
+priv fn text_change(name: str, old: str, new: str) -> Option<venacava.lines.Change> {
+    if old == new { return .None }
+    .Some(change(name, if new.is_empty() { [] } else { ["$name:${venacava.lines.escaped(new)}"] }))
+}
+
+/// The file with one part as the form has it now. If it is the part about all times, those with
+/// a part of their own follow it.
+pub fn Hand.changed(h: Hand, mut z: venacava.moments.Zones, s: venacava.lines.Sheet, part: u64, new: Draft) -> Vec<u8> needs { std.sys.Fs } fails { venacava.lines.Unreadable } {
+    let old = of(mut z, s, part)
+    let x = venacava.events.span(mut z, s, part)
+    let was: Option<venacava.moments.Moment> = if x is .Some(y) { .Some(y.start.clone()) } else { .None }
+    let changes: Vec<venacava.lines.Change> = [change("DTSTAMP", ["DTSTAMP:${h.stamp()}"]), change("LAST-MODIFIED", ["LAST-MODIFIED:${h.stamp()}"])]
+    // What else says the same as a text, and would be wrong now.
+    let stale: Vec<str> = []
+    let words: Vec<venacava.lines.Change> = []
+    if text_change("SUMMARY", old.title, new.title) is .Some(c) { words.push(c) }
+    if text_change("LOCATION", old.place, new.place) is .Some(c) {
+        words.push(c)
+        stale.push("X-APPLE-STRUCTURED-LOCATION")
+        stale.push("GEO")
+    }
+    if text_change("DESCRIPTION", old.notes, new.notes) is .Some(c) {
+        words.push(c)
+        stale.push("X-ALT-DESC")
+    }
+    for c in words { changes.push(c.clone()) }
+
+    let moved = was.is_none() || old.day != new.day || old.from != new.from
+    let start = if x is .Some(y) && !moved { y.start.clone() } else { h.moment(mut z, s, new.day, new.from, was) }
+    if moved { changes.push(change("DTSTART", [start.line("DTSTART")])) }
+    if moved || old.to != new.to {
+        let like = venacava.events.moment(s, part, "DTEND") ?? start.clone()
+        let end = if new.day { h.moment(mut z, s, true, new.to + DAY, .None) } else { h.moment(mut z, s, false, new.to, .Some(like)) }
+        // An event that takes no time has no end either.
+        changes.push(change("DTEND", if !new.day && new.to <= new.from { [] } else { [end.line("DTEND")] }))
+        changes.push(change("DURATION", []))
+    }
+
+    let single = s.find(part, "RECURRENCE-ID").is_some()
+    let rule_changed = !single && !same_rule(old, new)
+    let drop_parts: Vec<u64> = []
+    let followers: Vec<Follower> = []
+    if !single && (moved || rule_changed) && old.repeats != "never" {
+        if new.repeats == "never" {
+            for name in ["RRULE", "RDATE", "EXDATE", "EXRULE"] { changes.push(change(name, [])) }
+            for p in venacava.events.parts(s) { if p != part { drop_parts.push(p) } }
+        } else if was is .Some(before) {
+            let line = h.rule_line(mut z, s, part, old, new, before, start)
+            changes.push(change("RRULE", line))
+            // The times that are left out or different move along with the others.
+            let row = Row { before: before.clone(), start: start.clone(), rule: .None }
+            let next = venacava.lines.Sheet.read(s.changed(part, changes, { _ => false }, []))?
+            if rule_changed { row.rule = venacava.events.rule(mut z, next, part, start) }
+            for name in ["RDATE", "EXDATE"] {
+                if s.find(part, name).is_none() { continue }
+                let lines: Vec<str> = []
+                for m in venacava.events.listed(s, part, name) {
+                    let to = row.follow(mut z, s, m, name == "EXDATE") ?? continue
+                    lines.push(to.line(name))
+                }
+                changes.push(change(name, lines))
+            }
+            for p in venacava.events.parts(s) {
+                let id = venacava.events.moment(s, p, "RECURRENCE-ID") ?? continue
+                if p == part { continue }
+                match row.follow(mut z, s, id, true) {
+                    .Some(to) => followers.push(Follower { id: id.clone(), to })
+                    .None => drop_parts.push(p)
+                }
+            }
+        }
+    } else if rule_changed && new.repeats != "never" {
+        changes.push(change("RRULE", h.rule_line(mut z, s, part, old, new, start, start)))
+    }
+    if (moved || rule_changed || old.to != new.to) && s.find(part, "UID").is_some() {
+        let n = std.num.clamp(std.num.parse_i64(s.raw(part, "SEQUENCE").trim()) ?? 0, 0, 1_000_000)
+        changes.push(change("SEQUENCE", ["SEQUENCE:${n + 1}"]))
+    }
+
+    if new.reminder != "kept" && (new.reminder != old.reminder || (new.day != old.day && new.reminder != "none")) {
+        for p in s.inside(part, "VALARM") { drop_parts.push(p) }
+        if (try std.num.parse_i64(new.reminder)).ok() is .Some(m) {
+            let title = if new.title.is_empty() { "Reminder" } else { new.title.clone() }
+            changes.push(change("VALARM", ["BEGIN:VALARM", "ACTION:DISPLAY", "DESCRIPTION:${venacava.lines.escaped(title)}", "TRIGGER:${trigger(m, new.day)}", "END:VALARM"]))
+        }
+    }
+    let out = s.changed(part, changes, { i => stale.contains(s.lines[i].name) }, drop_parts)
+
+    // Those with a part of their own have the same words, unless they had others before.
+    if !single && (!followers.is_empty() || !words.is_empty()) {
+        out = h.lead(mut z, out, words, stale, old, followers, start)?
+    }
+    if start.kind is .Zoned && start.zone == h.zone { out = h.with_zone(out, venacava.days.date(start.day()).year)? }
+    out
+}
+
+/// One time with a part of its own, and what it is called after a change.
+priv struct Follower { id: venacava.moments.Moment, to: venacava.moments.Moment }
+
+priv fn follower(all: Vec<Follower>, id: venacava.moments.Moment) -> Option<venacava.moments.Moment> {
+    for f in all { if f.id == id { return .Some(f.to.clone()) } }
+    .None
+}
+
+priv fn Hand.lead(h: Hand, mut z: venacava.moments.Zones, text: Vec<u8>, words: Vec<venacava.lines.Change>, stale: Vec<str>, old: Draft, followers: Vec<Follower>, start: venacava.moments.Moment) -> Vec<u8>
+    needs { std.sys.Fs } fails { venacava.lines.Unreadable } {
+    let out = text.clone()
+    let count = venacava.events.parts(venacava.lines.Sheet.read(out)?).len()
+    for n in 0..count {
+        let s = venacava.lines.Sheet.read(out)?
+        let p = venacava.events.parts(s)[n]
+        let id = venacava.events.moment(s, p, "RECURRENCE-ID") ?? continue
+        let changes: Vec<venacava.lines.Change> = []
+        for w in words {
+            let before = match w.name { "SUMMARY" => old.title.clone(), "LOCATION" => old.place.clone(), _ => old.notes.clone() }
+            if trim_lines(s.plain(p, w.name)).trim() == before.trim() { changes.push(w.clone()) }
+        }
+        if follower(followers, id) is .Some(to) && to != id {
+            changes.push(change("RECURRENCE-ID", [to.line("RECURRENCE-ID")]))
+            // If only its words are different, it still takes place when the others do.
+            let x = venacava.events.span(mut z, s, p)
+            if x is .Some(y) && y.start == id {
+                changes.push(change("DTSTART", [to.line("DTSTART")]))
+                if venacava.events.moment(s, p, "DTEND") is .Some(end) {
+                    let by = z.instant(to, s) - z.instant(id, s)
+                    let next = if end.kind is .Day { venacava.events.at_clock(end, end.clock + to.clock - id.clock) } else { venacava.events.at_clock(end, z.clock(z.instant(end, s) + by, end, s)) }
+                    if next.kind == to.kind || !(to.kind is .Day) { changes.push(change("DTEND", [next.line("DTEND")])) }
+                }
+            }
+        }
+        if changes.is_empty() { continue }
+        out = s.changed(p, changes, { i => stale.contains(s.lines[i].name) && changes.any { c => c.name == "LOCATION" || c.name == "DESCRIPTION" } }, [])
+    }
+    out
+}
+
+/// How a row of times was, and how it is now.
+priv struct Row {
+    before: venacava.moments.Moment
+    start: venacava.moments.Moment
+    /// Only if it is another one.
+    rule: Option<venacava.repeats.Rule>
+}
+
+/// The time that `m` becomes, if there is still one like that.
+priv fn Row.follow(r: Row, mut z: venacava.moments.Zones, s: venacava.lines.Sheet, m: venacava.moments.Moment, checked: bool) -> Option<venacava.moments.Moment> needs { std.sys.Fs } {
+    let clock = if m.kind is .Day || r.before.kind is .Day { m.day() * DAY + (r.before.clock - r.before.day() * DAY) } else { z.clock(z.instant(m, s), r.before, s) }
+    let to = venacava.events.at_clock(r.start, clock + r.start.clock - r.before.clock)
+    if checked && r.rule is .Some(rule) && to.clock != r.start.clock {
+        let w = rule.walk(r.start.clock, to.clock)
+        while w.next() is .Some(t) {
+            if t == to.clock { return .Some(to) }
+            if t > to.clock { return .None }
+        }
+        return .None
+    }
+    .Some(to)
+}
+
+/// The moment that a clock here shows, in the time zone of `like`.
+priv fn Hand.moment(h: Hand, mut z: venacava.moments.Zones, s: venacava.lines.Sheet, day: bool, clock: i64, like: Option<venacava.moments.Moment>) -> venacava.moments.Moment needs { std.sys.Fs } {
+    if day { return venacava.moments.Moment { clock: venacava.days.down(clock, DAY) * DAY, kind: .Day, zone: "" } }
+    let t = z.instant_here(clock)
+    if like is .Some(m) && !(m.kind is .Day) { return venacava.events.at_clock(m, z.clock(t, m, s)) }
+    if h.zone.is_empty() { return venacava.moments.Moment { clock: t, kind: .Utc, zone: "" } }
+    venacava.moments.Moment { clock, kind: .Zoned, zone: h.zone.clone() }
+}
+
+priv fn same_rule(a: Draft, b: Draft) -> bool {
+    if a.repeats != b.repeats { return false }
+    if a.repeats == "never" || a.repeats == "kept" { return true }
+    a.interval == b.interval && (a.repeats != "week" || a.weekdays == b.weekdays)
+        && a.ends == b.ends && (a.ends != "until" || a.until == b.until) && (a.ends != "count" || a.count == b.count)
+}
+
+/// The line with the rule, or none.
+priv fn Hand.rule_line(h: Hand, mut z: venacava.moments.Zones, s: venacava.lines.Sheet, part: u64, old: Draft, new: Draft, before: venacava.moments.Moment, start: venacava.moments.Moment) -> Vec<str> needs { std.sys.Fs } {
+    let shift = start.clock - before.clock
+    if new.repeats == "kept" {
+        let i = s.find(part, "RRULE") ?? return []
+        let line = s.unfolded(i)
+        let r = venacava.events.rule(mut z, s, part, before) ?? return [line]
+        let until = r.until ?? return [line]
+        return ["RRULE:${replaced(s.lines[i].value, end_text(mut z, s, start, until + shift))}"]
+    }
+    let every: venacava.repeats.Every = match new.repeats { "day" => .Day, "week" => .Week, "year" => .Year, _ => .Month }
+    let r = venacava.repeats.Rule.plain(every)
+    r.interval = std.num.clamp(new.interval, 1, 999)
+    let day = venacava.days.weekday(start.day())
+    let on = venacava.days.date(start.day())
+    match new.repeats {
+        "week" => {
+            let days = new.weekdays.clone()
+            // Whoever moves a meeting from Tuesday to Wednesday means all of them.
+            if days == old.weekdays && days == [venacava.days.weekday(before.day())] { days = [day] }
+            for d in days { r.weekdays.push(venacava.repeats.Weekday { nth: 0, day: d }) }
+            if venacava.events.rule(mut z, s, part, before) is .Some(x) { r.week_start = x.week_start }
+        }
+        "nth" => r.weekdays.push(venacava.repeats.Weekday { nth: nth(on), day })
+        "last" => r.weekdays.push(venacava.repeats.Weekday { nth: -1, day })
+        _ => {}
+    }
+    let until = ""
+    match new.ends {
+        "count" => r.count = .Some(std.num.clamp(new.count, 1, 9999))
+        "until" => until = end_text(mut z, s, start, new.until * DAY + DAY - 1)
+        _ => {}
+    }
+    ["RRULE:${r.text(until)}"]
+}
+
+/// How the end of a rule has to be written for events that begin like that.
+priv fn end_text(mut z: venacava.moments.Zones, s: venacava.lines.Sheet, start: venacava.moments.Moment, clock: i64) -> str needs { std.sys.Fs } {
+    let m = venacava.events.at_clock(start, clock)
+    match start.kind {
+        .Day | .Floating => m.text()
+        .Utc | .Zoned => "${venacava.moments.clock_text(z.instant(m, s))}Z"
+    }
+}
+
+/// A rule with another end.
+priv fn replaced(rule: str, until: str) -> str {
+    let out: Vec<str> = []
+    for one in rule.split(";") {
+        if std.text.ascii_upper_str(one).starts_with("UNTIL=") { out.push("UNTIL=$until") } else { out.push(one.clone()) }
+    }
+    std.text.join(out, ";")
+}
+
+/// The file with a description of the time zone here, for programs that don't know its name.
+priv fn Hand.with_zone(h: Hand, text: Vec<u8>, year: i64) -> Vec<u8> fails { venacava.lines.Unreadable } {
+    let s = venacava.lines.Sheet.read(text)?
+    for p in s.inside(0, "VTIMEZONE") { if s.plain(p, "TZID") == h.zone { return text.clone() } }
+    s.changed(0, [change("VTIMEZONE", venacava.moments.zone_lines(h.zone, h.here, year))], { _ => false }, [])
+}
+
+// One time of many
+
+/// The part that tells about one time only, if there is one.
+pub fn own_part(mut z: venacava.moments.Zones, s: venacava.lines.Sheet, at: i64) -> Option<u64> needs { std.sys.Fs } {
+    for p in venacava.events.parts(s) {
+        let id = venacava.events.moment(s, p, "RECURRENCE-ID") ?? continue
+        if z.instant(id, s) == at { return .Some(p) }
+    }
+    .None
+}
+
+/// The time that begins at a certain moment, or would do so if it were like the others.
+pub fn time_at(mut z: venacava.moments.Zones, s: venacava.lines.Sheet, at: i64) -> Option<venacava.events.Time> needs { std.sys.Fs } {
+    if own_part(mut z, s, at) is .Some(p) && venacava.events.span(mut z, s, p) is .Some(x) {
+        let id = venacava.events.moment(s, p, "RECURRENCE-ID")?
+        return .Some(venacava.events.Time { from: x.from, to: x.end(mut z, s, x.start.clock, x.from), part: p, id, at })
+    }
+    for t in venacava.events.times(mut z, s, at, at + 1, 100) { if t.at == at { return .Some(t.clone()) } }
+    .None
+}
+
+/// Gives one time a part of its own, so that it can be changed without the others.
+pub fn set_apart(mut z: venacava.moments.Zones, s: venacava.lines.Sheet, t: venacava.events.Time) -> Vec<u8> needs { std.sys.Fs } fails { venacava.lines.Unreadable } {
+    if s.find(t.part, "RECURRENCE-ID").is_some() { return s.text.clone() }
+    let source = s.source(t.part)
+    let one = venacava.lines.Sheet.read(source)?
+    let changes: Vec<venacava.lines.Change> = [change("DTSTART", [t.id.line("DTSTART")])]
+    if venacava.events.moment(s, t.part, "DTEND") is .Some(end) {
+        let to = if end.kind is .Day && t.id.kind is .Day && venacava.events.span(mut z, s, t.part) is .Some(x) { t.id.clock + x.length.days * DAY } else { z.clock(t.to, end, s) }
+        changes.push(change("DTEND", [venacava.events.at_clock(end, to).line("DTEND")]))
+    }
+    changes.push(change("RECURRENCE-ID", [t.id.line("RECURRENCE-ID")]))
+    for name in ["RRULE", "RDATE", "EXDATE", "EXRULE"] { changes.push(change(name, [])) }
+    let part = one.changed(0, changes, { _ => false }, [])
+    let end = s.lines[s.parts[t.part].last].to
+    let out = std.bytes.Bytes.with_capacity(s.text.len() + part.len())
+    out.push_bytes(s.text.view_range(0, end))
+    out.push_bytes(part)
+    out.push_bytes(s.text.view_range(end, s.text.len()))
+    out.into_vec()
+}
+
+/// The file without one of its times, or nothing if that was the only one.
+pub fn Hand.without(h: Hand, mut z: venacava.moments.Zones, s: venacava.lines.Sheet, t: venacava.events.Time) -> Option<Vec<u8>> needs { std.sys.Fs } fails { venacava.lines.Unreadable } {
+    let own: Vec<u64> = if s.find(t.part, "RECURRENCE-ID").is_some() { [t.part] } else { [] }
+    let out: Vec<u8> = []
+    if venacava.events.main_part(s) is .Some(p) {
+        let start = venacava.events.moment(s, p, "DTSTART") ?? return .None
+        if s.find(p, "RRULE").is_none() && s.find(p, "RDATE").is_none() && own.is_empty() { return .None }
+        let lines: Vec<str> = []
+        for i in s.every(p, "EXDATE") { lines.push(s.unfolded(i)) }
+        lines.push((if t.id.kind == start.kind { t.id.clone() } else { venacava.events.at_clock(start, z.clock(t.at, start, s)) }).line("EXDATE"))
+        out = s.changed(p, [change("EXDATE", lines), change("DTSTAMP", ["DTSTAMP:${h.stamp()}"]), change("LAST-MODIFIED", ["LAST-MODIFIED:${h.stamp()}"])], { _ => false }, own)
+    } else {
+        out = s.changed(0, [], { _ => false }, own)
+    }
+    let left = venacava.lines.Sheet.read(out)?
+    if venacava.events.times(mut z, left, venacava.events.ALWAYS, venacava.events.NEVER, 1).is_empty() { .None } else { .Some(out) }
+}

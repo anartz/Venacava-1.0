@@ -13,7 +13,7 @@ pub enum Manner {
 }
 
 /// How a file name goes into a header: once for old programs, and once with all its letters.
-priv fn disposition(manner: Manner, name: str) -> str {
+pub fn disposition(manner: Manner, name: str) -> str {
     let plain = ""
     for i in 0..name.len() {
         let b = name.byte(i)

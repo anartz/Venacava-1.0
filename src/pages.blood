@@ -14,11 +14,11 @@ pub struct View {
 }
 
 @derive(Copy, Eq)
-pub enum Tab { Files, Photos, Links, Trash, Settings }
+pub enum Tab { Files, Photos, Calendar, Contacts, Links, Trash, Settings }
 
 pub const VERSION: str = "0.1.0"
 
-priv fn View.say(v: View, en: str, es: str) -> str { v.lang.say(en, es) }
+pub fn View.say(v: View, en: str, es: str) -> str { v.lang.say(en, es) }
 
 /// When something was, as short as it can be told.
 pub fn View.when(v: View, t: std.time.Timestamp) -> str {
@@ -34,12 +34,30 @@ pub fn View.when(v: View, t: std.time.Timestamp) -> str {
     v.lang.day(d.date.year.to_i64(), d.date.month.to_u64(), d.date.day.to_u64())
 }
 
-priv fn hidden(name: str, value: str) -> html.Html {
+pub fn hidden(name: str, value: str) -> html.Html {
     html"<input type='hidden' name='$name' value='$value'>"
 }
 
+/// A field with choices, each with its value and its text. `now` is the one that is chosen.
+/// Templates don't take pieces of HTML within a `<select>`, so this one is put together by hand.
+/// Without a `<label>` around it, it needs a `label` of its own.
+pub fn choice(name: str, now: str, all: Vec<(str, str)>, label: str = "") -> html.Html {
+    let out = html.Buffer.new()
+    out.element_with("select", { t =>
+        t.attr("name", name)
+        if !label.is_empty() { t.attr("aria-label", label) }
+    }) { b =>
+        for (value, text) in all {
+            let mark: Vec<(str, str)> = [("value", value.clone())]
+            if value == now { mark.push(("selected", "")) }
+            b.element("option", mark, text)
+        }
+    }
+    out.finish()
+}
+
 /// What proves that a form comes from here.
-priv fn View.sealed(v: View) -> html.Html { hidden("seal", v.seal) }
+pub fn View.sealed(v: View) -> html.Html { hidden("seal", v.seal) }
 
 priv fn head(lang: venacava.lang.Lang, title: str) -> html.Html {
     html"""
@@ -51,7 +69,7 @@ priv fn head(lang: venacava.lang.Lang, title: str) -> html.Html {
     <meta name="color-scheme" content="light dark">
     <title>$title</title>
     <link rel="icon" href="/icon.svg" type="image/svg+xml">
-    <link rel="stylesheet" href="/style.css?v=${std.hash.crc32_from(0, venacava.look.STYLE)}">
+    <link rel="stylesheet" href="/style.css?v=${std.hash.crc32_from(0, venacava.look.sheet())}">
     </head>
     """
 }
@@ -63,8 +81,25 @@ priv fn View.tab(v: View, now: Tab, tab: Tab, url: str, icon: venacava.look.Icon
     html"<a class='tab' href='$url' $here>${icon.html()}<span>$text</span></a>"
 }
 
+/// Those that have no room of their own in the bar of a phone.
+priv fn View.rest_of_tabs(v: View, tab: Tab) -> html.Html {
+    html"""
+    ${v.tab(tab, .Links, "/links", .Link, v.say("Shared", "Compartido"))}
+    ${v.tab(tab, .Trash, "/trash", .Trash, v.say("Trash", "Papelera"))}
+    ${v.tab(tab, .Settings, "/settings", .Gear, v.say("Settings", "Ajustes"))}
+    """
+}
+
+priv fn is_rest(tab: Tab) -> bool { tab == .Links || tab == .Trash || tab == .Settings }
+
 /// A page with everything around it.
 pub fn View.page(v: View, tab: Tab, title: str, query: str, body: html.Html) -> html.Html {
+    let where = match tab { .Calendar => "/calendar/search", .Contacts => "/contacts", _ => "/search" }
+    let what = match tab {
+        .Calendar => v.say("Search your events", "Busca en tus eventos")
+        .Contacts => v.say("Search your contacts", "Busca en tus contactos")
+        _ => v.say("Search your files", "Busca en tus archivos")
+    }
     html"""
     ${head(v.lang, "$title · Vena Cava")}
     <body class="shell">
@@ -73,12 +108,13 @@ pub fn View.page(v: View, tab: Tab, title: str, query: str, body: html.Html) -> 
     <a class="brand" href="/files/">${brand()}</a>
     ${v.tab(tab, .Files, "/files/", .Folder, v.say("Files", "Archivos"))}
     ${v.tab(tab, .Photos, "/photos", .Photo, v.say("Photos", "Fotos"))}
-    ${v.tab(tab, .Links, "/links", .Link, v.say("Shared", "Compartido"))}
-    ${v.tab(tab, .Trash, "/trash", .Trash, v.say("Trash", "Papelera"))}
-    ${v.tab(tab, .Settings, "/settings", .Gear, v.say("Settings", "Ajustes"))}
+    ${v.tab(tab, .Calendar, "/calendar", .Calendar, v.say("Calendar", "Calendario"))}
+    ${v.tab(tab, .Contacts, "/contacts", .Contact, v.say("Contacts", "Contactos"))}
+    <div class="spare">${v.rest_of_tabs(tab)}</div>
+    <details class="menu rest"><summary class="tab" ${html.attr_if("aria-current", "true", is_rest(tab))}>${venacava.look.Icon.More.html()}<span>${v.say("More", "Más")}</span></summary><div class="panel">${v.rest_of_tabs(tab)}</div></details>
     </nav>
     <main class="page" id="main">
-    <div class="top"><form class="search" action="/search" role="search">${venacava.look.Icon.Search.html()}<input type="search" name="q" value="$query" placeholder="${v.say("Search your files", "Busca en tus archivos")}" aria-label="${v.say("Search your files", "Busca en tus archivos")}"></form></div>
+    <div class="top"><form class="search" action="$where" role="search">${venacava.look.Icon.Search.html()}<input type="search" name="q" value="$query" placeholder="$what" aria-label="$what"></form></div>
     $body
     </main>
     </body>
@@ -117,6 +153,7 @@ pub fn notice(lang: venacava.lang.Lang, code: str) -> Option<str> {
         "restored" => .Some(lang.say("Restored.", "Restaurado."))
         "gone" => .Some(lang.say("Deleted for good.", "Borrado para siempre."))
         "saved" => .Some(lang.say("Saved.", "Guardado."))
+        "less" => .Some(lang.say("Only that one was deleted.", "Solo se ha borrado esa vez."))
         "shared" => .Some(lang.say("The link is ready.", "El enlace está listo."))
         "unshared" => .Some(lang.say("The link no longer works.", "El enlace ya no funciona."))
         "password" => .Some(lang.say("Your password was changed. Other browsers were signed out.", "Contraseña cambiada. Se ha cerrado la sesión en los demás navegadores."))
@@ -137,7 +174,7 @@ pub fn View.notice(v: View, code: str, undo: Vec<str>) -> html.Html {
     html"<div class='note' role='status'><span>$text</span>$back</div>"
 }
 
-priv fn complaint(problem: Option<str>) -> html.Html {
+pub fn complaint(problem: Option<str>) -> html.Html {
     let text = problem ?? return html.Html.empty()
     html"<p class='note bad' role='alert'>$text</p>"
 }
@@ -517,20 +554,32 @@ pub fn View.links(v: View, shares: Vec<venacava.store.Share>, origin: str, notic
     v.page(.Links, title, "", html"$notice<div class='title'><h1>$title</h1></div>$body")
 }
 
+/// What was deleted long ago is hardly looked for one by one.
+priv const MOST_IN_TRASH: u64 = 500
+
 pub fn View.trash(v: View, items: Vec<venacava.files.Discarded>, days: i64, notice: html.Html) -> html.Html {
     let title = v.say("Trash", "Papelera")
+    let shown = items[..std.num.min(items.len(), MOST_IN_TRASH)]
+    let more = html.when(items.len() > MOST_IN_TRASH) { html"<p class='hint pad'>${v.say("Only the latest $MOST_IN_TRASH of ${items.len()} are shown.", "Solo se muestran los últimos $MOST_IN_TRASH de ${items.len()}.")}</p>" }
     let empty = html.when(!items.is_empty()) {
         html"<details class='menu'><summary class='btn danger'>${v.say("Empty the trash", "Vaciar papelera")}</summary><div class='panel'><form method='post' action='/do/empty'>${v.sealed()}<p>${v.say("Everything in it will be gone for good.", "Todo lo que hay se borrará para siempre.")}</p><button class='btn main'>${v.say("Yes, delete it all", "Sí, borrar todo")}</button></form></div></details>"
     }
     let list = if items.is_empty() {
         html"<div class='card none'>${venacava.look.Icon.Trash.html()}<strong>${v.say("The trash is empty", "La papelera está vacía")}</strong><span>${v.say("What you delete stays here for $days days.", "Lo que borres se queda aquí $days días.")}</span></div>"
     } else {
-        html"<form class='picking' method='post' action='/do/trashed'>${v.sealed()}<div class='card'><ul class='list'>${html.each(items) { d => v.discarded(d) }}</ul></div><div class='bulk'><p>${v.say("With the selected ones", "Con lo seleccionado")}</p><button class='btn' name='what' value='restore'>${venacava.look.Icon.Back.html()}${v.say("Restore", "Restaurar")}</button><button class='btn danger' name='what' value='destroy'>${venacava.look.Icon.Trash.html()}${v.say("Delete for good", "Borrar para siempre")}</button></div></form><p class='hint pad'>${v.say("After $days days, things here are deleted for good.", "A los $days días, lo que hay aquí se borra para siempre.")}</p>"
+        html"<form class='picking' method='post' action='/do/trashed'>${v.sealed()}<div class='card'><ul class='list'>${html.each(shown) { d => v.discarded(d) }}</ul></div>$more<div class='bulk'><p>${v.say("With the selected ones", "Con lo seleccionado")}</p><button class='btn' name='what' value='restore'>${venacava.look.Icon.Back.html()}${v.say("Restore", "Restaurar")}</button><button class='btn danger' name='what' value='destroy'>${venacava.look.Icon.Trash.html()}${v.say("Delete for good", "Borrar para siempre")}</button></div></form><p class='hint pad'>${v.say("After $days days, things here are deleted for good.", "A los $days días, lo que hay aquí se borra para siempre.")}</p>"
     }
     v.page(.Trash, title, "", html"$notice<div class='title'><h1>$title</h1>$empty</div>$list")
 }
 
 priv fn View.discarded(v: View, d: venacava.files.Discarded) -> html.Html {
+    if d.what is .Some(w) {
+        let contact = w.sort == "contacts"
+        let sort = if contact { if w.name.is_empty() { v.say("Address book", "Libreta de direcciones") } else { v.say("Contact", "Contacto") } } else if w.name.is_empty() { v.say("Calendar", "Calendario") } else { v.say("Event", "Evento") }
+        let icon = if contact { venacava.look.Icon.Contact } else { venacava.look.Icon.Calendar }
+        let title = if w.title.is_empty() { v.say("Untitled", "Sin título") } else { w.title.clone() }
+        return html"<li><label class='open'><span class='pick'><input type='checkbox' name='id' value='${d.id}'></span><span class='pic words'>${icon.html()}</span><span class='name'>$title<span class='in'>$sort</span></span><span class='when'>${v.when(d.at)}</span><span class='size'></span></label></li>"
+    }
     let kind = if d.folder { venacava.kinds.Kind.Folder } else { venacava.kinds.of(d.from.name()) }
     let home = if d.from.parent().is_top() { v.say("My files", "Mis archivos") } else { d.from.parent().text().to_owned() }
     let size = if d.folder { "" } else { v.lang.size(d.size) }
@@ -544,6 +593,8 @@ pub struct Settings {
     pub origin: str
     /// A new password for a device, which is shown this once.
     pub secret: str
+    /// The certificates, if the server encrypts by itself.
+    pub https: Option<MitralS.Status>
     pub problem: Option<str>
 }
 
@@ -568,6 +619,7 @@ pub fn View.settings(v: View, s: Settings, notice: html.Html) -> html.Html {
     <dl class="facts"><dt>Mac</dt><dd>${v.say("Finder → Go → Connect to Server", "Finder → Ir → Conectarse al servidor")}</dd><dt>Linux</dt><dd>${v.say("Files → Other Locations, with dav:// instead of http://", "Archivos → Otras ubicaciones, con dav:// en vez de http://")}</dd><dt>Windows</dt><dd>${v.say("Explorer → Map network drive. Windows only accepts it with https.", "Explorador → Conectar a unidad de red. Windows solo lo acepta con https.")}</dd><dt>${v.say("Phone", "Móvil")}</dt><dd>${v.say("Any app that knows WebDAV", "Cualquier aplicación que admita WebDAV")}</dd></dl>
     ${html.each(keys) { k => v.key(k) }}
     <form class="inline" method="post" action="/do/key">${v.sealed()}<input class="text" name="label" maxlength="60" required autocomplete="off" placeholder="${v.say("My laptop", "Mi portátil")}" aria-label="${v.say("Name of the device", "Nombre del dispositivo")}"><button class="btn">${v.say("New password", "Nueva contraseña")}</button></form></section>
+    ${v.phones(s)}
     <section class="card pad"><h2>${v.say("Language", "Idioma")}</h2>${languages(v.lang)}</section>
     <section class="card pad"><h2>${v.say("Change your password", "Cambiar tu contraseña")}</h2>
     <form class="stack" method="post" action="/do/password">${v.sealed()}<input type="hidden" name="username" value="${v.name}" autocomplete="username">
@@ -577,9 +629,50 @@ pub fn View.settings(v: View, s: Settings, notice: html.Html) -> html.Html {
     <section class="card pad"><h2>${v.say("Signed-in browsers", "Sesiones abiertas")}</h2><p class="hint">${v.say("You are signed in on ${venacava.lang.count(s.sessions, "browser", "browsers")}.", "Tienes la sesión abierta en ${venacava.lang.count(s.sessions, "navegador", "navegadores")}.")}</p>
     <form method="post" action="/do/others">${v.sealed()}<button class="btn">${v.say("Sign out all others", "Cerrar las demás")}</button></form></section>
     ${html.when(v.admin) { v.people(s.users) }}
+    ${html.when(v.admin) { v.certificates(s.https) }}
     <p class="hint pad">Vena Cava $VERSION · ${v.say("written in Blood · free software (GPL)", "hecho en Blood · software libre (GPL)")}</p>
     </div>
     """)
+}
+
+/// How the apps of a phone or a computer get at the calendars and the contacts.
+priv fn View.phones(v: View, s: Settings) -> html.Html {
+    let own = match s.https { .Some(h) => h.authority.is_some(), .None => false }
+    let trust = html.when(own) {
+        html"<p>${v.say("First install this server's own authority on the device, so that it trusts the connection:", "Primero instala en el dispositivo la autoridad propia de este servidor, para que confíe en la conexión:")} <a href='/authority.pem'>authority.pem</a>. ${v.say("On an iPhone or iPad, open it with Safari, install the profile in Settings → General → VPN & Device Management, and turn it on in Settings → General → About → Certificate Trust Settings.", "En un iPhone o iPad, ábrela con Safari, instala el perfil en Ajustes → General → VPN y gestión de dispositivos, y actívala en Ajustes → General → Información → Ajustes de confianza de los certificados.")}</p>"
+    }
+    let bare = html.when(s.origin.starts_with("http://")) {
+        html"<p class='hint'>${v.say("This address isn't encrypted. Use it only within your own network.", "Esta dirección no va cifrada. Úsala solo dentro de tu propia red.")}</p>"
+    }
+    html"""
+    <section class="card pad" id="phones"><h2>${v.say("Calendar and contacts on your devices", "Calendario y contactos en tus dispositivos")}</h2>
+    <p>${v.say("The apps of your phone or computer keep them up to date in both directions. Give them this address, your user name and a", "Las aplicaciones de tu móvil u ordenador los mantienen al día en ambos sentidos. Dales esta dirección, tu usuario y una")} <a href="#devices">${v.say("password for the device", "contraseña de dispositivo")}</a>.</p>
+    $trust
+    <div class="pair"><label class="field">${v.say("Address (CalDAV and CardDAV)", "Dirección (CalDAV y CardDAV)")}<input class="link" readonly value="${s.origin}/"></label>
+    <label class="field">${v.say("User name", "Usuario")}<input class="link" readonly value="${v.name}"></label></div>
+    $bare
+    <dl class="facts">
+    <dt>iPhone, iPad</dt><dd>${v.say("Settings → Apps → Calendar → Calendar Accounts → Add Account → Add Other Account → Add CalDAV Account. Then the same under Contacts, with Add CardDAV Account.", "Ajustes → Apps → Calendario → Cuentas de calendario → Añadir cuenta → Añadir otra cuenta → Añadir cuenta CalDAV. Después lo mismo en Contactos, con Añadir cuenta CardDAV.")}</dd>
+    <dt>Mac</dt><dd>${v.say("Calendar → Add Account → Other CalDAV Account → Manual. The same in Contacts, with CardDAV.", "Calendario → Añadir cuenta → Otra cuenta CalDAV → Manual. Lo mismo en Contactos, con CardDAV.")}</dd>
+    <dt>Android</dt><dd>${v.say("Install DAVx⁵, add an account with an address and a user name, and choose what to sync.", "Instala DAVx⁵, añade una cuenta con dirección y usuario, y elige qué sincronizar.")}</dd>
+    <dt>Thunderbird</dt><dd>${v.say("Calendar: New Calendar → On the Network. Address book: Add CardDAV Address Book.", "Calendario: nuevo calendario → en la red. Libreta: añadir libreta CardDAV.")}</dd>
+    </dl></section>
+    """
+}
+
+/// What the certificates are for and until when, for whoever looks after the server.
+priv fn View.certificates(v: View, https: Option<MitralS.Status>) -> html.Html {
+    let h = https ?? return html""
+    let day = v.when(h.until)
+    let trouble = html.when(!h.problem.is_empty()) { complaint(.Some(v.say("They couldn't be renewed: ${h.problem}", "No se han podido renovar: ${h.problem}"))) }
+    let own = html.when(h.authority.is_some()) {
+        html"<p>${v.say("They come from an authority that belongs to this server alone. Install it once on each device, and browsers trust the server.", "Son de una autoridad que pertenece solo a este servidor. Instálala una vez en cada dispositivo y los navegadores confiarán en él.")}</p><p><a class='btn' href='/authority.pem' download='vena-cava-authority.pem'>${venacava.look.Icon.Down.html()}${v.say("Download the authority", "Descargar la autoridad")}</a></p>"
+    }
+    html"""
+    <section class="card pad" id="https"><h2>HTTPS</h2>$trouble
+    <dl class="facts"><dt>${v.say("Names", "Nombres")}</dt><dd>${std.text.join(h.names, ", ")}</dd><dt>${v.say("Valid until", "Válidos hasta")}</dt><dd>$day</dd></dl>
+    $own</section>
+    """
 }
 
 priv fn View.key(v: View, k: venacava.store.Key) -> html.Html {

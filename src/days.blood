@@ -1,0 +1,114 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 anartz
+/// Days as numbers, counted from January 1, 1970, and times of day as seconds. A date with its
+/// time is a number of seconds too, as the clock on the wall shows it, whatever the time zone.
+namespace venacava.days
+
+pub const DAY: i64 = 86_400
+
+@derive(Copy, Eq, Show)
+pub struct Date { pub year: i64, pub month: i64, pub day: i64 }
+
+/// Division that rounds down, also below zero.
+pub fn down(a: i64, b: i64) -> i64 {
+    let q = a / b
+    if a % b != 0 && (a < 0) != (b < 0) { q - 1 } else { q }
+}
+
+/// What is left of that division, which is never below zero.
+pub fn rest(a: i64, b: i64) -> i64 { a - down(a, b) * b }
+
+/// The number of a day.
+pub fn number(year: i64, month: i64, day: i64) -> i64 {
+    // Years begin in March here, so that February with its odd length comes last.
+    let y = if month <= 2 { year - 1 } else { year }
+    let era = down(y, 400)
+    let of_era = y - era * 400
+    let of_year = (153 * (if month > 2 { month - 3 } else { month + 9 }) + 2) / 5 + day - 1
+    era * 146_097 + of_era * 365 + of_era / 4 - of_era / 100 + of_year - 719_468
+}
+
+pub fn date(number: i64) -> Date {
+    let z = number + 719_468
+    let era = down(z, 146_097)
+    let of_era = z - era * 146_097
+    let year = (of_era - of_era / 1460 + of_era / 36_524 - of_era / 146_096) / 365
+    let of_year = of_era - (365 * year + year / 4 - year / 100)
+    let m = (5 * of_year + 2) / 153
+    let month = if m < 10 { m + 3 } else { m - 9 }
+    Date { year: year + era * 400 + (if month <= 2 { 1 } else { 0 }), month, day: of_year - (153 * m + 2) / 5 + 1 }
+}
+
+/// 0 for a Monday, and 6 for a Sunday.
+pub fn weekday(number: i64) -> i64 { rest(number + 3, 7) }
+
+pub fn is_leap(year: i64) -> bool { rest(year, 4) == 0 && (rest(year, 100) != 0 || rest(year, 400) == 0) }
+
+/// How many days a month has.
+pub fn length(year: i64, month: i64) -> i64 {
+    if month == 2 { return if is_leap(year) { 29 } else { 28 } }
+    if month == 4 || month == 6 || month == 9 || month == 11 { 30 } else { 31 }
+}
+
+/// The month so many months later.
+pub fn later(year: i64, month: i64, by: i64) -> (i64, i64) {
+    let m = year * 12 + month - 1 + by
+    (down(m, 12), rest(m, 12) + 1)
+}
+
+/// So many digits from `from` on, or nothing if there is something else.
+pub fn digits(s: str, from: u64, count: u64) -> Option<i64> {
+    if from + count > s.len() { return .None }
+    let n: i64 = 0
+    for i in from..from + count {
+        let b = s.byte(i)
+        if !std.text.is_ascii_digit(b) { return .None }
+        n = n * 10 + (b - '0').to_i64()
+    }
+    .Some(n)
+}
+
+/// The number of the day written as `2026-12-29` or `20261229`, if there is such a day.
+pub fn parse(text: str) -> Option<i64> {
+    let dash = text.len() == 10
+    if text.len() != 8 && !dash { return .None }
+    if dash && (text.byte(4) != '-' || text.byte(7) != '-') { return .None }
+    let y = digits(text, 0, 4)?
+    let m = digits(text, if dash { 5 } else { 4 }, 2)?
+    let d = digits(text, if dash { 8 } else { 6 }, 2)?
+    if y < 1 || m < 1 || m > 12 || d < 1 || d > length(y, m) { return .None }
+    .Some(number(y, m, d))
+}
+
+/// A number with zeros in front.
+pub fn wide(n: i64, width: u64) -> str {
+    let out = ""
+    out.push_pad_start("${std.num.max(n, 0)}", width, std.text.Char('0'))
+    out
+}
+
+/// `2026-12-29`
+pub fn text(number: i64) -> str {
+    let d = date(number)
+    "${wide(d.year, 4)}-${wide(d.month, 2)}-${wide(d.day, 2)}"
+}
+
+/// `09:05`, of the seconds of a day.
+pub fn clock(second: i64) -> str { "${wide(second / 3600, 2)}:${wide(second / 60 % 60, 2)}" }
+
+/// The seconds of `9:05` or `09:05:30`.
+pub fn parse_clock(text: str) -> Option<i64> {
+    let parts = text.trim().split(":")
+    if parts.len() < 2 || parts.len() > 3 { return .None }
+    let out: i64 = 0
+    for i in 0..3 {
+        let n: i64 = 0
+        if i < parts.len() {
+            if parts[i].is_empty() || parts[i].len() > 2 { return .None }
+            n = digits(parts[i], 0, parts[i].len())?
+        }
+        if n > (if i == 0 { 23 } else { 59 }) { return .None }
+        out = out * 60 + n
+    }
+    .Some(out)
+}

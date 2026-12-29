@@ -1,0 +1,51 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 anartz
+namespace venacava.contact_pages
+
+priv fn born(day: str, month: str, year: str) -> str {
+    birthday_of(Typed { card: venacava.cards.Card.empty(), day: day.clone(), month: month.clone(), year: year.clone() }) ?? "wrong"
+}
+
+test "birthdays with and without a year" {
+    assert born("", "", "") == "" && born("4", "3", "1990") == "1990-03-04" && born("29", "2", "") == "--02-29"
+    assert born("29", "2", "2023") == "wrong" && born("31", "4", "") == "wrong" && born("4", "", "1990") == "wrong" && born("x", "1", "") == "wrong"
+    let card = venacava.cards.Card.empty()
+    card.birthday = "--04-12"
+    let t = typed(card)
+    assert t.day == "12" && t.month == "4" && t.year == "" && birthday_of(t) == .Some("--04-12")
+    card.birthday = "1985-04-12"
+    assert birthday_of(typed(card)) == .Some("1985-04-12")
+}
+
+test "a search takes phone numbers however they are written" {
+    assert words_of("(415) 555-01") == ["41555501"] && words_of("Ém Bak") == ["em", "bak"] && words_of("").is_empty() && words_of("room 5") == ["room", "5"]
+}
+
+test "only websites become links" {
+    assert web("https://example.com") == .Some("https://example.com") && web("example.com/a") == .Some("https://example.com/a")
+    assert web("javascript:alert(1)") is .None && web("data:text/html,x") is .None && web("just words") is .None && web("word") is .None
+}
+
+test "letters and initials" {
+    assert letter_of(venacava.sorting.plain("Émile")) == "E" && letter_of("4 friends") == "#" && letter_of("") == "#" && letter_of(venacava.sorting.plain("Жанна")) == "Ж"
+    assert initials("Emma Baker") == "EB" && initials("emma") == "E" && initials("Dr. Ana (home) Ruiz") == "DR" && initials("") == "?" && initials("— —") == "?"
+}
+
+test "the fields of a form come out in rows" {
+    let f = venacava.form.Fields.parse("phone_kind=cell&phone=+1&phone_was=&phone_kind=work&phone=&phone_was=5&phone_kind=odd&phone=7&phone_was=6&street=A%0D%0AB&place_kind=home&city=London&street=&place_kind=work&city=Paris")
+    let rows = rows_in(f, "phone")
+    assert rows.len() == 2 && rows[0].kind == "cell" && rows[1].kind == "other" && rows[1].value == "7" && rows[1].was == "6"
+    let t = typed_in(f)
+    assert t.card.places.len() == 2 && t.card.places[0].street == "A\nB" && t.card.places[1].city == "Paris" && t.card.places[1].kind == "work"
+}
+
+priv fn plain_view() -> venacava.pages.View {
+    venacava.pages.View { lang: .En, name: "emma", admin: true, seal: "x", zone: venacava.zone.Zone.utc(), now: std.time.Timestamp { ns: 0 } }
+}
+
+test "all kinds are there to choose from" {
+    let v = plain_view()
+    let text = pair(v, "phone", "tel", "Phone", venacava.people.KINDS, venacava.cards.Row { kind: "work", value: "", was: "" }).into_str()
+    for x in venacava.people.KINDS { assert text.contains("value=\"$x\"") }
+    assert text.contains("selected") && text.contains("Mobile")
+}
