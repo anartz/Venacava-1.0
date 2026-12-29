@@ -18,11 +18,13 @@ test "the authority stays the same, so that devices need it only once" {
         assert id.names == ["cloud.local"]
         id.wipe()
         // Early versions left the key readable for others. That is put right, and the key stays.
+        // On Windows that is up to the folder it is in.
         let kept = std.sys.Fs.read_text("$place/authority.key")?
         std.sys.Fs.write_atomic("$place/authority.key", kept)?
-        assert std.sys.Fs.stat("$place/authority.key")?.mode & 0o077 != 0
+        let modes = !(std.os.target() is .Windows)
+        assert !modes || std.sys.Fs.stat("$place/authority.key")?.mode & 0o077 != 0
         assert Authority.open(place, "Test")?.key == first.key
-        assert std.sys.Fs.stat("$place/authority.key")?.mode & 0o777 == 0o600
+        assert !modes || std.sys.Fs.stat("$place/authority.key")?.mode & 0o777 == 0o600
         assert std.sys.Fs.read_text("$place/authority.key")? == kept
         std.sys.Fs.write_atomic("$place/authority.key", "00")?
         assert (try Authority.open(place, "Test")) is .Err(.Damaged { .. })

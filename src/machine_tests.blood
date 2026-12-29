@@ -1,0 +1,40 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 anartz
+namespace venacava.machine
+
+test "the number of whoever runs this" {
+    let raw: Vec<u8> = [1, 5, 0, 0, 0, 0, 0, 5, 21, 0, 0, 0, 1, 2, 0, 0, 255, 255, 255, 255, 3, 0, 0, 0, 0xE9, 3, 0, 0, 9, 9]
+    assert number_text(raw) == .Some("S-1-5-21-513-4294967295-3-1001")
+    assert number_text(raw[..27]).is_none()
+    assert number_text([]).is_none()
+}
+
+test "the address of the right card" {
+    let table: Vec<u8> = Vec.filled(4 + 3 * 24, 0)
+    table[0] = 3
+    let rows: Vec<(u8, u8)> = [(10, 7), (192, 12), (172, 13)]
+    for i in 0..3 {
+        table[4 + i * 24] = rows[i].0
+        table[7 + i * 24] = 5
+        table[8 + i * 24] = rows[i].1
+    }
+    assert address_of(table, 12) == .Some("192.0.0.5")
+    assert address_of(table, 99).is_none()
+    // One row less than it says.
+    assert address_of(table[..52], 13).is_none()
+}
+
+test "the name of the time zone" {
+    let all: Vec<u8> = Vec.filled(432, 0)
+    assert zone_in(all) == ""
+    let name = "Romance Standard Time"
+    for i in 0..name.len() { all[172 + i * 2] = name.byte(i) }
+    assert zone_in(all) == name
+    all[173] = 1
+    assert zone_in(all) == ""
+    all[173] = 0
+    // Somebody turned the changes between summer and winter time off.
+    all[428] = 1
+    assert zone_in(all) == ""
+    assert zone_in(all[..400]) == ""
+}

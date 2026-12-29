@@ -72,7 +72,7 @@ priv fn of_files(t: venacava.files.Trouble) -> No {
 /// Whoever makes a request, and what it is about.
 priv struct Call { user: str, home: venacava.files.Home, place: venacava.paths.Place }
 
-pub fn serve(a: venacava.app.App, mut c: venacava.wire.Conn, r: venacava.wire.Request) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.os.Libc } fails { venacava.wire.Hangup } {
+pub fn serve(a: venacava.app.App, mut c: venacava.wire.Conn, r: venacava.wire.Request) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, venacava.machine.Machine } fails { venacava.wire.Hangup } {
     if r.method == "OPTIONS" {
         let h = venacava.wire.Headers.new()
         h.set("DAV", "1, 2")
@@ -119,7 +119,7 @@ priv fn place_at(path: str) -> venacava.paths.Place fails { No } {
     venacava.paths.Place.from_url(path["/dav/".len()..]) ?? fail No { status: 400 }
 }
 
-priv fn handle(a: venacava.app.App, mut c: venacava.wire.Conn, r: venacava.wire.Request) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.os.Libc } fails { venacava.wire.Hangup, No } {
+priv fn handle(a: venacava.app.App, mut c: venacava.wire.Conn, r: venacava.wire.Request) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, venacava.machine.Machine } fails { venacava.wire.Hangup, No } {
     let user = enter(a, r)?
     if r.path.starts_with("/sync/") { return venacava.sync_tree.answer(a, mut c, r, user)? }
     let call = Call { home: a.store.home(user), user, place: place_at(r.path)? }
@@ -142,6 +142,7 @@ priv fn handle(a: venacava.app.App, mut c: venacava.wire.Conn, r: venacava.wire.
         "MKCOL" => {
             if (c.body_size() ?? 1) > 0 { fail No { status: 415 } }
             may_change(a, call, r, call.place, false)?
+            if call.home.is_spelt_otherwise(call.place) { fail No { status: 400 } }
             if exists(call.home, call.place) { fail No { status: 405 } }
             has_parent(call.home, call.place)?
             call.home.make_folder(call.place) catch { x => fail of_files(x) }
@@ -186,14 +187,14 @@ priv fn throw_away(home: venacava.files.Home, place: venacava.paths.Place) needs
 }
 
 /// Receives a file.
-priv fn put(a: venacava.app.App, mut c: venacava.wire.Conn, r: venacava.wire.Request, call: Call) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.os.Libc } fails { venacava.wire.Hangup, No } {
+priv fn put(a: venacava.app.App, mut c: venacava.wire.Conn, r: venacava.wire.Request, call: Call) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, venacava.machine.Machine } fails { venacava.wire.Hangup, No } {
     // A part of a file would take the place of the whole.
     if r.header("Content-Range").is_some() { fail No { status: 400 } }
     has_parent(call.home, call.place)?
     let old = (try call.home.stat(call.place)).ok()
     if old is .Some(e) && e.folder { fail No { status: 405 } }
     may_change(a, call, r, call.place, false)?
-    if !fits(r, old) { fail No { status: 412 } }
+    if !fits(r, old) { fail No { status: unfit(call, r) } }
     let file = call.home.receive() catch { x => fail of_files(x) }
     let filled = try fill(mut c, mut file)
     if filled is .Err(e) {
@@ -211,7 +212,7 @@ priv fn put(a: venacava.app.App, mut c: venacava.wire.Conn, r: venacava.wire.Req
         there
     } else {
         let done = call.home.replace_if(move file, call.place, modified, a.locks.turn) { now => fits(r, now) } catch { x => fail of_files(x) }
-        let (there, e) = done ?? fail No { status: 412 }
+        let (there, e) = done ?? fail No { status: unfit(call, r) }
         now = .Some(e.clone())
         there
     }
@@ -236,6 +237,11 @@ priv fn fits(r: venacava.wire.Request, now: Option<venacava.files.Entry>) -> boo
     let wanted = r.header("If-Match") ?? return true
     let e = now ?? return false
     wanted == "*" || wanted.contains(e.etag())
+}
+
+/// Why something doesn't fit. If only the letters are in the way, trying again is no use.
+priv fn unfit(call: Call, r: venacava.wire.Request) -> u16 needs { std.sys.Fs } {
+    if r.header_or("If-None-Match", "") == "*" && call.home.is_spelt_otherwise(call.place) { 400 } else { 412 }
 }
 
 /// Reads seconds since 1970, with up to nine digits behind the point.
@@ -266,13 +272,16 @@ priv fn transfer(a: venacava.app.App, mut c: venacava.wire.Conn, r: venacava.wir
     let from = call.place
     let to = destination(r)?
     let e = call.home.stat(from) catch { x => fail of_files(x) }
-    if from == to || from.is_top() || (e.folder && to.is_within(from)) { fail No { status: 403 } }
-    // Neither can a folder take the place of one that it is in.
-    if from.is_within(to) { fail No { status: 403 } }
+    // Only the letters of a name may be about to change, from `A` to `a`. On some disks that is the
+    // same file, and it must not make room for itself.
+    let respelt = !copy && from != to && call.home.is_same(from, to)
+    if from == to || from.is_top() { fail No { status: 403 } }
+    // Neither can a folder go into itself, nor take the place of one that it is in.
+    if !respelt && ((e.folder && call.home.is_inside(to, from)) || call.home.is_inside(from, to)) { fail No { status: 403 } }
     has_parent(call.home, to)?
     if !copy { may_change(a, call, r, from, true)? }
     may_change(a, call, r, to, true)?
-    let there = exists(call.home, to)
+    let there = !respelt && exists(call.home, to)
     if there {
         if r.header_or("Overwrite", "T") == "F" { fail No { status: 412 } }
         throw_away(call.home, to)?
@@ -655,7 +664,7 @@ priv fn lasting(r: venacava.wire.Request) -> u64 {
     LONGEST_LOCK
 }
 
-priv fn lock(a: venacava.app.App, mut c: venacava.wire.Conn, r: venacava.wire.Request, call: Call) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.os.Libc } fails { venacava.wire.Hangup, No } {
+priv fn lock(a: venacava.app.App, mut c: venacava.wire.Conn, r: venacava.wire.Request, call: Call) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, venacava.machine.Machine } fails { venacava.wire.Hangup, No } {
     if call.place.is_top() { fail No { status: 403 } }
     let data = body(mut c, MOST_XML)?
     let until = std.sys.Clock.now() + lasting(r) * SECOND

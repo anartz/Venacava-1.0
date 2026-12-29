@@ -221,35 +221,9 @@ priv fn let_go(from: str, to: str) needs { std.sys.Fs } fails { std.sys.IoError 
     }
 }
 
-/// Whether a program has a file open to write to it.
-@derive(Copy, Eq, Show)
-pub enum Writers { Nobody, Somebody, Unknown }
-
-/// The numbers that Linux has for what `writers` asks for.
-priv const F_SETSIG: i32 = 10
-priv const F_SETLEASE: i32 = 1024
-priv const F_RDLCK: i32 = 0
-priv const F_UNLCK: i32 = 2
-priv const SIGURG: i32 = 23
-
-/// Asks Linux for a lease on the file. There is none as long as somebody can write to it, even if
-/// that program closed it and only has it in its memory. Disks in the network often don't know.
-pub fn writers(path: str) -> Writers needs { std.sys.Fs, std.os.Libc } {
-    if !(std.os.target() is .Linux) { return .Unknown }
-    let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow) ?? return .Unknown
-    defer std.sys.Fs.close_quiet(move fd)
-    let raw = fd.borrow().raw_fd()
-    // Whoever opens it at this very moment causes a signal. This one is ignored, the usual one
-    // would end the program.
-    let _ = std.os.Libc.fcntl(raw, F_SETSIG, SIGURG) ?? return .Unknown
-    let _ = std.os.Libc.fcntl(raw, F_SETLEASE, F_RDLCK) catch { e => return if e.code == std.os.EAGAIN { .Somebody } else { .Unknown } }
-    let _ = std.os.Libc.fcntl(raw, F_SETLEASE, F_UNLCK) ?? 0
-    .Nobody
-}
-
 /// Whether somebody can still write to a file, or to one in a folder.
-pub fn is_in_use(path: str, folder: bool) -> bool needs { std.sys.Fs, std.os.Libc } {
-    if !folder { return writers(path) is .Somebody }
+pub fn is_in_use(path: str, folder: bool) -> bool needs { std.sys.Fs, venacava.machine.Machine } {
+    if !folder { return venacava.machine.Machine.writers(path) is .Somebody }
     for item in (std.sys.Fs.list(path) ?? return false) {
         if item.kind is .Dir | .File && is_in_use("$path/${item.name}", item.kind is .Dir) { return true }
     }
@@ -337,10 +311,10 @@ pub fn Home.rename(h: Home, from: venacava.paths.Place, to: venacava.paths.Place
     if from.is_top() || to.is_top() { fail Trouble.NotAllowed }
     if from == to { return }
     let entry = h.stat(from)?
-    if entry.folder && to.is_within(from) { fail Trouble.IntoItself }
+    let same = h.is_same(from, to)
+    if entry.folder && !same && h.is_inside(to, from) { fail Trouble.IntoItself }
     if std.sys.Fs.exists(h.disk(to)) ?? false {
-        // On disks that don't tell `a` from `A`, that is the file itself.
-        if std.text.eq_fold(from.text(), to.text()) && is_same_file(h.disk(from), h.disk(to)) {
+        if same {
             std.sys.Fs.rename(h.disk(from), h.disk(to)) catch { e => fail why(e) }
             return
         }
@@ -349,12 +323,37 @@ pub fn Home.rename(h: Home, from: venacava.paths.Place, to: venacava.paths.Place
     h.bring(h.disk(from), h.disk(to), entry.folder)?
 }
 
-priv fn is_same_file(a: str, b: str) -> bool needs { std.sys.Fs } {
+/// Whether two places are one and the same thing, although they are written differently. That is so
+/// on disks that don't tell `a` from `A`, and Windows also has short names such as `PROGRA~1`.
+pub fn Home.is_same(h: Home, a: venacava.paths.Place, b: venacava.paths.Place) -> bool needs { std.sys.Fs } {
+    if a == b { return true }
     try {
-        let x = std.sys.Fs.stat(a)?
-        let y = std.sys.Fs.stat(b)?
-        x.inode == y.inode && x.dev == y.dev && x.inode != 0
+        let x = std.sys.Fs.stat(h.disk(a))?
+        let y = std.sys.Fs.stat(h.disk(b))?
+        // A file can also have two names. Then they are to be told apart, unless it can't be known.
+        x.inode == y.inode && x.dev == y.dev && x.inode != 0 && (x.kind is .Dir || x.nlink < 2 || std.text.eq_fold(a.text(), b.text()))
     } catch { std.sys.IoError { .. } => false }
+}
+
+/// Whether what is at a place is written differently in its folder, such as `Notes.txt` when asked
+/// for `notes.txt`. Some disks only have room for one of the two.
+pub fn Home.is_spelt_otherwise(h: Home, place: venacava.paths.Place) -> bool needs { std.sys.Fs } {
+    if place.is_top() || !(std.sys.Fs.exists(h.disk(place)) ?? false) { return false }
+    let name = place.name()
+    for item in (std.sys.Fs.list(h.disk(place.parent())) ?? return false) { if item.name == name { return false } }
+    // It may just have gone.
+    std.sys.Fs.exists(h.disk(place)) ?? false
+}
+
+/// Whether a place is `folder` or somewhere in it, however they are written.
+pub fn Home.is_inside(h: Home, place: venacava.paths.Place, folder: venacava.paths.Place) -> bool needs { std.sys.Fs } {
+    if place.is_within(folder) { return true }
+    let at = place.clone()
+    while !at.is_top() {
+        if h.is_same(at, folder) { return true }
+        at = at.parent()
+    }
+    false
 }
 
 /// Moves something into `folder`. The answer is where it is now.
@@ -363,8 +362,8 @@ pub fn Home.move_into(h: Home, from: venacava.paths.Place, folder: venacava.path
     if from.is_top() { fail Trouble.NotAllowed }
     let entry = h.stat(from)?
     if !h.stat(folder)?.folder { fail Trouble.Missing }
-    if entry.folder && folder.is_within(from) { fail Trouble.IntoItself }
-    if from.parent() == folder { return from.clone() }
+    if entry.folder && h.is_inside(folder, from) { fail Trouble.IntoItself }
+    if h.is_same(from.parent(), folder) { return from.clone() }
     h.settle(h.disk(from), folder, entry.name, entry.folder)?
 }
 
@@ -373,7 +372,7 @@ pub fn Home.copy_into(h: Home, from: venacava.paths.Place, folder: venacava.path
     needs { std.sys.Fs, std.sys.Random } fails { Trouble } {
     if from.is_top() { fail Trouble.NotAllowed }
     let entry = h.stat(from)?
-    if entry.folder && folder.is_within(from) { fail Trouble.IntoItself }
+    if entry.folder && h.is_inside(folder, from) { fail Trouble.IntoItself }
     // It is complete before it shows up.
     let tmp = "${h.tmp()}/${token(16)?}"
     errdefer { std.sys.Fs.remove_tree(tmp) ?? () }
@@ -441,9 +440,9 @@ pub fn Home.keep(h: Home, move f: Incoming, folder: venacava.paths.Place, name: 
 
 /// Gives a complete file the place of an older one. Whether there was one is the answer.
 pub fn Home.replace(h: Home, move f: Incoming, place: venacava.paths.Place, modified: Option<std.time.Timestamp>) -> bool
-    needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.os.Libc } fails { Trouble } {
+    needs { std.sys.Fs, std.sys.Random, std.sys.Clock, venacava.machine.Machine } fails { Trouble } {
     let path = Incoming.seal(move f)?
-    h.replace_with(path, place, modified)?
+    h.replace_with(path, place, modified, venacava.machine.Machine.hold(h.disk(place)))?
 }
 
 /// `replace`, if `fits` says yes to what is there at the last moment: somebody else may have
@@ -451,21 +450,28 @@ pub fn Home.replace(h: Home, move f: Incoming, place: venacava.paths.Place, modi
 /// the new one looked like when it got its place, or nothing if it didn't fit. What is there a
 /// moment later may already be somebody else's. `turn` lets only one file at a time through.
 pub fn Home.replace_if(h: Home, move f: Incoming, place: venacava.paths.Place, modified: Option<std.time.Timestamp>, turn: Mutex<()>, fits: Option<Entry> -> bool) -> Option<(bool, Entry)>
-    needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.os.Libc } fails { Trouble } {
+    needs { std.sys.Fs, std.sys.Random, std.sys.Clock, venacava.machine.Machine } fails { Trouble } {
     let path = Incoming.seal(move f)?
     errdefer { std.sys.Fs.remove(path) ?? () }
     if modified is .Some(t) { std.sys.Fs.set_times(path, .Omit, .At(t)) ?? () }
     let s = std.sys.Fs.stat(path) catch { e => fail why(e) }
     let to = h.disk(place)
     let done = turn.with { _ =>
+        // Where the system can do that, it keeps others from changing the old file from here on.
+        let held = venacava.machine.Machine.hold(to)
         let old = (try h.stat(place)).ok()
-        if !fits(old) { return Option<bool>.None }
+        if !fits(old) {
+            held.release()
+            return Option<bool>.None
+        }
         let e = old ?? {
+            held.release()
             put(path, to, false) catch { e => if e.kind is .Exists { return Option<bool>.None } else { fail why(e) } }
             return Option<bool>.Some(false)
         }
         // Both change places at once. That way it shows if another program was faster still.
-        if (try std.sys.Fs.exchange(path, to)) is .Err(_) { return Option<bool>.Some(h.replace_with(path, place, .None)?) }
+        if (try std.sys.Fs.exchange(path, to)) is .Err(_) { return Option<bool>.Some(h.replace_with(path, place, .None, held)?) }
+        held.release()
         let was = (try std.sys.Fs.stat(path)).ok()
         let right = if was is .Some(w) { w.inode == e.id && w.len == e.size && w.modified.ns == e.modified.ns } else { false }
         if !right {
@@ -486,18 +492,21 @@ pub fn Home.replace_if(h: Home, move f: Incoming, place: venacava.paths.Place, m
 /// Lets go of the version of a file that was replaced, which is at `path` now. Another program on
 /// this computer may still have it open, and what that writes must not vanish with it. So it goes
 /// to the trash then, where it can go on.
-priv fn Home.retire(h: Home, path: str, place: venacava.paths.Place, was: std.sys.Stat) needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.os.Libc } {
-    let free = !(writers(path) is .Somebody)
+priv fn Home.retire(h: Home, path: str, place: venacava.paths.Place, was: std.sys.Stat) needs { std.sys.Fs, std.sys.Random, std.sys.Clock, venacava.machine.Machine } {
+    let free = !(venacava.machine.Machine.writers(path) is .Somebody)
     let now = std.sys.Fs.stat(path) ?? return
     if free && now.len == was.len && now.modified.ns == was.modified.ns { return std.sys.Fs.remove(path) ?? () }
     // If not even that can be done, it stays where it is until `tidy` comes.
     let _ = h.throw(path, false, "from", place.text()) ?? ""
 }
 
-/// Moves the complete file at `path` to `place`. If that can't be done, it is gone.
-priv fn Home.replace_with(h: Home, path: str, place: venacava.paths.Place, modified: Option<std.time.Timestamp>) -> bool
-    needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.os.Libc } fails { Trouble } {
+/// Moves the complete file at `path` to `place`. If that can't be done, it is gone. `held` is what
+/// came of holding the file that is at `place`, and ends here.
+priv fn Home.replace_with(h: Home, path: str, place: venacava.paths.Place, modified: Option<std.time.Timestamp>, held: venacava.machine.Held) -> bool
+    needs { std.sys.Fs, std.sys.Random, std.sys.Clock, venacava.machine.Machine } fails { Trouble } {
     errdefer { std.sys.Fs.remove(path) ?? () }
+    let hold = held
+    defer hold.release()
     if place.is_top() { fail Trouble.NotAllowed }
     if modified is .Some(t) { std.sys.Fs.set_times(path, .Omit, .At(t)) ?? () }
     let to = h.disk(place)
@@ -513,9 +522,21 @@ priv fn Home.replace_with(h: Home, path: str, place: venacava.paths.Place, modif
         h.retire(path, place, was)
         return true
     }
-    // Not every disk can do that.
-    if old.is_some() && writers(to) is .Somebody { let _ = h.throw(to, false, "from", place.text()) ?? "" }
+    // Not every disk can do that, nor can Windows. There nobody can write to the old file until the
+    // new one has its place.
+    let busy = match hold {
+        .Got { .. } => false
+        .Taken => old.is_some()
+        .Unknown => old.is_some() && venacava.machine.Machine.writers(to) is .Somebody
+    }
+    if busy { let _ = h.throw(to, false, "from", place.text()) ?? "" }
     let renamed = try std.sys.Fs.rename(path, to)
+    if hold is .Got { .. } && renamed is .Err(e) && !is_other_disk(e) {
+        // Some disks don't replace what is open, not even if only this program has it open.
+        hold.release()
+        hold = .Unknown
+        renamed = try std.sys.Fs.rename(path, to)
+    }
     if renamed is .Err(e) {
         if !is_other_disk(e) { fail why(e) }
         let _ = std.sys.Fs.copy_file(path, to) catch { e => fail why(e) }

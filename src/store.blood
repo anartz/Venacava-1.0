@@ -233,7 +233,7 @@ pub fn is_user_name(name: str) -> bool {
         let b = name.byte(i)
         if !(std.text.is_ascii_lower(b) || std.text.is_ascii_digit(b) || b == '-' || b == '_' || b == '.') { return false }
     }
-    true
+    venacava.paths.is_name(name)
 }
 
 pub fn Store.is_new(s: Store) -> bool { s.live.with { mut live => live.saved.users.is_empty() } }

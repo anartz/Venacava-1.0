@@ -18,7 +18,7 @@ priv fn event(uid: str, title: str, more: str) -> str {
 priv struct Browser { cookie: str, seal: str }
 
 /// Makes the first account, signs it in and opens the calendar and the contacts, which makes the first ones.
-priv fn first(a: venacava.app.App, door: std.os.Fd) -> Browser needs { std.sys.Host, std.os.Libc } fails { std.sys.IoError } {
+priv fn first(a: venacava.app.App, door: std.os.Fd) -> Browser needs { std.sys.Host, venacava.machine.Own } fails { std.sys.IoError } {
     let made = ask(a, door, post("/setup", "", "code=the-code&name=ana&password=long+enough"))?
     let cookie = "Cookie: ${behind(made.head, "Set-Cookie: ", ";")}\r\n"
     assert ask(a, door, get("/contacts", cookie))?.status == "200"
@@ -29,7 +29,7 @@ priv fn first(a: venacava.app.App, door: std.os.Fd) -> Browser needs { std.sys.H
 priv fn Browser.send(b: Browser, path: str, body: str) -> str { post(path, b.cookie, "seal=${b.seal}&$body") }
 
 test "an event goes from a page to a device and back" {
-    provide { std.sys.Host, std.os.Libc } {
+    provide { std.sys.Host, venacava.machine.Own } {
         let dir = std.r#test.TempDir.with_prefix("venacava")?
         defer std.r#test.TempDir.close_quiet(move dir)
         std.sys.Fs.make_dir_all("${dir.path()}/users")?
@@ -88,7 +88,7 @@ test "an event goes from a page to a device and back" {
 }
 
 test "nobody gets at the calendars of others, and nothing odd gets in" {
-    provide { std.sys.Host, std.os.Libc } {
+    provide { std.sys.Host, venacava.machine.Own } {
         let dir = std.r#test.TempDir.with_prefix("venacava")?
         defer std.r#test.TempDir.close_quiet(move dir)
         std.sys.Fs.make_dir_all("${dir.path()}/users")?
@@ -151,7 +151,7 @@ test "nobody gets at the calendars of others, and nothing odd gets in" {
 }
 
 test "a contact goes from a device to the pages and back" {
-    provide { std.sys.Host, std.os.Libc } {
+    provide { std.sys.Host, venacava.machine.Own } {
         let dir = std.r#test.TempDir.with_prefix("venacava")?
         defer std.r#test.TempDir.close_quiet(move dir)
         std.sys.Fs.make_dir_all("${dir.path()}/users")?

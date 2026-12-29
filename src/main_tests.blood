@@ -14,7 +14,7 @@ priv fn behind(text: str, name: str, end: str) -> str {
 
 /// Sends one request on a connection of its own, has it answered, and reads the answer. What is
 /// sent here is short enough to wait in the sockets, so all of it happens one after the other.
-priv fn ask(a: venacava.app.App, door: std.os.Fd, request: str) -> Reply needs { std.sys.Host, std.os.Libc } fails { std.sys.IoError } {
+priv fn ask(a: venacava.app.App, door: std.os.Fd, request: str) -> Reply needs { std.sys.Host, venacava.machine.Own } fails { std.sys.IoError } {
     let client = std.sys.Net.connect(std.sys.SocketAddr.localhost(std.sys.Net.local_port(door)?), .None)?
     defer std.sys.Net.close_quiet(move client)
     std.sys.Net.send(client, request)?
@@ -34,7 +34,7 @@ priv fn post(path: str, more: str, body: str) -> str {
 }
 
 test "from the first account to files on a page and on a disk" {
-    provide { std.sys.Host, std.os.Libc } {
+    provide { std.sys.Host, venacava.machine.Own } {
         let dir = std.r#test.TempDir.with_prefix("venacava")?
         defer std.r#test.TempDir.close_quiet(move dir)
         std.sys.Fs.make_dir_all("${dir.path()}/users")?
@@ -78,7 +78,7 @@ test "from the first account to files on a page and on a disk" {
 }
 
 test "what is no request is turned away" {
-    provide { std.sys.Host, std.os.Libc } {
+    provide { std.sys.Host, venacava.machine.Own } {
         let dir = std.r#test.TempDir.with_prefix("venacava")?
         defer std.r#test.TempDir.close_quiet(move dir)
         std.sys.Fs.make_dir_all("${dir.path()}/users")?

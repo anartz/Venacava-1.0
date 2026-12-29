@@ -241,7 +241,7 @@ pub fn Door.keep(d: Door) needs {
     if move carrier is .Some(c) { carrier_close(d, move c) }
 }
 
-priv fn Door.carry(d: Door, move carrier: Option<Carrier>, until: u64) -> Option<Carrier> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Unix } {
+priv fn Door.carry(d: Door, move carrier: Option<Carrier>, until: u64) -> Option<Carrier> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Unix, std.sys.Random } {
     match move carrier {
         .None => .None
         .Some(c) => {

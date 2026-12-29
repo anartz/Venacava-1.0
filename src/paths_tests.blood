@@ -23,8 +23,8 @@ test "slashes at the ends do no harm" {
 }
 
 test "addresses and places translate both ways" {
-    let p = at("Fotos de Ana/día 1 #2?.jpg")
-    assert p.url() == "Fotos%20de%20Ana/d%C3%ADa%201%20%232%3F.jpg"
+    let p = at("Fotos de Ana/día 1 #2%.jpg")
+    assert p.url() == "Fotos%20de%20Ana/d%C3%ADa%201%20%232%25.jpg"
     assert (Place.from_url("/${p.url()}") ?? Place.top()) == p
     assert (Place.from_url("/a+b") ?? Place.top()).text() == "a+b"
 }
@@ -59,11 +59,30 @@ test "uploaded names are made safe" {
     assert from_upload("photo.jpg").text() == "photo.jpg"
     assert from_upload("../../etc/passwd").text() == "etc/passwd"
     assert from_upload("trip/day 1/a.jpg").text() == "trip/day 1/a.jpg"
-    assert from_upload("C:\\x\\a.txt").text() == "C:_x_a.txt"
+    assert tidy_name_on("C:\\x\\a.txt", false) == "C:_x_a.txt"
     assert from_upload("").text() == "file"
     assert from_upload("..").text() == "file"
     assert is_name(tidy_name("é".repeat(400)))
     assert is_name(tidy_name("${"é".repeat(400)}.jpeg"))
+}
+
+test "windows has more rules for names" {
+    for name in ["a:b", "a.txt::$$DATA", "con", "CON", "Aux.txt", "nul .x", "com1", "LPT9.log", "COM¹", "conin$$", "end.", "end ", "a?", "a*", "a|b", "<a", "a>", "\"a\""] {
+        assert !is_name_on(name, true)
+        assert is_name_on(name, false)
+        assert is_name_on(tidy_name_on(name, true), true)
+        // Events can have such names all the same.
+        assert is_name_on(file_on(name, true), true) && name_on(file_on(name, true), true) == .Some(name.clone())
+    }
+    for name in ["a.txt", ".env", "console", "com10", "com", "lpt", "auxiliary.txt", "año 日本.txt", "a (2).txt", "100%"] {
+        assert is_name_on(name, true)
+        assert tidy_name_on(name, true) == name
+    }
+    assert tidy_name_on("C:\\x\\a?.txt", true) == "C__x_a_.txt"
+    assert tidy_name_on("con", true) == "_con" && tidy_name_on("...", true) == "file"
+    assert file_on("u1:x.ics", true) == "u1%3Ax.ics" && file_on("a%3A", true) == "a%253A" && file_on("u1:x.ics", false) == "u1:x.ics"
+    // Two files can't have the same thing in them.
+    assert name_on("%61", true).is_none() && name_on("a%zz", true).is_none() && name_on("%61", false) == .Some("%61")
 }
 
 test "endings in lower case" {

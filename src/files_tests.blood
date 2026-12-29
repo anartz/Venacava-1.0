@@ -19,7 +19,7 @@ priv fn incoming(h: Home, text: str) -> Incoming needs { std.sys.Fs, std.sys.Ran
     f
 }
 
-priv fn write(h: Home, place: str, text: str) needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.os.Libc } fails { Trouble } {
+priv fn write(h: Home, place: str, text: str) needs { std.sys.Fs, std.sys.Random, std.sys.Clock, venacava.machine.Machine } fails { Trouble } {
     let _ = h.replace(incoming(h, text)?, at(place), .None)?
 }
 
@@ -49,7 +49,7 @@ test "a taken name gets a number and nothing is overwritten" {
 }
 
 test "replacing keeps the name and tells whether there was one" {
-    provide { std.sys.Host, std.os.Libc } {
+    provide { std.sys.Host, venacava.machine.Own } {
         let dir = std.r#test.TempDir.with_prefix("venacava")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let h = home_in(dir)?
@@ -62,7 +62,7 @@ test "replacing keeps the name and tells whether there was one" {
 }
 
 test "what a program writes into a replaced file goes to the trash" {
-    provide { std.sys.Host, std.os.Libc } {
+    provide { std.sys.Host, venacava.machine.Own } {
         let dir = std.r#test.TempDir.with_prefix("venacava")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let h = home_in(dir)?
@@ -72,8 +72,8 @@ test "what a program writes into a replaced file goes to the trash" {
         defer std.sys.Fs.close_quiet(move reader)
         let writer = std.sys.Fs.open(at("open.txt").on_disk(h.files()), .ReadWrite)?
         defer std.sys.Fs.close_quiet(move writer)
-        assert writers(at("read.txt").on_disk(h.files())) == .Nobody
-        assert writers(at("open.txt").on_disk(h.files())) == .Somebody
+        assert venacava.machine.Machine.writers(at("read.txt").on_disk(h.files())) == .Nobody
+        assert venacava.machine.Machine.writers(at("open.txt").on_disk(h.files())) == .Somebody
         assert is_in_use(at("").on_disk(h.files()), true)
         write(h, "read.txt", "two")?
         assert h.discarded()?.is_empty()
@@ -89,7 +89,7 @@ test "what a program writes into a replaced file goes to the trash" {
 }
 
 test "folders move, copy and refuse to go into themselves" {
-    provide { std.sys.Host, std.os.Libc } {
+    provide { std.sys.Host, venacava.machine.Own } {
         let dir = std.r#test.TempDir.with_prefix("venacava")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let h = home_in(dir)?
@@ -112,7 +112,7 @@ test "folders move, copy and refuse to go into themselves" {
 }
 
 test "the trash gives things back, also when their folder or name is gone" {
-    provide { std.sys.Host, std.os.Libc } {
+    provide { std.sys.Host, venacava.machine.Own } {
         let dir = std.r#test.TempDir.with_prefix("venacava")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let h = home_in(dir)?
@@ -137,7 +137,7 @@ test "the trash gives things back, also when their folder or name is gone" {
 }
 
 test "search ignores case and accents and leaves hidden files out" {
-    provide { std.sys.Host, std.os.Libc } {
+    provide { std.sys.Host, venacava.machine.Own } {
         let dir = std.r#test.TempDir.with_prefix("venacava")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let h = home_in(dir)?
@@ -153,8 +153,9 @@ test "search ignores case and accents and leaves hidden files out" {
     }
 }
 
+@target(os: "linux")
 test "links don't lead the walk astray" {
-    provide { std.sys.Host, std.os.Libc } {
+    provide { std.sys.Host, venacava.machine.Own } {
         let dir = std.r#test.TempDir.with_prefix("venacava")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let h = home_in(dir)?
@@ -163,5 +164,51 @@ test "links don't lead the walk astray" {
         write(h, "a/x.txt", "x")?
         assert h.search("x", 10)?.len() == 1
         assert h.usage()?.files == 1
+    }
+}
+
+/// What happens on Windows: files can't change places at once, but nobody can write to one that is held.
+priv layer Holding(count: std.sync.Shared<Mutex<i64>>, taken: bool): venacava.machine.Machine {
+    fn writers(_path: str) -> venacava.machine.Writers { if taken { .Somebody } else { .Nobody } }
+    fn hold(_path: str) -> venacava.machine.Held {
+        if taken { return .Taken }
+        std.sync.Shared.with_mutex<i64, ()>(count, |mut n: i64| -> () { n += 1 })
+        .Got { handle: 7 }
+    }
+    fn release(handle: u64) {
+        if handle == 7 { std.sync.Shared.with_mutex<i64, ()>(count, |mut n: i64| -> () { n -= 1 }) }
+    }
+    fn make_private(_path: str) fails { std.sys.IoError } {}
+    fn main_address() -> Option<str> { .None }
+    fn zone_name() -> str { "" }
+    fn has_own_window() -> bool { false }
+}
+
+priv fn replace_all_ways(h: Home) -> str needs { std.sys.Fs, std.sys.Random, std.sys.Clock, venacava.machine.Machine } fails { Trouble } {
+    write(h, "a.txt", "one")?
+    write(h, "a.txt", "two")?
+    let turn = Mutex.new(())
+    defer Mutex.into_inner(move turn)
+    assert h.replace_if(incoming(h, "three")?, at("a.txt"), .None, turn) { _ => true }? is .Some((true, _))
+    assert h.replace_if(incoming(h, "four")?, at("a.txt"), .None, turn) { _ => false }? is .None
+    h.make_folder(at("b"))?
+    assert (try h.replace(incoming(h, "five")?, at("b"), .None)) is .Err(Trouble.Exists)
+    assert h.replace_if(incoming(h, "six")?, at("new.txt"), .None, turn) { _ => true }? is .Some((false, _))
+    read(h, "a.txt")
+}
+
+test "what is held is let go of again" {
+    for taken in [false, true] {
+        let count = std.sync.Shared.new_mutex<i64>(0)
+        defer std.sync.Shared.release_mutex<i64>(move count)
+        provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Live, Holding(count, taken) } {
+            let h = Home.of("/data", "ana")
+            std.sys.Fs.make_dir_all("/data/users")?
+            h.prepare()?
+            assert replace_all_ways(h)? == "three"
+            // What somebody was writing to when it was replaced is in the trash.
+            assert h.discarded()?.len() == (if taken { 2 } else { 0 })
+        }
+        assert std.sync.Shared.with_mutex<i64, i64>(count, |mut n: i64| -> i64 { n }) == 0
     }
 }

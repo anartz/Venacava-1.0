@@ -140,7 +140,8 @@ priv fn kept_authority(dir: str) -> Option<Authority> needs { std.sys.Fs } fails
 /// be put right, the authority is still good.
 priv fn keep_private(path: str, text: str) needs { std.sys.Fs } {
     let now = std.sys.Fs.stat(path) catch { _ => return }
-    if now.kind != .File || now.mode & 0o077 == 0 { return }
+    // On Windows it's the folder that says who may read it.
+    if now.kind != .File || now.mode & 0o077 == 0 || std.os.target() is .Windows { return }
     let _ = try write_secret(path, text)
 }
 
