@@ -6,7 +6,7 @@ on:
     branches: [windows]
 
 permissions:
-  contents: read
+  contents: write
 
 jobs:
   windows:
@@ -43,3 +43,12 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: ${{ !cancelled() }}
         with: { name: 'venacava-${{ matrix.os }}', path: venacava.exe, retention-days: 5 }
+      # The program that was just tested, so that it can go into a download.
+      - name: Keep the program
+        if: matrix.os == 'windows-2022'
+        run: |
+          mkdir -Force built > $null; copy venacava.exe built\venacava.exe
+          (Get-FileHash built\venacava.exe).Hash
+          git config user.name anartz; git config user.email 44857693+anartz@users.noreply.github.com
+          git add -f built/venacava.exe; git commit -qm "The program for Windows, as it was built and tested"; git push -q
+          if ($LASTEXITCODE) { exit 1 }
