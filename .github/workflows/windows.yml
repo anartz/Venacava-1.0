@@ -37,6 +37,12 @@ jobs:
       - name: Try it out
         if: ${{ !cancelled() }}
         run: python -I -u check\server.py 8471 "$PWD\venacava.exe"
+      - name: Earlier versions and folders in common
+        if: ${{ !cancelled() }}
+        run: python -I -u check\family.py 8472 "$PWD\venacava.exe"
+      - name: Tasks
+        if: ${{ !cancelled() }}
+        run: python -I -u check\tasks.py 8473 "$PWD\venacava.exe"
       - name: Its tests
         if: ${{ !cancelled() }}
         run: blood test
