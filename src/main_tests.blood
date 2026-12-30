@@ -33,6 +33,9 @@ priv fn post(path: str, more: str, body: str) -> str {
     "POST $path HTTP/1.1\r\nHost: cloud\r\nOrigin: http://cloud\r\nConnection: close\r\nContent-Type: application/x-www-form-urlencoded\r\n${more}Content-Length: ${body.len()}\r\n\r\n$body"
 }
 
+/// A request with a body that isn't a form.
+priv fn send(method: str, path: str, more: str, body: str) -> str { "$method $path HTTP/1.1\r\nHost: cloud\r\nConnection: close\r\n${more}Content-Length: ${body.len()}\r\n\r\n$body" }
+
 test "from the first account to files on a page and on a disk" {
     provide { std.sys.Host, venacava.machine.Own, tls.Unaudited } {
         let dir = std.r#test.TempDir.with_prefix("venacava")?
@@ -74,6 +77,78 @@ test "from the first account to files on a page and on a disk" {
             let r = ask(a, door, get(path, "$cookie$basic"))?
             assert r.status.starts_with("4") && !r.body.contains("argon2id")
         }
+    }
+}
+
+test "a folder in common, and what a file was before" {
+    provide { std.sys.Host, venacava.machine.Own, tls.Unaudited } {
+        let dir = std.r#test.TempDir.with_prefix("venacava")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        std.sys.Fs.make_dir_all("${dir.path()}/users")?
+        let a = venacava.app.App.open(dir.path(), "the-code", "", MitralS.Settings { source: .Plain, names: [], dir: "" })?
+        defer venacava.app.App.close(move a)
+        let door = http.listen_on(http.LOOPBACK, 0)?
+        defer std.sys.Net.close_quiet(move door)
+        for who in ["ana", "ben"] { a.store.add_user(who, "long enough", who == "ana", who == "ana")? }
+        let ana = "Authorization: Basic ${std.enc.base64_str("ana:long enough", .Standard)}\r\n"
+        let ben = "Authorization: Basic ${std.enc.base64_str("ben:long enough", .Standard)}\r\n"
+        let cookie = "Cookie: ${behind(ask(a, door, post("/login", "", "name=ana&password=long+enough"))?.head, "Set-Cookie: ", ";")}\r\n"
+        let bens = "Cookie: ${behind(ask(a, door, post("/login", "", "name=ben&password=long+enough"))?.head, "Set-Cookie: ", ";")}\r\n"
+        let seal = behind(ask(a, door, get("/files/", cookie))?.body, "name='seal' value='", "'")
+        let bens_seal = behind(ask(a, door, get("/files/", bens))?.body, "name='seal' value='", "'")
+        a.store.home("ana").make_folder(venacava.paths.Place.top().join("house") ?? fail std.NotFound {})?
+        for text in ["one", "two"] { assert ask(a, door, send("PUT", "/dav/house/plan.txt", ana, text))?.status.starts_with("20") }
+
+        // Only to look at, everything else is refused, and no form is shown for it.
+        assert ask(a, door, get("/about/house", cookie))?.body.contains("Share at home")
+        assert ask(a, door, post("/do/common", cookie, "seal=$seal&at=house&with=ben&edit=0"))?.status == "303"
+        assert ask(a, door, get("/files/", cookie))?.body.contains("Shared with ben")
+        assert ask(a, door, get("/files/", bens))?.body.contains("Shared by ana, only to look at")
+        assert ask(a, door, get("/dav/house/plan.txt", ben))?.body == "two"
+        for r in [send("PUT", "/dav/house/plan.txt", ben, "no"), send("PUT", "/dav/house/x", ben, "no"), send("DELETE", "/dav/house/plan.txt", ben, ""), send("MKCOL", "/dav/house/new", ben, ""), send("MOVE", "/dav/house/plan.txt", "${ben}Destination: http://cloud/dav/plan.txt\r\n", ""), send("LOCK", "/dav/house/plan.txt", ben, "<lockinfo xmlns='DAV:'><lockscope><exclusive/></lockscope><locktype><write/></locktype></lockinfo>"),
+            send("LOCK", "/dav/house/new.txt", ben, "<lockinfo xmlns='DAV:'><lockscope><exclusive/></lockscope><locktype><write/></locktype></lockinfo>")] {
+            assert ask(a, door, r)?.status == "403"
+        }
+        let page = ask(a, door, get("/files/house", bens))?.body
+        assert page.contains("plan.txt") && !page.contains("/do/folder") && !page.contains("value='move'")
+        let file = ask(a, door, get("/files/house/plan.txt", bens))?.body
+        assert file.contains("two") && !file.contains("/edit/") && !file.contains("/do/rename") && !file.contains("/versions/") && !file.contains("/do/share")
+        assert ask(a, door, get("/versions/house/plan.txt", bens))?.body.contains("No earlier versions")
+        for (form, more) in [("upload", ""), ("folder", "in=house&name=x"), ("rename", "at=house%2Fplan.txt&name=x"), ("pick", "pick=house%2Fplan.txt&what=trash"), ("share", "at=house%2Fplan.txt")] {
+            if form != "upload" { assert ask(a, door, post("/do/$form", bens, "seal=$bens_seal&$more"))?.status == "403" }
+        }
+
+        // To change as well: locks count for both, and versions are there for both.
+        assert ask(a, door, post("/do/common", cookie, "seal=$seal&at=house&with=ben&edit=1"))?.status == "303"
+        let lock = ask(a, door, send("LOCK", "/dav/house/plan.txt", ben, "<lockinfo xmlns='DAV:'><lockscope><exclusive/></lockscope><locktype><write/></locktype></lockinfo>"))?
+        assert lock.status == "200" && lock.body.contains("/dav/house/plan.txt")
+        assert ask(a, door, send("PUT", "/dav/house/plan.txt", ana, "three"))?.status == "423"
+        let token = behind(lock.head, "Lock-Token: ", "\r\n")
+        assert ask(a, door, send("PUT", "/dav/house/plan.txt", "${ben}If: ($token)\r\n", "three"))?.status == "204"
+        assert ask(a, door, send("UNLOCK", "/dav/house/plan.txt", "${ben}Lock-Token: $token\r\n", ""))?.status == "204"
+        let past = ask(a, door, get("/versions/house/plan.txt", cookie))?.body
+        assert past.contains("Bring back")
+        let id = behind(past, "/versions/house/plan.txt?at=", "'")
+        assert ask(a, door, get("/versions/house/plan.txt?at=$id", bens))?.body == "two"
+        assert ask(a, door, get("/versions/house/plan.txt?at=..%2F$id", bens))?.status == "404"
+        assert ask(a, door, post("/do/version", bens, "seal=$bens_seal&at=house%2Fplan.txt&id=$id&what=back"))?.status == "303"
+        assert ask(a, door, get("/dav/house/plan.txt", ana))?.body == "two"
+
+        // A program that saves by moving a file over another keeps the versions, too.
+        assert ask(a, door, send("PUT", "/dav/plan.tmp", ben, "four"))?.status == "201"
+        assert ask(a, door, send("MOVE", "/dav/plan.tmp", "${ben}Destination: http://cloud/dav/house/plan.txt\r\n", ""))?.status == "204"
+        assert ask(a, door, get("/dav/house/plan.txt", ana))?.body == "four"
+        assert a.store.home("ana").discarded()?.is_empty()
+        assert ask(a, door, get("/versions/house/plan.txt", cookie))?.body.contains("5 B")
+
+        // Deleting it is leaving it, whatever the way.
+        assert ask(a, door, send("DELETE", "/dav/house", ben, ""))?.status == "204"
+        assert !ask(a, door, get("/files/", bens))?.body.contains("house")
+        a.store.add_common("ana", venacava.paths.Place.top().join("house") ?? fail std.NotFound {}, "ben", true)?
+        assert behind(ask(a, door, post("/do/pick", bens, "seal=$bens_seal&pick=house&what=trash"))?.head, "Location: ", "\r\n").contains("ok=left")
+        assert ask(a, door, get("/dav/house/plan.txt", ben))?.status == "404"
+        assert ask(a, door, get("/dav/house/plan.txt", ana))?.body == "four"
+        assert a.store.home("ana").discarded()?.is_empty()
     }
 }
 

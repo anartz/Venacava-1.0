@@ -34,6 +34,17 @@ pub fn View.when(v: View, t: std.time.Timestamp) -> str {
     v.lang.day(d.date.year.to_i64(), d.date.month.to_u64(), d.date.day.to_u64())
 }
 
+/// The same with the time of the day, whatever the day.
+pub fn View.moment(v: View, t: std.time.Timestamp) -> str {
+    let d = v.zone.at(t)
+    let clock = ""
+    clock.push_pad_start("${d.time.hour.to_u64()}", 2, std.text.Char('0'))
+    clock.push(":")
+    clock.push_pad_start("${d.time.minute.to_u64()}", 2, std.text.Char('0'))
+    if d.date == v.zone.at(v.now).date { return v.say("today at $clock", "hoy a las $clock") }
+    "${v.lang.day(d.date.year.to_i64(), d.date.month.to_u64(), d.date.day.to_u64())}, $clock"
+}
+
 pub fn hidden(name: str, value: str) -> html.Html {
     html"<input type='hidden' name='$name' value='$value'>"
 }
@@ -150,6 +161,11 @@ pub fn notice(lang: venacava.lang.Lang, code: str) -> Option<str> {
         "moved" => .Some(lang.say("Moved.", "Movido."))
         "copied" => .Some(lang.say("Copied.", "Copiado."))
         "trashed" => .Some(lang.say("Moved to the trash.", "Enviado a la papelera."))
+        "theirs" => .Some(lang.say("Deleted. It is in the trash of whoever shares the folder.", "Borrado. Está en la papelera de quien comparte la carpeta."))
+        "left" => .Some(lang.say("You left the folder. Everything in it stays with whoever shared it.", "Has salido de la carpeta. Todo lo que hay en ella sigue con quien la compartía."))
+        "common" => .Some(lang.say("The folder is now among their files too.", "La carpeta ya está también entre sus archivos."))
+        "uncommon" => .Some(lang.say("The folder is no longer shared.", "La carpeta ya no se comparte."))
+        "back" => .Some(lang.say("The file is again what it was. What it was a moment ago is among the earlier versions.", "El archivo vuelve a ser como era. Lo que había hace un momento está entre las versiones anteriores."))
         "restored" => .Some(lang.say("Restored.", "Restaurado."))
         "gone" => .Some(lang.say("Deleted for good.", "Borrado para siempre."))
         "saved" => .Some(lang.say("Saved.", "Guardado."))
@@ -215,15 +231,34 @@ pub fn message(lang: venacava.lang.Lang, title: str, text: str, back: str) -> ht
 
 // Files
 
+/// What the user may do in a folder, and whose it is.
+pub struct Access {
+    /// Empty if it is the user's own.
+    pub owner: str
+    pub edit: bool
+    /// Whether it is the shared folder itself and not something in it.
+    pub top: bool
+}
+
+pub fn Access.full() -> Access { Access { owner: "", edit: true, top: false } }
+
+/// How a folder of somebody else is described.
+pub fn View.from_whom(v: View, owner: str, edit: bool) -> str {
+    if edit { v.say("Shared by $owner", "La comparte $owner") } else { v.say("Shared by $owner, only to look at", "La comparte $owner, solo para verla") }
+}
+
 /// Something in a list.
 pub struct Row {
     pub entry: venacava.files.Entry
-    /// The folder that it is in, where a list has things from several.
+    /// The folder that it is in, where a list has things from several, or whom it is shared with.
     pub inside: str
+    /// Whether it is a folder that people have in common.
+    pub common: bool = false
 }
 
 /// The small picture of a file, or a drawing of its kind.
-priv fn small(base: str, e: venacava.files.Entry) -> html.Html {
+priv fn small(base: str, e: venacava.files.Entry, common: bool) -> html.Html {
+    if common { return html"<span class='pic'>${venacava.look.Icon.Common.html()}</span>" }
     let kind = if e.folder { venacava.kinds.Kind.Folder } else { venacava.kinds.of(e.name) }
     if kind is .Photo && venacava.picture.is_picture(venacava.paths.ending_of(e.name)) {
         return html"<img class='pic' src='$base/${e.place.url()}?thumb=${e.modified.ns}' alt='' loading='lazy' width='40' height='40'>"
@@ -235,7 +270,7 @@ priv fn View.row(v: View, base: str, row: Row, picks: bool) -> html.Html {
     let e = row.entry
     let about = if e.folder { "/about/${e.place.url()}" } else { "$base/${e.place.url()}#about" }
     let size = if e.folder { "" } else { v.lang.size(e.size) }
-    let brief = if e.folder { v.when(e.modified) } else { "$size · ${v.when(e.modified)}" }
+    let brief = if row.common { "" } else if e.folder { v.when(e.modified) } else { "$size · ${v.when(e.modified)}" }
     let where = html.when(!row.inside.is_empty()) { html"<span class='in'>${row.inside}</span>" }
     let tick = html.when(picks) {
         html"<label class='pick'><input type='checkbox' name='pick' value='${e.place.text().to_owned()}' aria-label='${v.say("Select", "Seleccionar")} ${e.name}'></label>"
@@ -243,7 +278,7 @@ priv fn View.row(v: View, base: str, row: Row, picks: bool) -> html.Html {
     let more = html.when(picks) {
         html"<a class='more' href='$about' aria-label='${v.say("Options for", "Opciones de")} ${e.name}'></a>"
     }
-    html"<li>$tick<a class='open' href='$base/${e.place.url()}'>${small(base, e)}<span class='name'>${e.name}$where<span class='in small'>$brief</span></span><span class='when'>${v.when(e.modified)}</span><span class='size'>$size</span></a>$more</li>"
+    html"<li>$tick<a class='open' href='$base/${e.place.url()}'>${small(base, e, row.common)}<span class='name'>${e.name}$where${html.when(!brief.is_empty()) { html"<span class='in small'>$brief</span>" }}</span><span class='when'>${v.when(e.modified)}</span><span class='size'>$size</span></a>$more</li>"
 }
 
 /// The way from the top to a folder.
@@ -265,6 +300,7 @@ pub enum Order { Name, Date, Size }
 
 pub struct Listing {
     pub place: venacava.paths.Place
+    pub access: Access
     pub rows: Vec<Row>
     pub order: Order
     pub reverse: bool
@@ -309,13 +345,15 @@ priv fn View.heads(v: View, base: str, l: Listing) -> html.Html {
 }
 
 /// What can be done with what is ticked.
-priv fn View.bulk(v: View) -> html.Html {
+priv fn View.bulk(v: View, edit: bool) -> html.Html {
+    let mover = html.when(edit) { html"<button class='btn' name='what' value='move'>${venacava.look.Icon.Move.html()}${v.say("Move", "Mover")}</button>" }
+    let trash = html.when(edit) { html"<button class='btn danger' name='what' value='trash'>${venacava.look.Icon.Trash.html()}${v.say("Delete", "Borrar")}</button>" }
     html"""
     <div class="bulk" role="group" aria-label="${v.say("With the selected ones", "Con lo seleccionado")}"><p>${v.say("With the selected ones", "Con lo seleccionado")}</p>
     <button class="btn" name="what" value="zip">${venacava.look.Icon.Down.html()}${v.say("Download", "Descargar")}</button>
-    <button class="btn" name="what" value="move">${venacava.look.Icon.Move.html()}${v.say("Move", "Mover")}</button>
+    $mover
     <button class="btn" name="what" value="copy">${venacava.look.Icon.Copy.html()}${v.say("Copy", "Copiar")}</button>
-    <button class="btn danger" name="what" value="trash">${venacava.look.Icon.Trash.html()}${v.say("Delete", "Borrar")}</button></div>
+    $trash</div>
     """
 }
 
@@ -348,15 +386,18 @@ pub fn View.folder(v: View, l: Listing, notice: html.Html) -> html.Html {
         html"<a class='btn slim' href='/about/${l.place.url()}'>${venacava.look.Icon.More.html()}<span>${v.say("Options", "Opciones")}</span></a>"
     }
     let (rows, pager) = v.part("/files", l)
+    let tip = html.when(l.access.edit) { html"<span>${v.say("Use “New” to upload files or create a folder.", "Con «Nuevo» puedes subir archivos o crear una carpeta.")}</span>" }
+    let adder = html.when(l.access.edit) { v.adder(l.place) }
+    let whose = html.when(!l.access.owner.is_empty()) { html"<p class='hint whose'>${v.from_whom(l.access.owner, l.access.edit)}</p>" }
     let list = if l.rows.is_empty() {
-        html"<div class='card none'>${venacava.look.Icon.Folder.html()}<strong>${v.say("Nothing here yet", "Aquí no hay nada todavía")}</strong><span>${v.say("Use “New” to upload files or create a folder.", "Con «Nuevo» puedes subir archivos o crear una carpeta.")}</span></div>"
+        html"<div class='card none'>${venacava.look.Icon.Folder.html()}<strong>${v.say("Nothing here yet", "Aquí no hay nada todavía")}</strong>$tip</div>"
     } else {
-        html"<form class='picking' method='post' action='/do/pick'>${v.sealed()}${hidden("in", l.place.text().to_owned())}<div class='card'>${v.heads("/files", l)}<ul class='list'>${html.each(rows) { r => v.row("/files", r, true) }}</ul></div>${v.bulk()}</form>"
+        html"<form class='picking' method='post' action='/do/pick'>${v.sealed()}${hidden("in", l.place.text().to_owned())}<div class='card'>${v.heads("/files", l)}<ul class='list'>${html.each(rows) { r => v.row("/files", r, true) }}</ul></div>${v.bulk(l.access.edit)}</form>"
     }
     let rest = html.when(l.hidden > 0) {
         html"<p class='hint pad'><a href='/files/${l.place.url()}?all=1'>${v.say("Show ${venacava.lang.count(l.hidden, "hidden item", "hidden items")}", "Mostrar ${venacava.lang.count(l.hidden, "elemento oculto", "elementos ocultos")}")}</a></p>"
     }
-    v.page(.Files, title, "", html"$notice$way<div class='title'><h1>$title</h1>$tools${v.adder(l.place)}</div>$list$pager$rest")
+    v.page(.Files, title, "", html"$notice$way<div class='title'><h1>$title</h1>$tools$adder</div>$whose$list$pager$rest")
 }
 
 pub fn View.found(v: View, query: str, rows: Vec<Row>, cut: bool) -> html.Html {
@@ -364,7 +405,7 @@ pub fn View.found(v: View, query: str, rows: Vec<Row>, cut: bool) -> html.Html {
     let list = if rows.is_empty() {
         html"<div class='card none'>${venacava.look.Icon.Search.html()}<strong>${v.say("Nothing found", "No hay resultados")}</strong><span>${v.say("Names are searched, not what is in the files.", "Se busca en los nombres, no dentro de los archivos.")}</span></div>"
     } else {
-        html"<form class='picking' method='post' action='/do/pick'>${v.sealed()}<div class='card'><ul class='list'>${html.each(rows) { r => v.row("/files", r, true) }}</ul></div>${v.bulk()}</form>"
+        html"<form class='picking' method='post' action='/do/pick'>${v.sealed()}<div class='card'><ul class='list'>${html.each(rows) { r => v.row("/files", r, true) }}</ul></div>${v.bulk(true)}</form>"
     }
     let more = html.when(cut) { html"<p class='hint pad'>${v.say("There are more. Add a word to narrow it down.", "Hay más. Añade otra palabra para afinar.")}</p>" }
     v.page(.Files, title, query, html"<div class='title'><h1>$title</h1></div>$list$more")
@@ -381,6 +422,12 @@ pub struct Showing {
     /// Whether it can be changed here.
     pub editable: bool
     pub shares: Vec<venacava.store.Share>
+    /// Whom at home the folder is shared with, and who else there is.
+    pub commons: Vec<venacava.store.Common>
+    pub others: Vec<str>
+    pub access: Access
+    /// How many earlier versions there are.
+    pub versions: u64
     /// The address of this server, as the browser knows it.
     pub origin: str
 }
@@ -441,21 +488,85 @@ priv fn View.sharing(v: View, s: Showing) -> html.Html {
     """
 }
 
+/// Whom at home a folder is shared with, and the form to share it.
+priv fn View.commons(v: View, s: Showing) -> html.Html {
+    if !s.entry.folder || (s.others.is_empty() && s.commons.is_empty()) { return html.Html.empty() }
+    let who: Vec<(str, str)> = s.others.map { n => (n.clone(), n.clone()) }
+    let what: Vec<(str, str)> = [("1", v.say("Look and change", "Ver y cambiar")), ("0", v.say("Only look", "Solo ver"))]
+    html"""
+    <section class="card pad" id="home"><h2>${v.say("Share at home", "Compartir en casa")}</h2>
+    <p class="hint">${v.say("The folder shows up among their files too, on all their devices.", "La carpeta sale también entre sus archivos, en todos sus dispositivos.")}</p>
+    ${html.each(s.commons) { x => v.common(x, x.with, if x.edit { v.say("Looks and changes", "Ve y cambia") } else { v.say("Only looks", "Solo ve") }, v.say("Stop", "Quitar")) }}
+    <form class="stack" method="post" action="/do/common">${v.sealed()}${hidden("at", s.entry.place.text().to_owned())}
+    <div class="pair"><label class="field">${v.say("Person", "Persona")}${choice("with", "", who)}</label><label class="field">${v.say("May", "Puede")}${choice("edit", "1", what)}</label></div>
+    <button class="btn">${venacava.look.Icon.People.html()}${v.say("Share", "Compartir")}</button></form></section>
+    """
+}
+
+/// One folder that is shared at home, with a button that ends it.
+priv fn View.common(v: View, x: venacava.store.Common, title: str, brief: str, end: str) -> html.Html {
+    html"<div class='row-of'><span class='pic'>${venacava.look.Icon.Common.html()}</span><span class='name'>$title<span class='in'>$brief</span></span><form method='post' action='/do/uncommon'>${v.sealed()}${hidden("id", x.id)}<button class='btn danger' aria-label='$end: $title, $brief'>$end</button></form></div>"
+}
+
 /// What can be done with one file or folder.
 priv fn View.options(v: View, s: Showing) -> html.Html {
     let e = s.entry
     let place = e.place.text().to_owned()
+    let access = s.access
+    let whose = html.when(!access.owner.is_empty()) { html"<p class='hint'>${v.from_whom(access.owner, access.edit)}.</p>" }
+    // What a shared folder is called among the user's files is up to the user.
+    let rename = html.when(access.edit || access.top) {
+        html"""
+        <form class="stack" method="post" action="/do/rename">${v.sealed()}${hidden("at", place)}
+        <label class="field">${v.say("Name", "Nombre")}<input name="name" value="${e.name}" maxlength="255" required autocomplete="off"></label><button class="btn">${venacava.look.Icon.Edit.html()}${v.say("Rename", "Cambiar nombre")}</button></form>
+        """
+    }
+    let mover = html.when(access.edit && !access.top) { html"<button class='btn' name='what' value='move'>${venacava.look.Icon.Move.html()}${v.say("Move", "Mover")}</button>" }
+    let trash = html.when(access.edit && !access.top) { html"<button class='btn danger' name='what' value='trash'>${venacava.look.Icon.Trash.html()}${v.say("Delete", "Borrar")}</button>" }
+    let leave = html.when(access.top) { html"<button class='btn danger' name='what' value='trash'>${venacava.look.Icon.Out.html()}${v.say("Leave this folder", "Salir de esta carpeta")}</button>" }
+    let past = html.when(s.versions > 0) {
+        html"<section class='card pad'><h2>${v.say("Earlier versions", "Versiones anteriores")}</h2><p class='hint'>${v.say("What this file was before it was changed is kept for a while.", "Lo que era este archivo antes de cada cambio se guarda un tiempo.")}</p><a class='btn' href='/versions/${e.place.url()}'>${venacava.look.Icon.Past.html()}${v.say("See ${venacava.lang.count(s.versions, "version", "versions")}", "Ver ${venacava.lang.count(s.versions, "versión", "versiones")}")}</a></section>"
+    }
+    let share = html.when(access.owner.is_empty()) { v.sharing(s) }
     html"""
     <aside class="stack" id="about">
-    <section class="card pad"><h2>${v.say("Details", "Detalles")}</h2>${v.facts(e)}
-    <form class="stack" method="post" action="/do/rename">${v.sealed()}${hidden("at", place)}
-    <label class="field">${v.say("Name", "Nombre")}<input name="name" value="${e.name}" maxlength="255" required autocomplete="off"></label><button class="btn">${venacava.look.Icon.Edit.html()}${v.say("Rename", "Cambiar nombre")}</button></form>
+    <section class="card pad"><h2>${v.say("Details", "Detalles")}</h2>${v.facts(e)}$whose$rename
     <form class="row-of" method="post" action="/do/pick">${v.sealed()}${hidden("pick", place)}
-    <button class="btn" name="what" value="move">${venacava.look.Icon.Move.html()}${v.say("Move", "Mover")}</button>
-    <button class="btn" name="what" value="copy">${venacava.look.Icon.Copy.html()}${v.say("Copy", "Copiar")}</button>
-    <button class="btn danger" name="what" value="trash">${venacava.look.Icon.Trash.html()}${v.say("Delete", "Borrar")}</button></form></section>
-    ${v.sharing(s)}
+    $mover<button class="btn" name="what" value="copy">${venacava.look.Icon.Copy.html()}${v.say("Copy", "Copiar")}</button>$trash$leave</form></section>
+    $past${v.commons(s)}$share
     </aside>
+    """
+}
+
+/// The page with what a file was before.
+pub fn View.versions(v: View, e: venacava.files.Entry, all: Vec<venacava.files.Entry>, notice: html.Html) -> html.Html {
+    let title = v.say("Earlier versions", "Versiones anteriores")
+    let shown = venacava.kinds.shown_as(venacava.paths.ending_of(e.name)).is_some()
+    let list = if all.is_empty() {
+        html"<div class='card none'>${venacava.look.Icon.Past.html()}<strong>${v.say("No earlier versions", "No hay versiones anteriores")}</strong><span>${v.say("When this file changes, what it was shows up here.", "Cuando este archivo cambie, lo que era saldrá aquí.")}</span></div>"
+    } else {
+        html"<div class='card'><ul class='list past'>${html.each(all) { x => v.past(x, shown) }}</ul></div>"
+    }
+    v.page(.Files, title, "", html"""
+    $notice${crumbs("/files", v.say("My files", "Mis archivos"), e.place, true)}
+    <div class="title"><h1>$title</h1><a class="btn" href="/files/${e.place.url()}">${v.say("Back to the file", "Volver al archivo")}</a></div>
+    $list
+    <p class="hint pad">${v.say("Each version stays for ${venacava.actions.TRASH_DAYS} days after it was replaced, up to ${venacava.files.MOST_VERSIONS} of a file. If the disk of the server gets full, the oldest go first.", "Cada versión se queda ${venacava.actions.TRASH_DAYS} días desde que se sustituyó, hasta ${venacava.files.MOST_VERSIONS} por archivo. Si el disco del servidor se llena, se van primero las más antiguas.")}</p>
+    """)
+}
+
+priv fn View.past(v: View, x: venacava.files.Entry, shown: bool) -> html.Html {
+    let url = "/versions/${x.place.url()}?at=${x.version}"
+    let look = html.when(shown) { html"<a class='btn' href='$url'>${v.say("View", "Ver")}</a>" }
+    let until = v.moment(x.replaced())
+    let name = v.moment(x.modified)
+    let title = venacava.lang.title(name)
+    html"""
+    <li><span class="pic words">${venacava.look.Icon.Past.html()}</span><span class="name">$title<span class="in">${v.lang.size(x.size)} · ${v.say("replaced $until", "sustituida $until")}</span></span>
+    <form class="row-of" method="post" action="/do/version">${v.sealed()}${hidden("at", x.place.text().to_owned())}${hidden("id", x.version)}$look
+    <a class="btn" href="$url&download=1" aria-label="${v.say("Download the version of $name", "Descargar la versión de $name")}">${venacava.look.Icon.Down.html()}</a>
+    <button class="btn" name="what" value="back" aria-label="${v.say("Bring back the version of $name", "Recuperar la versión de $name")}">${venacava.look.Icon.Back.html()}${v.say("Bring back", "Recuperar")}</button>
+    <button class="btn danger" name="what" value="gone" aria-label="${v.say("Delete the version of $name for good", "Borrar para siempre la versión de $name")}">${venacava.look.Icon.Trash.html()}</button></form></li>
     """
 }
 
@@ -544,12 +655,19 @@ priv fn photo(e: venacava.files.Entry) -> html.Html {
     html"<a href='/files/${e.place.url()}'>$inside</a>"
 }
 
-pub fn View.links(v: View, shares: Vec<venacava.store.Share>, origin: str, notice: html.Html) -> html.Html {
+pub fn View.links(v: View, shares: Vec<venacava.store.Share>, mine: Vec<venacava.store.Common>, theirs: Vec<venacava.store.Common>, origin: str, notice: html.Html) -> html.Html {
     let title = v.say("Shared", "Compartido")
-    let body = if shares.is_empty() {
-        html"<div class='card none'>${venacava.look.Icon.Link.html()}<strong>${v.say("Nothing is shared", "No compartes nada")}</strong><span>${v.say("Open a file and create a link to it. Whoever has the link can see it without an account.", "Abre un archivo y crea un enlace. Quien lo tenga podrá verlo sin cuenta.")}</span></div>"
+    let given = html.when(!mine.is_empty()) {
+        html"<section class='card pad'><h2>${v.say("You share at home", "Compartes en casa")}</h2>${html.each(mine) { x => v.common(x, x.place, if x.edit { v.say("With ${x.with}, who may change it", "Con ${x.with}, que puede cambiarla") } else { v.say("With ${x.with}, only to look at", "Con ${x.with}, solo para verla") }, v.say("Stop", "Quitar")) }}</section>"
+    }
+    let taken = html.when(!theirs.is_empty()) {
+        html"<section class='card pad'><h2>${v.say("Shared with you", "Comparten contigo")}</h2>${html.each(theirs) { x => v.common(x, x.name, v.from_whom(x.owner, x.edit), v.say("Leave", "Salir")) }}</section>"
+    }
+    let links = html.each(shares) { x => html"<section class='card pad'><h2>${venacava.look.Icon.Link.html()}${if x.place.is_empty() { v.say("My files", "Mis archivos") } else { x.place }}</h2>${v.link(origin, x)}</section>" }
+    let body = if shares.is_empty() && mine.is_empty() && theirs.is_empty() {
+        html"<div class='card none'>${venacava.look.Icon.Link.html()}<strong>${v.say("Nothing is shared", "No compartes nada")}</strong><span>${v.say("Open a file and create a link to it: whoever has the link can see it without an account. In the options of a folder you can share it with others at home.", "Abre un archivo y crea un enlace: quien lo tenga podrá verlo sin cuenta. En las opciones de una carpeta puedes compartirla con otras personas de la casa.")}</span></div>"
     } else {
-        html"<div class='stack'>${html.each(shares) { x => html"<section class='card pad'><h2>${venacava.look.Icon.Link.html()}${if x.place.is_empty() { v.say("My files", "Mis archivos") } else { x.place }}</h2>${v.link(origin, x)}</section>" }}</div>"
+        html"<div class='stack'>$taken$given$links</div>"
     }
     v.page(.Links, title, "", html"$notice<div class='title'><h1>$title</h1></div>$body")
 }
@@ -590,6 +708,8 @@ pub struct Settings {
     pub users: Vec<venacava.store.User>
     pub sessions: u64
     pub usage: venacava.files.Usage
+    /// The room that earlier versions of files take up.
+    pub versions: venacava.files.Usage
     pub origin: str
     /// A new password for a device, which is shown this once.
     pub secret: str
@@ -606,12 +726,15 @@ pub fn View.settings(v: View, s: Settings, notice: html.Html) -> html.Html {
     let secret = html.when(!s.secret.is_empty()) {
         html"<div class='note stack'><span>${v.say("This is the password for the device. Copy it now: it won't be shown again.", "Esta es la contraseña del dispositivo. Cópiala ahora: no se volverá a mostrar.")}</span><span class='secret'>${s.secret}</span></div>"
     }
+    let past = html.when(s.versions.files > 0) {
+        html"<div class='row-of'><p class='hint'>${v.say("${venacava.lang.count(s.versions.files, "earlier version", "earlier versions")} of your files, ${v.lang.size(s.versions.bytes)}.", "${venacava.lang.count(s.versions.files, "versión anterior", "versiones anteriores")} de tus archivos, ${v.lang.size(s.versions.bytes)}.")}</p><details class='menu'><summary class='btn'>${v.say("Delete them", "Borrarlas")}</summary><div class='panel'><form method='post' action='/do/forget'>${v.sealed()}<p>${v.say("Your files stay as they are now, but you can't go back to what they were.", "Tus archivos se quedan como están, pero ya no podrás volver a lo que eran.")}</p><button class='btn main'>${v.say("Yes, delete them all", "Sí, borrarlas todas")}</button></form></div></details></div>"
+    }
     let title = v.say("Settings", "Ajustes")
     v.page(.Settings, title, "", html"""
     $notice${complaint(s.problem)}
     <div class="title"><h1>$title</h1><form method="post" action="/do/out">${v.sealed()}<button class="btn">${venacava.look.Icon.Out.html()}${v.say("Sign out", "Salir")}</button></form></div>
     <div class="stack">
-    <section class="card pad"><h2>${v.name}</h2><p class="hint">${v.say("${venacava.lang.count(s.usage.files, "file", "files")}, ${v.lang.size(s.usage.bytes)} in all.", "${venacava.lang.count(s.usage.files, "archivo", "archivos")}, ${v.lang.size(s.usage.bytes)} en total.")}</p></section>
+    <section class="card pad"><h2>${v.name}</h2><p class="hint">${v.say("${venacava.lang.count(s.usage.files, "file", "files")}, ${v.lang.size(s.usage.bytes)} in all.", "${venacava.lang.count(s.usage.files, "archivo", "archivos")}, ${v.lang.size(s.usage.bytes)} en total.")}</p>$past</section>
     <section class="card pad" id="devices"><h2>${v.say("Your files as a disk on your devices", "Tus archivos como un disco en tus dispositivos")}</h2>
     $secret
     <p>${v.say("Your computer or phone can open these files without a browser. Give it this address, your user name and a password for the device:", "Tu ordenador o tu móvil pueden abrir estos archivos sin navegador. Dales esta dirección, tu usuario y una contraseña de dispositivo:")}</p>
@@ -691,7 +814,7 @@ priv fn View.key(v: View, k: venacava.store.Key) -> html.Html {
 priv fn View.people(v: View, users: Vec<venacava.store.User>) -> html.Html {
     html"""
     <section class="card pad" id="people"><h2>${v.say("People at home", "Personas de la casa")}</h2>
-    <p class="hint">${v.say("Everybody has their own files, which the others can't see.", "Cada persona tiene sus propios archivos y los demás no los ven.")}</p>
+    <p class="hint">${v.say("Everybody has their own files. The others only see the folders that are shared with them.", "Cada persona tiene sus propios archivos. Los demás solo ven las carpetas que se comparten con ellos.")}</p>
     ${html.each(users) { u => v.person(u) }}
     <form class="stack" method="post" action="/do/user">${v.sealed()}
     <label class="field">${v.say("User name: small letters and digits", "Usuario: letras minúsculas y cifras")}<input name="name" autocomplete="off" autocapitalize="none" spellcheck="false" pattern="[a-z0-9][a-z0-9._\\-]*" maxlength="32" required></label>

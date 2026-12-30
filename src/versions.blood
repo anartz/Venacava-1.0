@@ -1,0 +1,298 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 anartz
+/// What files were before they were replaced, so that nothing is lost when somebody saves the
+/// wrong thing. A file only moves there, so this costs neither time nor another copy.
+///
+///     data/users/ana/versions/in/Papers/of/plan.txt/1798627200123456789
+///
+/// is what `Papers/plan.txt` was until that moment, in nanoseconds since 1970. There is an `in`
+/// before each folder and an `of` before the file, so that a folder with all that is in it gets
+/// another name in one step, and no name can be mistaken for something else.
+namespace venacava.files
+
+/// So many of each file are kept.
+pub const MOST_VERSIONS: u64 = 30
+/// Files up to this size are compared, to find out whether anything changed.
+priv const MOST_COMPARED: u64 = 256 * 1024 * 1024
+/// When less than this is free on the disk, or less than a twentieth of it, earlier versions go.
+priv const ROOM: u64 = 5 * 1024 * 1024 * 1024
+
+priv fn Home.versions_root(h: Home) -> str { "${h.root}/versions" }
+
+/// Where the versions of a file are, or those of all that is in a folder.
+pub fn Home.versions_of(h: Home, place: venacava.paths.Place, folder: bool) -> str {
+    let out = h.versions_root()
+    let names = place.names()
+    for i in 0..names.len() {
+        out.push(if i + 1 == names.len() && !folder { "/of/" } else { "/in/" })
+        out.push(names[i])
+    }
+    out
+}
+
+/// When a version was replaced, if that is the name of one.
+priv fn moment_of(id: str) -> Option<i64> {
+    if id.is_empty() || id.len() > 19 { return .None }
+    for i in 0..id.len() { if !std.text.is_ascii_digit(id.byte(i)) { return .None } }
+    (try std.num.parse_i64(id)).ok()
+}
+
+/// Whether anybody could want the file at `path` back, now that the one at `new` replaces it.
+pub fn is_worth_it(path: str, was: std.sys.Stat, name: str, new: str) -> bool needs { std.sys.Fs } {
+    was.len > 0 && !venacava.sync_tree.is_passing(name) && !is_same_content(path, new, was.len)
+}
+
+priv fn is_same_content(a: str, b: str, len: u64) -> bool needs { std.sys.Fs } {
+    if len > MOST_COMPARED || (std.sys.Fs.stat(b) ?? return false).len != len { return false }
+    let x = std.sys.Fs.open(a, .Read) ?? return false
+    defer std.sys.Fs.close_quiet(move x)
+    let y = std.sys.Fs.open(b, .Read) ?? return false
+    defer std.sys.Fs.close_quiet(move y)
+    let left = std.bytes.Bytes.new()
+    let right = std.bytes.Bytes.new()
+    let at: u64 = 0
+    while at < len {
+        left.clear()
+        right.clear()
+        let want = std.num.min(len - at, 262_144)
+        let n = std.sys.Fs.read_at(x, at, want, mut left) ?? 0
+        while right.len() < n { if (std.sys.Fs.read_at(y, at + right.len(), n - right.len(), mut right) ?? 0) == 0 { return false } }
+        if n == 0 || left.view_of() != right.view_of() { return false }
+        at += n
+    }
+    true
+}
+
+/// A name for what a file was until now. The folder for it is there afterwards.
+priv fn Home.new_version(h: Home, place: venacava.paths.Place) -> Option<str> needs { std.sys.Fs, std.sys.Clock } {
+    let dir = h.versions_of(place, false)
+    if !(std.sys.Fs.exists(dir) ?? false) { std.sys.Fs.make_dir_all(dir) ?? return .None }
+    let now = std.sys.Clock.wall().ns
+    for n in 0i64..100 {
+        let path = "$dir/${now + n}"
+        if !(std.sys.Fs.exists(path) ?? return .None) { return .Some(path) }
+    }
+    .None
+}
+
+/// Keeps the file at `path` as what the one at `place` was until now. Whether that worked is the
+/// answer.
+pub fn Home.keep_version(h: Home, path: str, place: venacava.paths.Place, len: u64) -> bool needs { std.sys.Fs, std.sys.Clock, venacava.machine.Machine } {
+    // Whoever tidies up may take the empty folder away at the same moment.
+    for _ in 0..3 {
+        let to = h.new_version(place) ?? return false
+        if (try std.sys.Fs.rename(path, to)).is_ok() {
+            h.thin_out(place, len)
+            return true
+        }
+    }
+    false
+}
+
+/// The same for a file that keeps its place for now. Answers with where the version is, or with
+/// nothing if there is none.
+pub fn Home.keep_double(h: Home, path: str, place: venacava.paths.Place, len: u64) -> str needs { std.sys.Fs, std.sys.Clock, venacava.machine.Machine } {
+    for _ in 0..3 {
+        let to = h.new_version(place) ?? return ""
+        if (try double(path, to)).is_ok() {
+            h.thin_out(place, len)
+            return to
+        }
+    }
+    ""
+}
+
+/// Gives a file a second name, or copies it where a file can't have two.
+priv fn double(from: str, to: str) needs { std.sys.Fs } fails { Trouble } {
+    if (try std.sys.Fs.link_os(std.path.OsPath.from_str(from), std.path.OsPath.from_str(to))).is_ok() { return }
+    errdefer { std.sys.Fs.remove(to) ?? () }
+    copy_tree(from, to, false)?
+}
+
+/// Lets go of a version if there are too many of one file, and of the oldest of all files if the
+/// disk is nearly full.
+priv fn Home.thin_out(h: Home, place: venacava.paths.Place, len: u64) needs { std.sys.Fs, std.sys.Clock, venacava.machine.Machine } {
+    let dir = h.versions_of(place, false)
+    let times = moments_in(dir)
+    let now = std.sys.Clock.wall().ns
+    while times.len() > MOST_VERSIONS {
+        let i = least_missed(times, now)
+        std.sys.Fs.remove("$dir/${times[i]}") ?? ()
+        let _ = times.remove(i) ?? return
+    }
+    // Asking the disk takes a moment, and small files don't fill it.
+    if len > 1024 * 1024 { h.make_room() }
+}
+
+/// When the versions in a folder were replaced, the oldest first.
+priv fn moments_in(dir: str) -> Vec<i64> needs { std.sys.Fs } {
+    let out: Vec<i64> = []
+    for item in (std.sys.Fs.list(dir) ?? return out) { if moment_of(item.name) is .Some(t) { out.push(t) } }
+    out.sort()
+    out
+}
+
+/// Which of more than two versions would be missed least: one that has others close by. The
+/// older they are, the further apart they may be. The oldest and the latest always stay, so
+/// that a program which saves every minute doesn't push out what there was yesterday.
+priv fn least_missed(times: Vec<i64>, now: i64) -> u64 {
+    let best: u64 = 1
+    let least = std.i64.MAX
+    for i in 1..times.len() - 1 {
+        let gap = (times[i + 1] - times[i - 1]) / 1_000_000
+        let age = std.num.max((now - times[i]) / 1_000_000, 1)
+        let missed = gap * 1000 / age
+        if missed < least {
+            least = missed
+            best = i
+        }
+    }
+    best
+}
+
+/// Lets the versions follow a file or folder that was moved or renamed.
+pub fn follow(old: Real, new: Real, folder: bool) needs { std.sys.Fs } {
+    move_all(old.home.versions_of(old.place, folder), new.home.versions_of(new.place, folder))
+}
+
+/// Moves a folder with versions, if there is one. What was left from something else that had the
+/// new name goes.
+pub fn move_all(from: str, to: str) needs { std.sys.Fs } {
+    if from == to { return }
+    let source = std.sys.Fs.stat(from) ?? return
+    let there = (try std.sys.Fs.stat(to)).ok()
+    let same = if there is .Some(t) { t.inode == source.inode && t.dev == source.dev && (t.inode != 0 || std.text.eq_fold(from, to)) } else { false }
+    if there.is_some() && !same { std.sys.Fs.remove_tree(to) ?? () }
+    std.sys.Fs.make_dir_all(to[0..to.rfind("/") ?? return].clone()) ?? ()
+    std.sys.Fs.rename(from, to) ?? ()
+}
+
+/// What somebody may see of earlier versions: those of files that they may change, as others
+/// could have taken something out of them on purpose.
+priv fn Home.with_versions(h: Home, place: venacava.paths.Place) -> Option<Real> needs { std.sys.Fs } {
+    if place.is_top() { return .None }
+    let r = h.real(place)
+    if r.edit { .Some(r) } else { .None }
+}
+
+/// The earlier versions of a file, the latest first. `replaced` tells until when each was there.
+pub fn Home.versions(h: Home, place: venacava.paths.Place) -> Vec<Entry> needs { std.sys.Fs } {
+    let r = h.with_versions(place) ?? return []
+    let dir = r.home.versions_of(r.place, false)
+    let out: Vec<Entry> = []
+    for t in moments_in(dir) {
+        let s = std.sys.Fs.stat("$dir/$t") catch { std.sys.IoError { .. } => continue }
+        out.push(Entry { place: place.clone(), name: place.name(), folder: false, size: s.len, modified: s.modified, id: s.inode, version: "$t" })
+    }
+    out.reverse()
+    out
+}
+
+/// One of them.
+pub fn Home.version(h: Home, place: venacava.paths.Place, id: str) -> Entry needs { std.sys.Fs } fails { Trouble } {
+    let path = h.version_path(place, id)?
+    let s = std.sys.Fs.stat(path) catch { e => fail why(e) }
+    Entry { place: place.clone(), name: place.name(), folder: false, size: s.len, modified: s.modified, id: s.inode, version: id.clone() }
+}
+
+priv fn Home.version_path(h: Home, place: venacava.paths.Place, id: str) -> str needs { std.sys.Fs } fails { Trouble } {
+    if moment_of(id).is_none() { fail Trouble.Missing }
+    let r = h.with_versions(place) ?? fail Trouble.Missing
+    "${r.home.versions_of(r.place, false)}/$id"
+}
+
+/// Until when a version was there.
+pub fn Entry.replaced(e: Entry) -> std.time.Timestamp { std.time.Timestamp { ns: moment_of(e.version) ?? 0 } }
+
+/// Opens a file, or the earlier version of it that this is.
+pub fn Home.open_entry(h: Home, e: Entry) -> std.os.Fd needs { std.sys.Fs } fails { Trouble } {
+    if e.version.is_empty() { return h.open(e.place)? }
+    let path = h.version_path(e.place, e.version)?
+    std.sys.Fs.open(path, .Read) catch { x => fail why(x) }
+}
+
+/// Makes a file again what it was. What it is now is kept as a version in turn.
+pub fn Home.bring_back(h: Home, place: venacava.paths.Place, id: str)
+    needs { std.sys.Fs, std.sys.Random, std.sys.Clock, venacava.machine.Machine } fails { Trouble } {
+    let _ = h.to_change(place)?
+    let path = h.version_path(place, id)?
+    let _ = std.sys.Fs.stat(path) catch { e => fail why(e) }
+    let tmp = h.temporary()?
+    errdefer { std.sys.Fs.remove(tmp) ?? () }
+    double(path, tmp)?
+    let _ = h.swap_in(tmp, place, venacava.machine.Machine.hold(h.disk(place)))?
+    std.sys.Fs.remove(path) ?? ()
+    // Programs that keep folders in step go by that, and so do people.
+    std.sys.Fs.set_times(h.disk(place), .Omit, .Now) ?? ()
+}
+
+/// Deletes one version for good.
+pub fn Home.forget_version(h: Home, place: venacava.paths.Place, id: str) needs { std.sys.Fs } fails { Trouble } {
+    let _ = h.to_change(place)?
+    let path = h.version_path(place, id)?
+    std.sys.Fs.remove(path) catch { e => fail why(e) }
+}
+
+/// Deletes all earlier versions of all files for good.
+pub fn Home.forget_versions(h: Home) needs { std.sys.Fs } fails { Trouble } {
+    if !(std.sys.Fs.exists(h.versions_root()) ?? false) { return }
+    std.sys.Fs.remove_tree(h.versions_root()) catch { e => fail why(e) }
+}
+
+/// Goes through all versions there are. `see` gets the path of each and when it was replaced, and
+/// tells whether it took it away. Folders that become empty go too.
+priv fn Home.go_through_versions(h: Home, see: (str, i64) -> bool) needs { std.sys.Fs } {
+    let dirs: Vec<str> = [h.versions_root()]
+    let i: u64 = 0
+    let any = false
+    while i < dirs.len() {
+        let dir = dirs[i].clone()
+        i += 1
+        for item in (std.sys.Fs.list(dir) ?? continue) {
+            let path = "$dir/${item.name}"
+            if item.kind is .Dir { dirs.push(path) }
+            else if moment_of(item.name) is .Some(t) && see(path, t) { any = true }
+        }
+    }
+    if !any { return }
+    // This only works on those with nothing in them.
+    while (try dirs.pop()).ok() is .Some(dir) { std.sys.Fs.remove(dir) ?? () }
+}
+
+/// How much room the earlier versions take up.
+pub fn Home.versions_usage(h: Home) -> Usage needs { std.sys.Fs } {
+    let sum = Usage { bytes: 0, files: 0 }
+    h.go_through_versions() { path, _ =>
+        if (try std.sys.Fs.stat(path)).ok() is .Some(s) {
+            sum.bytes += s.len
+            sum.files += 1
+        }
+        false
+    }
+    sum
+}
+
+/// Deletes the versions that were replaced more than `days` ago, and more if the disk is nearly full.
+pub fn Home.tidy_versions(h: Home, days: i64) needs { std.sys.Fs, std.sys.Clock, venacava.machine.Machine } {
+    let end = std.sys.Clock.wall().ns - days * 86_400_000_000_000
+    h.go_through_versions() { path, t => t < end && (try std.sys.Fs.remove(path)).is_ok() }
+    h.make_room()
+}
+
+/// Earlier versions must not keep new files out. When the disk is nearly full, the oldest go.
+priv fn Home.make_room(h: Home) needs { std.sys.Fs, venacava.machine.Machine } {
+    let (free, whole) = venacava.machine.Machine.room(h.root) ?? return
+    let want = std.num.min(whole / 20, ROOM)
+    if free >= want { return }
+    let all: Vec<(i64, str)> = []
+    h.go_through_versions() { path, t =>
+        all.push((t, path.clone()))
+        false
+    }
+    all.sort_by { x, y => x.0.cmp(y.0) }
+    for (_, path) in all {
+        if free >= want { return }
+        let len = (std.sys.Fs.stat(path) ?? continue).len
+        if (try std.sys.Fs.remove(path)).is_ok() { free += len }
+    }
+}

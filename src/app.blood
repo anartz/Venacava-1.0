@@ -163,6 +163,8 @@ pub fn of_files(t: venacava.files.Trouble) -> Stop {
         .IntoItself => Stop { status: 409, en: "A folder can't go into itself.", es: "Una carpeta no se puede meter dentro de sí misma." }
         .Full => Stop { status: 507, en: "The disk of the server is full.", es: "El disco del servidor está lleno." }
         .NotAllowed => if std.os.target() is .Windows { Stop { status: 403, en: "The server isn't allowed to change that, or a program on it has it open.", es: "El servidor no tiene permiso para cambiar eso, o un programa del servidor lo tiene abierto." } } else { Stop { status: 403, en: "The server isn't allowed to change that.", es: "El servidor no tiene permiso para cambiar eso." } }
+        .OnlyToSee => Stop { status: 403, en: "Somebody shares this folder with you only to look at it.", es: "Comparten esta carpeta contigo solo para verla." }
+        .IsJoined => Stop { status: 409, en: "A folder that somebody shares with you stays at the top of your files. It can only get another name there.", es: "Una carpeta que comparten contigo se queda en el primer nivel de tus archivos. Ahí solo se le puede cambiar el nombre." }
         .Broken => Stop { status: 500, en: "The disk of the server reported an error.", es: "El disco del servidor ha dado un error." }
     }
 }
@@ -238,13 +240,14 @@ priv fn App.route(a: App, mut c: venacava.wire.Conn, r: venacava.wire.Request) n
         "/" | "/login" | "/setup" => go(mut c, "/files/")?
         "/photos" => photos(here, mut c, r)?
         "/search" => search(here, mut c, r)?
-        "/links" => show(mut c, 200, here.view.links(a.store.shares(here.view.name, .None), origin_of(r), here.view.notice(r.param("ok"), [])))?
+        "/links" => show(mut c, 200, here.view.links(a.store.shares(here.view.name, .None), a.store.commons_of(here.view.name), a.store.commons_with(here.view.name), origin_of(r), here.view.notice(r.param("ok"), [])))?
         "/trash" => show(mut c, 200, here.view.trash(here.home.discarded() catch { e => fail of_files(e) }, venacava.actions.TRASH_DAYS, here.view.notice(r.param("ok"), [])))?
         "/settings" => a.settings(here, mut c, r, "", .None)?
         _ => {
             if r.path.starts_with("/files/") { a.browse(here, mut c, r)? }
             else if r.path.starts_with("/about/") { a.about(here, mut c, r)? }
             else if r.path.starts_with("/edit/") { edit(here, mut c, r)? }
+            else if r.path.starts_with("/versions/") { versions(here, mut c, r)? }
             else { fail no_page() }
         }
     }
@@ -393,6 +396,35 @@ priv fn sorted(move entries: Vec<venacava.files.Entry>, order: venacava.pages.Or
     entries
 }
 
+/// What somebody may do with what is at a place.
+pub fn access(home: venacava.files.Home, place: venacava.paths.Place) -> venacava.pages.Access needs { std.sys.Fs } {
+    match home.way_to(place) {
+        .Some(j) => venacava.pages.Access { owner: j.owner.clone(), edit: j.edit, top: place.parent().is_top() }
+        .None => venacava.pages.Access.full()
+    }
+}
+
+/// Says beside the folders that people at home have in common who they are.
+priv fn App.mark_commons(a: App, v: venacava.pages.View, home: venacava.files.Home, mut l: venacava.pages.Listing) needs { std.sys.Fs } {
+    let mine = a.store.commons_of(v.name)
+    for i in 0..l.rows.len() {
+        let e = l.rows[i].entry
+        if !e.folder { continue }
+        if home.joined_at(e.place) is .Some(j) {
+            l.rows[i].inside = v.from_whom(j.owner, j.edit)
+            l.rows[i].common = true
+            continue
+        }
+        if l.access.owner.is_empty() {
+            let names: Vec<str> = []
+            for x in mine { if x.place == e.place.text() { names.push(x.with.clone()) } }
+            if names.is_empty() { continue }
+            l.rows[i].inside = v.say("Shared with ${std.text.join(names, ", ")}", "Compartida con ${std.text.join(names, ", ")}")
+            l.rows[i].common = true
+        }
+    }
+}
+
 /// A list of a folder. The order stays as it was last chosen.
 priv fn listing(home: venacava.files.Home, place: venacava.paths.Place, r: venacava.wire.Request, all: bool) -> venacava.pages.Listing needs { std.sys.Fs } fails { Stop } {
     let asked = r.param("sort")
@@ -412,7 +444,7 @@ priv fn listing(home: venacava.files.Home, place: venacava.paths.Place, r: venac
     }
     let rows: Vec<venacava.pages.Row> = []
     for e in sorted(move entries, order, reverse) { rows.push(venacava.pages.Row { entry: e.clone(), inside: "" }) }
-    venacava.pages.Listing { place: place.clone(), rows, order, reverse, hidden, all, page: std.num.parse_u64(r.param("page")) ?? 0 }
+    venacava.pages.Listing { place: place.clone(), access: access(home, place), rows, order, reverse, hidden, all, page: std.num.parse_u64(r.param("page")) ?? 0 }
 }
 
 /// Sends the content of a file or folder, if the address asks for that and not for a page.
@@ -440,11 +472,12 @@ priv const TEXT_SHOWN: u64 = 400_000
 
 /// Gathers what the page of a file shows, but for its neighbours.
 priv fn showing(home: venacava.files.Home, e: venacava.files.Entry, r: venacava.wire.Request) -> venacava.pages.Showing needs { std.sys.Fs } fails { Stop } {
-    let s = venacava.pages.Showing { entry: e.clone(), before: .None, after: .None, text: .None, cut: false, editable: false, shares: [], origin: origin_of(r) }
+    let s = venacava.pages.Showing { entry: e.clone(), before: .None, after: .None, text: .None, cut: false, editable: false, shares: [], commons: [], others: [], access: access(home, e.place), versions: 0, origin: origin_of(r) }
+    if !e.folder { s.versions = home.versions(e.place).len() }
     if !e.folder && venacava.kinds.of(e.name) is .Text {
         let data = home.read_start(e.place, TEXT_SHOWN) catch { x => fail of_files(x) }
         s.cut = e.size > TEXT_SHOWN
-        s.editable = !s.cut && (try std.text.from_utf8_slice(data.view_of())).is_ok()
+        s.editable = !s.cut && s.access.edit && (try std.text.from_utf8_slice(data.view_of())).is_ok()
         s.text = .Some(data.into_str_lossy())
     }
     s
@@ -475,7 +508,7 @@ priv fn App.browse(a: App, here: Here, mut c: venacava.wire.Conn, r: venacava.wi
     if !e.folder {
         let s = showing(here.home, e, r)?
         neighbours(mut s, l.rows)
-        s.shares = a.store.shares(here.view.name, .Some(place))
+        if s.access.owner.is_empty() { s.shares = a.store.shares(here.view.name, .Some(place)) }
         show(mut c, 200, here.view.file(s, notice))?
         return
     }
@@ -484,6 +517,7 @@ priv fn App.browse(a: App, here: Here, mut c: venacava.wire.Conn, r: venacava.wi
         let order = match l.order { .Name => "name", .Date => "date", .Size => "size" }
         h.set("Set-Cookie", cookie_text(r, "venacava_sort", "$order${if l.reverse { "-r" } else { "" }}", "/", 31_536_000))
     }
+    a.mark_commons(here.view, here.home, mut l)
     let page = here.view.folder(l, notice)
     c.reply(200, h, page.as_str())?
 }
@@ -494,7 +528,11 @@ priv fn App.about(a: App, here: Here, mut c: venacava.wire.Conn, r: venacava.wir
     let e = here.home.stat(place) catch { x => fail of_files(x) }
     if !e.folder { return go(mut c, "/files/${place.url()}")? }
     let s = showing(here.home, e, r)?
-    s.shares = a.store.shares(here.view.name, .Some(place))
+    if s.access.owner.is_empty() {
+        s.shares = a.store.shares(here.view.name, .Some(place.clone()))
+        s.commons = a.store.commons_of(here.view.name).filter { x => x.place == place.text() }
+        for u in a.store.users() { if u.name != here.view.name { s.others.push(u.name.clone()) } }
+    }
     show(mut c, 200, here.view.about(s, here.view.notice(r.param("ok"), [])))?
 }
 
@@ -504,6 +542,19 @@ priv fn edit(here: Here, mut c: venacava.wire.Conn, r: venacava.wire.Request) ne
     let s = showing(here.home, e, r)?
     if !s.editable { fail Stop { status: 409, en: "Only texts of up to 400 KB can be changed here.", es: "Aquí solo se pueden editar textos de hasta 400 KB." } }
     show(mut c, 200, here.view.editor(e, s.text ?? "", e.etag(), .None))?
+}
+
+/// The page with what a file was before, or one of these versions if the address asks for that.
+priv fn versions(here: Here, mut c: venacava.wire.Conn, r: venacava.wire.Request) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { venacava.wire.Hangup, Stop } {
+    let place = place_of(r, "/versions/")?
+    let e = here.home.stat(place) catch { x => fail of_files(x) }
+    if e.folder { fail no_page() }
+    if r.param("at").is_empty() { return show(mut c, 200, here.view.versions(e, here.home.versions(place), here.view.notice(r.param("ok"), [])))? }
+    let old = here.home.version(place, r.param("at")) catch { x => fail of_files(x) }
+    venacava.sending.file(mut c, r, here.home, old, if r.param("download") == "1" { .Save } else { .Show }, false) catch {
+        venacava.wire.Hangup {} => fail venacava.wire.Hangup {},
+        x => fail of_files(x),
+    }
 }
 
 // Other pages
@@ -557,6 +608,7 @@ pub fn App.settings(a: App, here: Here, mut c: venacava.wire.Conn, r: venacava.w
         users: a.store.users()
         sessions: a.store.sessions(here.view.name)
         usage: here.home.usage() catch { e => fail of_files(e) }
+        versions: here.home.versions_usage()
         origin: origin_of(r)
         secret: secret.clone()
         https: if a.door.is_plain() { .None } else { .Some(a.door.status()) }
@@ -593,7 +645,8 @@ priv fn App.shared(a: App, mut c: venacava.wire.Conn, r: venacava.wire.Request) 
         if cookie(r, "venacava_link") != share.pass() { return show(mut c, 200, venacava.pages.shared_door(lang, token, .None))? }
     }
     if r.method == "POST" { fail no_page() }
-    let home = a.store.home(share.user)
+    // What others share with that user is not for strangers.
+    let home = a.store.home(share.user).with([])
     let root = venacava.paths.Place.parse(share.place) ?? fail gone
     let top = home.stat(root) catch { _ => fail gone }
     let asked = venacava.paths.Place.from_url(if slash < rest.len() { rest[slash + 1..] } else { "" }) ?? fail no_page()

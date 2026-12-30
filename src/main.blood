@@ -394,12 +394,13 @@ pub fn converse(a: venacava.app.App, move fd: std.os.Fd) needs { std.sys.Fs, std
     }
 }
 
-/// Clears the trash and other leftovers, once an hour.
-priv fn housekeeping(a: venacava.app.App) needs { std.sys.Fs, std.sys.Clock } {
+/// Clears the trash, earlier versions and other leftovers, once an hour.
+priv fn housekeeping(a: venacava.app.App) needs { std.sys.Fs, std.sys.Clock, venacava.machine.Machine } {
     while true {
         for u in a.store.users() {
             // What can't be done now is tried again in an hour.
             a.store.home(u.name).tidy(venacava.actions.TRASH_DAYS) ?? ()
+            a.store.forget_deleted(u.name) ?? ()
         }
         a.shelves.rest()
         std.sys.Clock.sleep(std.time.Duration { ns: 3_600_000_000_000 })

@@ -493,7 +493,7 @@ priv fn Keeper.worked(mut k: Keeper, path: str, line: str) needs { std.sys.Stdio
 priv fn meaning(status: u16) -> str {
     match status {
         400 => "the disk of the server doesn't take that name, or has it in other letters"
-        403 => "the server isn't allowed to change that"
+        403 => "it is in a folder that is only shared to be looked at, or the server isn't allowed to change it"
         413 => "that is too large for what stands in front of the server"
         423 => "somebody else is working on that file"
         507 => "the disk of the server is full"
@@ -649,6 +649,16 @@ priv fn Keeper.remove_there(mut k: Keeper, mut rows: Vec<venacava.sync_plan.Row>
     let status = k.tell_server("DELETE", url(path), only)?
     k.step()?
     if status == 412 { return false }
+    if status == 403 && rows[i].here.is_none() {
+        // Trying again is no use. With nothing remembered about it, the next round fetches it.
+        k.tell("$path: comes back, as ${meaning(status)}")
+        for j in i..rows.len() {
+            if j > i && !venacava.sync_plan.is_below(rows[j].path, path) { break }
+            k.forget(mut rows[j])
+        }
+        k.now.again = true
+        return false
+    }
     if status >= 300 && status != 404 {
         k.resent(path, "can't be deleted: ${meaning(status)}", status == 500)
         return false

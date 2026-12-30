@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 anartz
-/// Who may come in, and to what: accounts, sessions, passwords for devices and shared links.
+/// Who may come in, and to what: accounts, sessions, passwords for devices, shared links and the
+/// folders that people at home have in common.
 /// All of it is one JSON file, which is written anew whenever something changes.
 namespace venacava.store
 
@@ -46,12 +47,29 @@ pub struct Share {
     pub made: i64
 }
 
+/// A folder of one user that another one has among theirs as well.
+@derive(std.Json)
+pub struct Common {
+    pub id: str
+    pub owner: str
+    /// Where it is among the files of its owner.
+    pub place: str
+    pub with: str
+    /// What it is called at the top of the other one's files.
+    pub name: str
+    /// Whether the other one may change what is in it.
+    pub edit: bool
+    pub made: i64
+}
+
 @derive(std.Json)
 priv struct Saved {
     version: u64
     users: Vec<User>
     sessions: Vec<Session>
     shares: Vec<Share>
+    /// Files from before there were such folders don't have this.
+    folders: Vec<Common> = []
 }
 
 /// How often somebody failed to sign in, and until when they have to wait.
@@ -240,7 +258,18 @@ pub fn Store.is_new(s: Store) -> bool { s.live.with { mut live => live.saved.use
 
 pub fn Store.users(s: Store) -> Vec<User> { s.live.with { mut live => live.saved.users.clone() } }
 
-pub fn Store.home(s: Store, user: str) -> venacava.files.Home { venacava.files.Home.of(s.data, user) }
+/// The files of a user, with the folders that others share with them.
+pub fn Store.home(s: Store, user: str) -> venacava.files.Home {
+    let home = venacava.files.Home.of(s.data, user)
+    let theirs = s.commons_with(user)
+    if theirs.is_empty() { return home }
+    let joined: Vec<venacava.files.Joined> = []
+    for x in theirs {
+        let place = venacava.paths.Place.parse(x.place) ?? continue
+        joined.push(venacava.files.Joined { name: x.name.clone(), owner: x.owner.clone(), place, edit: x.edit })
+    }
+    home.with(joined)
+}
 
 /// Makes an account. `first` is for the first one only, and fails once there is any.
 pub fn Store.add_user(s: Store, name: str, password: str, admin: bool, first: bool)
@@ -261,6 +290,7 @@ pub fn Store.add_user(s: Store, name: str, password: str, admin: bool, first: bo
 
 /// Closes an account. The files go aside and aren't deleted.
 pub fn Store.remove_user(s: Store, name: str) needs { std.sys.Fs, std.sys.Clock } fails { Trouble } {
+    let ended: Vec<Common> = []
     s.change { mut saved =>
         let admins: u64 = 0
         let found = false
@@ -272,8 +302,11 @@ pub fn Store.remove_user(s: Store, name: str) needs { std.sys.Fs, std.sys.Clock 
         saved.users.retain { u => u.name != name }
         saved.sessions.retain { x => x.user != name }
         saved.shares.retain { x => x.user != name }
+        ended = saved.folders.filter { x => x.owner == name }
+        saved.folders.retain { x => x.owner != name && x.with != name }
     }?
     s.forget(name)
+    for x in ended { s.home(x.with).clear_room_of(x.name) }
     std.sys.Fs.create_dir_mode("${s.data}/removed", 0o700) ?? ()
     std.sys.Fs.rename("${s.data}/users/$name", "${s.data}/removed/$name-${now()}") catch { std.sys.IoError { .. } => fail Trouble.NotSaved }
 }
@@ -515,7 +548,7 @@ pub fn Store.remove_share(s: Store, user: str, token: str) needs { std.sys.Fs } 
 /// The links of a user, the latest first. With a `place`, only those to it.
 pub fn Store.shares(s: Store, user: str, place: Option<venacava.paths.Place>) -> Vec<Share> needs { std.sys.Clock } {
     let time = now()
-    let out: Vec<Share> = s.live.with { mut live => live.saved.shares.filter { x => x.user == user && (x.until == 0 || x.until > time) } }
+    let out: Vec<Share> = s.live.with { mut live => live.saved.shares.filter { x => x.user == user && (x.until == 0 || x.until > time) && !x.place.starts_with(DELETED) } }
     if place is .Some(p) { out.retain { x => x.place == p.text() } }
     out.reverse()
     out
@@ -546,20 +579,134 @@ pub fn Share.pass(x: Share) -> str {
     std.enc.hex_str(hash)
 }
 
-/// Lets the links to something, or to what is in it, follow it to its new place.
+/// Lets the links to something, or to what is in it, follow it to its new place. So do the folders
+/// that others have in common with the user, and the user's name for one of theirs.
 pub fn Store.follow(s: Store, user: str, from: venacava.paths.Place, to: venacava.paths.Place) needs { std.sys.Fs } fails { Trouble } {
+    let home = s.home(user)
+    if home.joined_at(from) is .Some(j) {
+        return s.change { mut saved =>
+            for i in 0..saved.folders.len() {
+                if saved.folders[i].with == user && saved.folders[i].name == j.name { saved.folders[i].name = to.text().to_owned() }
+            }
+        }?
+    }
+    let old = home.real(from)
+    let new = home.real(to)
+    let owner = if old.by is .Some(j) { j.owner.clone() } else { user.clone() }
+    // What goes to somebody else's files is out of reach for the links of its old owner.
+    if owner != (if new.by is .Some(j) { j.owner.clone() } else { user.clone() }) { return }
+    s.follow_in(owner, old.place, new.place)?
+}
+
+/// The same for places that `owner` sees as they are here.
+priv fn Store.follow_in(s: Store, owner: str, from: venacava.paths.Place, to: venacava.paths.Place) needs { std.sys.Fs } fails { Trouble } {
     let any = s.live.with { mut live =>
-        for x in live.saved.shares {
-            if x.user == user && (venacava.paths.Place.parse(x.place) ?? continue).is_within(from) { return true }
-        }
+        for x in live.saved.shares { if x.user == owner && moved(x.place, from, to).is_some() { return true } }
+        for x in live.saved.folders { if x.owner == owner && moved(x.place, from, to).is_some() { return true } }
         false
     }
     if !any { return }
     s.change { mut saved =>
         for i in 0..saved.shares.len() {
-            if saved.shares[i].user != user { continue }
-            let place = venacava.paths.Place.parse(saved.shares[i].place) ?? continue
-            if place.below(from) is .Some(rest) { saved.shares[i].place = rest.under(to).text().to_owned() }
+            if saved.shares[i].user == owner && moved(saved.shares[i].place, from, to) is .Some(now) { saved.shares[i].place = now }
+        }
+        for i in 0..saved.folders.len() {
+            if saved.folders[i].owner == owner && moved(saved.folders[i].place, from, to) is .Some(now) { saved.folders[i].place = now }
         }
     }?
 }
+
+/// While something is in the trash, what leads to it leads to a place with this name, which is
+/// never there. So something new that gets the old name isn't shared along with it.
+priv const DELETED: str = ".deleted-"
+
+priv fn deleted(id: str) -> venacava.paths.Place fails { Trouble } { venacava.paths.Place.top().join("$DELETED$id") ?? fail Trouble.Missing }
+
+/// Has to be told when something of the user, or in a folder that somebody shares with them, went
+/// to the trash. `id` is what it is called there.
+pub fn Store.put_aside(s: Store, user: str, place: venacava.paths.Place, id: str) needs { std.sys.Fs } fails { Trouble } {
+    let r = s.home(user).real(place)
+    s.follow_in(if r.by is .Some(j) { j.owner.clone() } else { user.clone() }, r.place, deleted(id)?)?
+}
+
+/// And when it came back from there.
+pub fn Store.take_back(s: Store, user: str, id: str, place: venacava.paths.Place) needs { std.sys.Fs } fails { Trouble } {
+    let r = s.home(user).real(place)
+    s.follow_in(if r.by is .Some(j) { j.owner.clone() } else { user.clone() }, deleted(id)?, r.place)?
+}
+
+/// Ends what leads to things that the user had in the trash and that are gone for good.
+pub fn Store.forget_deleted(s: Store, user: str) needs { std.sys.Fs } fails { Trouble } {
+    let home = venacava.files.Home.of(s.data, user)
+    let gone: Vec<str> = []
+    let places: Vec<str> = s.live.with { mut live =>
+        let out: Vec<str> = []
+        for x in live.saved.shares { if x.user == user && x.place.starts_with(DELETED) { out.push(x.place.clone()) } }
+        for x in live.saved.folders { if x.owner == user && x.place.starts_with(DELETED) { out.push(x.place.clone()) } }
+        out
+    }
+    for x in places { if !home.is_in_trash((venacava.paths.Place.parse(x) ?? continue).first()[DELETED.len()..].clone()) { gone.push(x.clone()) } }
+    if gone.is_empty() { return }
+    let ended: Vec<Common> = []
+    s.change { mut saved =>
+        saved.shares.retain { x => x.user != user || !gone.contains(x.place) }
+        ended = saved.folders.filter { x => x.owner == user && gone.contains(x.place) }
+        saved.folders.retain { x => x.owner != user || !gone.contains(x.place) }
+    }?
+    for x in ended { venacava.files.Home.of(s.data, x.with).clear_room_of(x.name) }
+}
+
+/// Where a place is now, if it was moved along with `from`.
+priv fn moved(place: str, from: venacava.paths.Place, to: venacava.paths.Place) -> Option<str> {
+    let rest = (venacava.paths.Place.parse(place)?).below(from)?
+    .Some(rest.under(to).text().to_owned())
+}
+
+// Folders in common
+
+/// Puts a folder of `owner` among the files of `with`, or changes what they may do with it.
+pub fn Store.add_common(s: Store, owner: str, place: venacava.paths.Place, with: str, edit: bool)
+    needs { std.sys.Fs, std.sys.Random, std.sys.Clock } fails { Trouble } {
+    if owner == with || place.is_top() || s.home(owner).way_to(place).is_some() || !(s.users().any { u => u.name == with }) { fail Trouble.Missing }
+    let known = s.change { mut saved =>
+        for i in 0..saved.folders.len() {
+            if saved.folders[i].owner != owner || saved.folders[i].with != with || saved.folders[i].place != place.text() { continue }
+            saved.folders[i].edit = edit
+            return true
+        }
+        false
+    }?
+    if known { return }
+    let id = venacava.files.token(12) catch { _ => fail Trouble.NotSaved }
+    let home = s.home(with)
+    let name = home.make_room_for(place.name()) catch { _ => fail Trouble.NotSaved }
+    errdefer home.clear_room_of(name)
+    let made = now()
+    s.change { mut saved =>
+        // Either of them may have closed the account in the meantime.
+        for who in [owner.clone(), with.clone()] { if !(saved.users.any { u => u.name == who }) { fail Trouble.Missing } }
+        saved.folders.push(Common { id: id.clone(), owner: owner.clone(), place: place.text().to_owned(), with: with.clone(), name: name.clone(), edit, made })
+    }?
+}
+
+/// Ends that, for either of the two. The files stay with their owner.
+pub fn Store.remove_common(s: Store, user: str, id: str) needs { std.sys.Fs } fails { Trouble } {
+    let ended: Vec<Common> = []
+    s.change { mut saved =>
+        ended = saved.folders.filter { x => x.id == id && (x.owner == user || x.with == user) }
+        saved.folders.retain { x => x.id != id || (x.owner != user && x.with != user) }
+    }?
+    for x in ended { venacava.files.Home.of(s.data, x.with).clear_room_of(x.name) }
+}
+
+/// Lets `user` leave the folder that is called `name` among their files.
+pub fn Store.leave(s: Store, user: str, name: str) needs { std.sys.Fs } fails { Trouble } {
+    for x in s.commons_with(user) { if x.name == name { return s.remove_common(user, x.id)? } }
+    fail Trouble.Missing
+}
+
+/// The folders that others share with a user.
+pub fn Store.commons_with(s: Store, user: str) -> Vec<Common> { s.live.with { mut live => live.saved.folders.filter { x => x.with == user } } }
+
+/// The folders that a user shares with others.
+pub fn Store.commons_of(s: Store, user: str) -> Vec<Common> { s.live.with { mut live => live.saved.folders.filter { x => x.owner == user && !x.place.starts_with(DELETED) } } }

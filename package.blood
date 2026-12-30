@@ -12,6 +12,8 @@ Package {
             "CreateFileW", "CloseHandle", "GetLastError", "GetConsoleProcessList", "CreateDirectoryW", "LocalFree", "GetCurrentProcess"
             "OpenProcessToken", "GetTokenInformation", "ConvertStringSecurityDescriptorToSecurityDescriptorW"
             "GetBestInterface", "GetIpAddrTable", "GetDynamicTimeZoneInformation"
+            // How much is free on the disk.
+            "GetDiskFreeSpaceExW", "statvfs"
         ]
         windows: Link { libs: ["advapi32", "iphlpapi"] }
     }

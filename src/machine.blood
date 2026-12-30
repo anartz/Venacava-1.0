@@ -34,6 +34,8 @@ pub service Machine {
     /// The address of this computer in the network with the router, if the system can tell. Others
     /// can belong to virtual networks, which no other device is in.
     fn main_address() -> Option<str>
+    /// How many bytes are free on the disk with that folder, and how many there are in all.
+    fn room(path: str) -> Option<(u64, u64)>
     /// What Windows calls the time zone here, such as `Romance Standard Time` for Madrid and Paris.
     /// Elsewhere that is found in files, see `venacava.moments.name_here`.
     fn zone_name() -> str
@@ -43,9 +45,9 @@ pub service Machine {
 }
 
 /// All that this needs from the system, for `main` and tests.
-pub bundle Own = { std.os.Libc, Kernel, Here }
+pub bundle Own = { std.os.Libc, Volumes, Kernel, Here }
 
-pub layer Here: Machine needs { std.sys.Fs, std.os.Libc, Kernel } {
+pub layer Here: Machine needs { std.sys.Fs, std.os.Libc, Volumes, Kernel } {
     fn writers(path: str) -> Writers {
         if std.os.target() is .Linux { return leased(path) }
         if std.os.target() is .Windows {
@@ -66,6 +68,16 @@ pub layer Here: Machine needs { std.sys.Fs, std.os.Libc, Kernel } {
         if std.os.target() is .Windows { make_own(path)? } else { std.sys.Fs.create_dir_mode(path, 0o700)? }
     }
     fn main_address() -> Option<str> { if std.os.target() is .Windows { address_outwards() } else { .None } }
+    fn room(path: str) -> Option<(u64, u64)> {
+        if std.os.target() is .Linux { return room_on_linux(path) }
+        if std.os.target() is .Windows {
+            let mine: u64 = 0
+            let whole: u64 = 0
+            let free: u64 = 0
+            if Kernel.disk_space(std.sys.to_win32_wide_path(path), mut mine, mut whole, mut free) != 0 { return .Some((mine, whole)) }
+        }
+        .None
+    }
     fn zone_name() -> str {
         if !(std.os.target() is .Windows) { return "" }
         let all: Vec<u8> = Vec.filled(432, 0)
@@ -102,6 +114,25 @@ priv fn leased(path: str) -> Writers needs { std.sys.Fs, std.os.Libc } {
     .Nobody
 }
 
+@target(os: "linux")
+pub shareable extern service Volumes {
+    priv fn figures(@ptr path: [u8], @ptr mut into: [u8]) -> i32 = "statvfs"
+}
+
+/// Reads what `statvfs` tells: how large a piece of the disk is, how many there are, and how many
+/// of them others than the system may still have.
+priv fn room_on_linux(path: str) -> Option<(u64, u64)> needs { Volumes } {
+    let name = std.bytes.Bytes.new()
+    name.push_str(path)
+    name.push_byte(0)
+    let told: Vec<u8> = Vec.filled(256, 0)
+    if Volumes.figures(name.view_of(), mut told) != 0 { return .None }
+    let piece = long_at(told, 8)
+    .Some((piece * long_at(told, 32), piece * long_at(told, 16)))
+}
+
+priv fn long_at(raw: [u8], at: u64) -> u64 { word_at(raw, at).to_u64() | word_at(raw, at + 4).to_u64() << 32 }
+
 // Windows
 
 @target(os: "windows")
@@ -118,6 +149,7 @@ pub shareable extern service Kernel {
     priv fn read_rules(@ptr text: [u16], revision: u32, mut descriptor: u64, size: u64) -> i32 = "ConvertStringSecurityDescriptorToSecurityDescriptorW"
     priv fn best_interface(address: u32, mut index: u32) -> u32 = "GetBestInterface"
     priv fn address_table(@ptr mut into: [u8], mut size: u32, sorted: i32) -> u32 = "GetIpAddrTable"
+    priv fn disk_space(@ptr path: [u16], mut mine: u64, mut whole: u64, mut free: u64) -> i32 = "GetDiskFreeSpaceExW"
     priv fn time_zone(@ptr mut into: [u8]) -> u32 = "GetDynamicTimeZoneInformation"
 }
 
