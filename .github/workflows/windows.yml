@@ -1,0 +1,62 @@
+# Tests Vena Cava on Windows, builds it there and tries the program out.
+name: Windows
+
+on:
+  # The button "Run workflow" on the page of the workflow.
+  workflow_dispatch:
+  push:
+    branches: [windows]
+
+permissions:
+  contents: write
+
+jobs:
+  windows:
+    strategy:
+      fail-fast: false
+      matrix: { os: [windows-2025, windows-2022] }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    steps:
+      - run: git config --global core.autocrlf false
+      - uses: actions/checkout@v4
+      - name: Blood 0.0.28
+        shell: pwsh
+        run: |
+          curl.exe -fsSL --retry 5 -o "$env:RUNNER_TEMP\install.ps1" https://raw.githubusercontent.com/anomalyco/blood/v0.0.28/tools/install/install.ps1
+          & "$env:RUNNER_TEMP\install.ps1" -Version 0.0.28 -InstallRoot "$env:RUNNER_TEMP\blood" -NoPathUpdate
+          "$env:RUNNER_TEMP\blood\bin" >> $env:GITHUB_PATH
+      - run: blood --version
+      - run: blood check --all-errors
+      - name: Build it
+        run: |
+          $env:BLOOD_CPU = "x86-64"
+          blood build venacava.main --opt s -o venacava.exe
+          if ($LASTEXITCODE) { exit 1 }
+          (Get-Item venacava.exe).Length
+          python -I -c "import re; print(sorted(set(x.lower() for x in re.findall(rb'[\w.-]+\.dll', open('venacava.exe','rb').read(), re.I))))"
+          .\venacava.exe --help
+      - name: Try it out
+        if: ${{ !cancelled() }}
+        run: python -I -u check\server.py 8471 "$PWD\venacava.exe"
+      - name: Earlier versions and folders in common
+        if: ${{ !cancelled() }}
+        run: python -I -u check\family.py 8472 "$PWD\venacava.exe"
+      - name: Tasks
+        if: ${{ !cancelled() }}
+        run: python -I -u check\tasks.py 8473 "$PWD\venacava.exe"
+      - name: Its tests
+        if: ${{ !cancelled() }}
+        run: blood test
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() }}
+        with: { name: 'venacava-${{ matrix.os }}', path: venacava.exe, retention-days: 5 }
+      # The program that was just tested, so that it can go into a download.
+      - name: Keep the program
+        if: matrix.os == 'windows-2022' && github.ref == 'refs/heads/windows'
+        run: |
+          mkdir -Force built > $null; copy venacava.exe built\venacava.exe
+          (Get-FileHash built\venacava.exe).Hash
+          git config user.name anartz; git config user.email 44857693+anartz@users.noreply.github.com
+          git add -f built/venacava.exe; git commit -qm "The program for Windows, as it was built and tested"; git push -q
+          if ($LASTEXITCODE) { exit 1 }
