@@ -14,7 +14,7 @@ pub struct View {
 }
 
 @derive(Copy, Eq)
-pub enum Tab { Files, Photos, Calendar, Contacts, Links, Trash, Settings }
+pub enum Tab { Files, Photos, Calendar, Contacts, Tasks, Links, Trash, Settings }
 
 pub const VERSION: str = "0.1.0"
 
@@ -95,19 +95,21 @@ priv fn View.tab(v: View, now: Tab, tab: Tab, url: str, icon: venacava.look.Icon
 /// Those that have no room of their own in the bar of a phone.
 priv fn View.rest_of_tabs(v: View, tab: Tab) -> html.Html {
     html"""
+    ${v.tab(tab, .Tasks, "/calendar/tasks", .Done, v.say("Tasks", "Tareas"))}
     ${v.tab(tab, .Links, "/links", .Link, v.say("Shared", "Compartido"))}
     ${v.tab(tab, .Trash, "/trash", .Trash, v.say("Trash", "Papelera"))}
     ${v.tab(tab, .Settings, "/settings", .Gear, v.say("Settings", "Ajustes"))}
     """
 }
 
-priv fn is_rest(tab: Tab) -> bool { tab == .Links || tab == .Trash || tab == .Settings }
+priv fn is_rest(tab: Tab) -> bool { tab == .Tasks || tab == .Links || tab == .Trash || tab == .Settings }
 
 /// A page with everything around it.
 pub fn View.page(v: View, tab: Tab, title: str, query: str, body: html.Html) -> html.Html {
-    let where = match tab { .Calendar => "/calendar/search", .Contacts => "/contacts", _ => "/search" }
+    let where = match tab { .Calendar | .Tasks => "/calendar/search", .Contacts => "/contacts", _ => "/search" }
     let what = match tab {
         .Calendar => v.say("Search your events", "Busca en tus eventos")
+        .Tasks => v.say("Search your tasks and events", "Busca en tus tareas y eventos")
         .Contacts => v.say("Search your contacts", "Busca en tus contactos")
         _ => v.say("Search your files", "Busca en tus archivos")
     }
@@ -161,6 +163,9 @@ pub fn notice(lang: venacava.lang.Lang, code: str) -> Option<str> {
         "moved" => .Some(lang.say("Moved.", "Movido."))
         "copied" => .Some(lang.say("Copied.", "Copiado."))
         "trashed" => .Some(lang.say("Moved to the trash.", "Enviado a la papelera."))
+        "done" => .Some(lang.say("Done.", "Hecha."))
+        "next" => .Some(lang.say("Done. The next time is on the list already.", "Hecha. La próxima vez ya está en la lista."))
+        "undone" => .Some(lang.say("It is to be done again.", "Vuelve a estar pendiente."))
         "theirs" => .Some(lang.say("Deleted. It is in the trash of whoever shares the folder.", "Borrado. Está en la papelera de quien comparte la carpeta."))
         "left" => .Some(lang.say("You left the folder. Everything in it stays with whoever shared it.", "Has salido de la carpeta. Todo lo que hay en ella sigue con quien la compartía."))
         "common" => .Some(lang.say("The folder is now among their files too.", "La carpeta ya está también entre sus archivos."))

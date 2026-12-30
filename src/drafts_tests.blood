@@ -2,18 +2,18 @@
 // Copyright (C) 2026 anartz
 namespace venacava.drafts
 
-priv const HOUR: i64 = 3600
+pub const HOUR: i64 = 3600
 
-priv fn at(month: i64, day: i64, hour: i64) -> i64 { venacava.days.number(2026, month, day) * DAY + hour * HOUR }
+pub fn at(month: i64, day: i64, hour: i64) -> i64 { venacava.days.number(2026, month, day) * DAY + hour * HOUR }
 
-priv fn hand() -> Hand { Hand { zone: "", here: venacava.zone.Zone.utc(), now: at(1, 1, 0) } }
+pub fn hand() -> Hand { Hand { zone: "", here: venacava.zone.Zone.utc(), now: at(1, 1, 0) } }
 
 priv fn event(lines: str, more: str) -> str {
     "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\nUID:one\r\n${lines}X-KEEP;A=b:me\r\nBEGIN:VALARM\r\nX-ID:7\r\nACTION:DISPLAY\r\nTRIGGER:-PT15M\r\nEND:VALARM\r\nEND:VEVENT\r\n${more}END:VCALENDAR\r\n"
 }
 
 /// The lines that a change brought, and those that it took away.
-priv fn difference(a: str, b: str) -> str {
+pub fn difference(a: str, b: str) -> str {
     let old = a.split("\r\n")
     let new = b.split("\r\n")
     let out: Vec<str> = []

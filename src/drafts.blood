@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 anartz
-/// An event as its form shows it, and how its file changes when somebody saves the form. Lines
+/// An event or a task as its form shows it, and how its file changes when somebody saves the form. Lines
 /// that the form knows nothing about stay as they are.
 namespace venacava.drafts
 
@@ -10,9 +10,14 @@ pub struct Draft {
     pub notes: str
     /// It is about whole days.
     pub day: bool
-    /// What the clock here shows, in seconds. The end of whole days is the last of them.
+    /// What the clock here shows, in seconds. The end of whole days is the last of them. A task
+    /// is due at its end.
     pub from: i64
     pub to: i64
+    /// Only tasks can be without a date.
+    pub dated: bool = true
+    /// How urgent a task is: from 1, the most urgent, to 9. 0 is for those that don't tell.
+    pub priority: i64 = 0
     /// `never`, `day`, `week`, `month`, `nth` (the second Tuesday), `last` (the last Tuesday) or
     /// `year`. What the form can't show is `kept`.
     pub repeats: str
@@ -58,11 +63,17 @@ pub fn of(mut z: venacava.moments.Zones, s: venacava.lines.Sheet, part: u64) -> 
     d.title = s.plain(part, "SUMMARY").trim().clone()
     d.place = trim_lines(s.plain(part, "LOCATION"))
     d.notes = trim_lines(s.plain(part, "DESCRIPTION"))
-    let x = venacava.events.span(mut z, s, part) ?? return d
+    let task = is_task(s, part)
+    if task { d.priority = std.num.clamp(std.num.parse_i64(s.raw(part, "PRIORITY").trim()) ?? 0, 0, 9) }
+    let x = venacava.events.span(mut z, s, part) ?? {
+        d.dated = !task
+        d.reminder = if s.inside(part, "VALARM").is_empty() { "none" } else { "kept" }
+        return d
+    }
     d.day = x.start.kind is .Day
     if d.day {
         d.from = x.start.clock
-        d.to = x.start.clock + std.num.max(x.length.days + x.length.seconds / DAY - 1, 0) * DAY
+        d.to = x.start.clock + std.num.max(x.length.days + x.length.seconds / DAY - (if task { 0 } else { 1 }), 0) * DAY
     } else {
         d.from = z.clock_here(x.from)
         d.to = z.clock_here(x.end(mut z, s, x.start.clock, x.from))
@@ -81,6 +92,8 @@ pub fn of(mut z: venacava.moments.Zones, s: venacava.lines.Sheet, part: u64) -> 
         d.until = venacava.days.down(t, DAY)
     }
     if s.find(part, "RDATE").is_some() || s.every(part, "RRULE").len() > 1 || r.interval > 999 { return d }
+    // The form of a task shows only when it is due.
+    if task && venacava.days.down(d.from, DAY) != venacava.days.down(d.to, DAY) { return d }
     d.interval = r.interval
     d.repeats = shape(r, x.start.day())
     if d.repeats == "week" && !r.weekdays.is_empty() {
@@ -142,10 +155,20 @@ priv fn reminder_of(s: venacava.lines.Sheet, part: u64, day: bool) -> str {
     if alarms.is_empty() { return "none" }
     if alarms.len() > 1 { return "kept" }
     let i = s.find(alarms[0], "TRIGGER") ?? return "kept"
-    if std.text.ascii_upper_str(s.lines[i].param("RELATED")) == "END" { return "kept" }
+    // For tasks it is about when they are due, whether they have a beginning or not.
+    let by_end = std.text.ascii_upper_str(s.lines[i].param("RELATED")) == "END"
+    if by_end != is_task(s, part) && (by_end || !starts_when_due(s, part)) { return "kept" }
     let ahead = seconds(s.lines[i].value) ?? return "kept"
     for m in MINUTES { if seconds(trigger(m, day)) == .Some(ahead) { return "$m" } }
     "kept"
+}
+
+pub fn is_task(s: venacava.lines.Sheet, part: u64) -> bool { s.parts[part].name == "VTODO" }
+
+priv fn starts_when_due(s: venacava.lines.Sheet, part: u64) -> bool {
+    let start = venacava.events.moment(s, part, "DTSTART") ?? return true
+    let due = venacava.events.moment(s, part, "DUE") ?? return s.find(part, "DURATION").is_none()
+    start == due
 }
 
 // Writing
@@ -158,11 +181,13 @@ pub struct Hand {
     pub now: i64
 }
 
-priv fn Hand.stamp(h: Hand) -> str { "${venacava.moments.clock_text(h.now)}Z" }
+pub fn Hand.stamp(h: Hand) -> str { "${venacava.moments.clock_text(h.now)}Z" }
 
-/// A new event.
-pub fn Hand.fresh(h: Hand, mut z: venacava.moments.Zones, new: Draft, uid: str) -> Vec<u8> needs { std.sys.Fs } fails { venacava.lines.Unreadable } {
-    let text = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//Vena Cava//EN\r\nBEGIN:VEVENT\r\nUID:$uid\r\nCREATED:${h.stamp()}\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
+/// A new event or task.
+pub fn Hand.fresh(h: Hand, mut z: venacava.moments.Zones, new: Draft, uid: str, task: bool = false) -> Vec<u8> needs { std.sys.Fs } fails { venacava.lines.Unreadable } {
+    let kind = if task { "VTODO" } else { "VEVENT" }
+    let state = if task { "STATUS:NEEDS-ACTION\r\n" } else { "" }
+    let text = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//Vena Cava//EN\r\nBEGIN:$kind\r\nUID:$uid\r\nCREATED:${h.stamp()}\r\n${state}END:$kind\r\nEND:VCALENDAR\r\n"
     let s = venacava.lines.Sheet.read(text)?
     h.changed(mut z, s, 1, new)?
 }
@@ -196,14 +221,30 @@ pub fn Hand.changed(h: Hand, mut z: venacava.moments.Zones, s: venacava.lines.Sh
     }
     for c in words { changes.push(c.clone()) }
 
+    let task = is_task(s, part)
+    let ends = if task { "DUE" } else { "DTEND" }
+    if task && urgency(old.priority) != urgency(new.priority) { changes.push(change("PRIORITY", if new.priority == 0 { [] } else { ["PRIORITY:${new.priority}"] })) }
+    if task && !new.dated {
+        let drop: Vec<u64> = []
+        if old.dated {
+            for name in ["DTSTART", "DUE", "DURATION", "RRULE", "RDATE", "EXDATE", "EXRULE"] { changes.push(change(name, [])) }
+            for p in venacava.events.parts(s) { if p != part { drop.push(p) } }
+            // Without a date there is nothing to be reminded of.
+            for p in s.inside(part, "VALARM") { drop.push(p) }
+        }
+        return s.changed(part, changes, { i => stale.contains(s.lines[i].name) }, drop)
+    }
+
     let moved = was.is_none() || old.day != new.day || old.from != new.from
+    // A task may tell only when it is due, unless it repeats.
+    let begins = !task || s.find(part, "DTSTART").is_some() || new.repeats != "never"
     let start = if x is .Some(y) && !moved { y.start.clone() } else { h.moment(mut z, s, new.day, new.from, was) }
-    if moved { changes.push(change("DTSTART", [start.line("DTSTART")])) }
+    if begins && (moved || s.find(part, "DTSTART").is_none()) { changes.push(change("DTSTART", [start.line("DTSTART")])) }
     if moved || old.to != new.to {
-        let like = venacava.events.moment(s, part, "DTEND") ?? start.clone()
-        let end = if new.day { h.moment(mut z, s, true, new.to + DAY, .None) } else { h.moment(mut z, s, false, new.to, .Some(like)) }
+        let like = venacava.events.moment(s, part, ends) ?? start.clone()
+        let end = if new.day { h.moment(mut z, s, true, new.to + (if task { 0 } else { DAY }), .None) } else { h.moment(mut z, s, false, new.to, .Some(like)) }
         // An event that takes no time has no end either.
-        changes.push(change("DTEND", if !new.day && new.to <= new.from { [] } else { [end.line("DTEND")] }))
+        changes.push(change(ends, if !task && !new.day && new.to <= new.from { [] } else { [end.line(ends)] }))
         changes.push(change("DURATION", []))
     }
 
@@ -252,7 +293,8 @@ pub fn Hand.changed(h: Hand, mut z: venacava.moments.Zones, s: venacava.lines.Sh
         for p in s.inside(part, "VALARM") { drop_parts.push(p) }
         if (try std.num.parse_i64(new.reminder)).ok() is .Some(m) {
             let title = if new.title.is_empty() { "Reminder" } else { new.title.clone() }
-            changes.push(change("VALARM", ["BEGIN:VALARM", "ACTION:DISPLAY", "DESCRIPTION:${venacava.lines.escaped(title)}", "TRIGGER:${trigger(m, new.day)}", "END:VALARM"]))
+            let by = if task { ";RELATED=END" } else { "" }
+            changes.push(change("VALARM", ["BEGIN:VALARM", "ACTION:DISPLAY", "DESCRIPTION:${venacava.lines.escaped(title)}", "TRIGGER$by:${trigger(m, new.day)}", "END:VALARM"]))
         }
     }
     let out = s.changed(part, changes, { i => stale.contains(s.lines[i].name) }, drop_parts)
@@ -292,10 +334,11 @@ priv fn Hand.lead(h: Hand, mut z: venacava.moments.Zones, text: Vec<u8>, words: 
             let x = venacava.events.span(mut z, s, p)
             if x is .Some(y) && y.start == id {
                 changes.push(change("DTSTART", [to.line("DTSTART")]))
-                if venacava.events.moment(s, p, "DTEND") is .Some(end) {
+                let ends = if is_task(s, p) { "DUE" } else { "DTEND" }
+                if venacava.events.moment(s, p, ends) is .Some(end) {
                     let by = z.instant(to, s) - z.instant(id, s)
                     let next = if end.kind is .Day { venacava.events.at_clock(end, end.clock + to.clock - id.clock) } else { venacava.events.at_clock(end, z.clock(z.instant(end, s) + by, end, s)) }
-                    if next.kind == to.kind || !(to.kind is .Day) { changes.push(change("DTEND", [next.line("DTEND")])) }
+                    if next.kind == to.kind || !(to.kind is .Day) { changes.push(change(ends, [next.line(ends)])) }
                 }
             }
         }
@@ -432,9 +475,10 @@ pub fn set_apart(mut z: venacava.moments.Zones, s: venacava.lines.Sheet, t: vena
     let source = s.source(t.part)
     let one = venacava.lines.Sheet.read(source)?
     let changes: Vec<venacava.lines.Change> = [change("DTSTART", [t.id.line("DTSTART")])]
-    if venacava.events.moment(s, t.part, "DTEND") is .Some(end) {
+    let ends = if is_task(s, t.part) { "DUE" } else { "DTEND" }
+    if venacava.events.moment(s, t.part, ends) is .Some(end) {
         let to = if end.kind is .Day && t.id.kind is .Day && venacava.events.span(mut z, s, t.part) is .Some(x) { t.id.clock + x.length.days * DAY } else { z.clock(t.to, end, s) }
-        changes.push(change("DTEND", [venacava.events.at_clock(end, to).line("DTEND")]))
+        changes.push(change(ends, [venacava.events.at_clock(end, to).line(ends)]))
     }
     changes.push(change("RECURRENCE-ID", [t.id.line("RECURRENCE-ID")]))
     for name in ["RRULE", "RDATE", "EXDATE", "EXRULE"] { changes.push(change(name, [])) }
@@ -452,7 +496,7 @@ pub fn Hand.without(h: Hand, mut z: venacava.moments.Zones, s: venacava.lines.Sh
     let own: Vec<u64> = if s.find(t.part, "RECURRENCE-ID").is_some() { [t.part] } else { [] }
     let out: Vec<u8> = []
     if venacava.events.main_part(s) is .Some(p) {
-        let start = venacava.events.moment(s, p, "DTSTART") ?? return .None
+        let start = venacava.events.moment(s, p, "DTSTART") ?? venacava.events.moment(s, p, "DUE") ?? return .None
         if s.find(p, "RRULE").is_none() && s.find(p, "RDATE").is_none() && own.is_empty() { return .None }
         let lines: Vec<str> = []
         for i in s.every(p, "EXDATE") { lines.push(s.unfolded(i)) }

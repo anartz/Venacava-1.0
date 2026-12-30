@@ -1,0 +1,142 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 anartz
+/// The tasks in the calendars: their list, their form, and marking them as done.
+namespace venacava.calendar
+
+/// How many tasks the list shows: those to do, and the latest of those that are done.
+priv const MOST_TO_DO: u64 = 1000
+priv const MOST_FINISHED: u64 = 50
+
+/// When a part was marked as done.
+priv fn finished(mut z: venacava.moments.Zones, s: venacava.lines.Sheet, part: u64) -> Option<i64> needs { std.sys.Fs } {
+    let m = venacava.events.moment(s, part, "COMPLETED")?
+    .Some(z.clock_here(z.instant(m, s)))
+}
+
+/// The list of all tasks.
+priv fn tasks(a: venacava.app.App, here: venacava.app.Here, mut c: venacava.wire.Conn, notice: html.Html)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } fails { venacava.wire.Hangup, venacava.app.Stop } {
+    let z = venacava.moments.Zones.new(a.zone)
+    let (cals, items) = look(a, here, { x => x.facts.kind == "VTODO" })?
+    let names = std.BTreeMap<str, str>.new()
+    for (_, x) in items { let _ = names.insert(x.facts.uid.clone(), x.facts.title.clone()) }
+    let open: Vec<venacava.pages.Todo> = []
+    let over: Vec<venacava.pages.Todo> = []
+    for (cal, x) in items {
+        let s = sheet_of(here, cals[cal].id, x.name) ?? continue
+        let part = venacava.events.main_part(s) ?? venacava.events.parts(s)[0]
+        let t = venacava.drafts.next_due(mut z, s)
+        if t is .Some(t) { part = t.part }
+        let todo = venacava.pages.Todo {
+            cal, file: x.name.clone(), title: venacava.events.brief(s.plain(part, "SUMMARY"), 200)
+            dated: t.is_some(), day: false, due: 0, repeats: repeats(s), priority: std.num.clamp(std.num.parse_i64(s.raw(part, "PRIORITY").trim()) ?? 0, 0, 9)
+            done: venacava.drafts.is_over(s, part), finished: finished(mut z, s, part) ?? 0, whole: names.get_cloned(parent(s, part)) ?? ""
+        }
+        if t is .Some(t) {
+            todo.day = t.id.kind is .Day
+            todo.due = z.clock_here(t.to)
+        }
+        if todo.done { over.push(todo) } else { open.push(todo) }
+    }
+    open.sort_by { x, y =>
+        if x.dated != y.dated { return if x.dated { .Less } else { .Greater } }
+        if x.due != y.due { return x.due.cmp(y.due) }
+        // Those that don't tell come after all that do.
+        let by = (if x.priority == 0 { 10 } else { x.priority }).cmp(if y.priority == 0 { 10 } else { y.priority })
+        if by is .Equal { venacava.sorting.by_name(x.title, y.title) } else { by }
+    }
+    over.sort_by { x, y => y.finished.cmp(x.finished) }
+    let count = over.len()
+    over.truncate(MOST_FINISHED)
+    let cut = open.len() > MOST_TO_DO
+    open.truncate(MOST_TO_DO)
+    venacava.app.show(mut c, 200, here.view.tasks(cals, open, over, count, cut, z.clock_here(here.view.now.ns / 1_000_000_000), notice))?
+}
+
+/// What a task is a part of, as some programs have tasks within tasks.
+priv fn parent(s: venacava.lines.Sheet, part: u64) -> str {
+    for i in s.every(part, "RELATED-TO") {
+        let sort = std.text.ascii_upper_str(s.lines[i].param("RELTYPE"))
+        if sort.is_empty() || sort == "PARENT" { return venacava.lines.plain(s.lines[i].value) }
+    }
+    ""
+}
+
+/// The form for a new task.
+priv fn fresh_task(a: venacava.app.App, here: venacava.app.Here, mut c: venacava.wire.Conn, r: venacava.wire.Request)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } fails { venacava.wire.Hangup, venacava.app.Stop } {
+    let (cals, _) = look(a, here, { _ => false })?
+    let d = venacava.drafts.Draft.empty()
+    d.dated = false
+    d.title = venacava.events.brief(r.param("title"), 500)
+    let cal = venacava.pages.home_of_tasks(cals) ?? fail nowhere()
+    let f = venacava.pages.EventForm { was_from: 0, was_to: 0, draft: d, cals, cal, old_cal: "", file: "", etag: "", at: .None, problem: .None, task: true }
+    venacava.app.show(mut c, 200, here.view.task_form(f))?
+}
+
+priv fn nowhere() -> venacava.app.Stop { venacava.app.Stop { status: 409, en: "None of your calendars is for tasks. Create a new one.", es: "Ninguno de tus calendarios es para tareas. Crea uno nuevo." } }
+
+/// What the form of a task sent, and what is wrong with it. `old` is what it showed at first.
+pub fn filled_task(f: venacava.form.Fields, old: venacava.drafts.Draft) -> (venacava.drafts.Draft, Option<venacava.app.Stop>) {
+    let d = venacava.drafts.Draft.empty()
+    d.title = venacava.events.brief(f.get("title"), 2000)
+    d.place = old.place.clone()
+    d.notes = f.get("notes").replace("\r\n", "\n").trim_end().clone()
+    let level = number(f.get("priority")) ?? 0
+    d.priority = if venacava.drafts.urgency(old.priority) == level { old.priority } else { venacava.drafts.urgency(level) }
+    d.dated = !f.get("due_day").trim().is_empty() || !f.get("due_time").trim().is_empty()
+    d.reminder = f.get("reminder")
+    if !(d.reminder == "kept" && old.reminder == "kept") && !(venacava.drafts.MINUTES.any { m => "$m" == d.reminder }) { d.reminder = "none" }
+    let whole = rhythm(f, old, mut d)
+    if d.title.is_empty() && !old.title.is_empty() || d.title.is_empty() && f.get("file").is_empty() { return (d, .Some(wrong("What is to be done? Give it a title.", "¿Qué hay que hacer? Ponle un título."))) }
+    if !d.dated {
+        if d.repeats != "never" { return (d, .Some(wrong("What repeats needs a date to begin with.", "Lo que se repite necesita una fecha para empezar."))) }
+        if d.reminder != "none" && d.reminder != old.reminder { return (d, .Some(wrong("A reminder needs a date.", "Para avisar hace falta una fecha."))) }
+        return (d, .None)
+    }
+    d.day = f.get("due_time").trim().is_empty()
+    let day = day_of(f, "due_day") ?? { return (d, .Some(wrong("A date is missing, or there is no such day.", "Falta una fecha, o ese día no existe."))) }
+    let time: Option<i64> = if d.day { .Some(0) } else { venacava.days.parse_clock(f.get("due_time")) }
+    d.to = day * DAY + (time ?? 0)
+    if time.is_none() { return (d, .Some(wrong("Times are written like 9:30.", "Las horas se escriben como 9:30."))) }
+    // If it tells when to begin, that moves along.
+    d.from = if old.dated && old.day == d.day { old.from + d.to - old.to } else { d.to }
+    if !whole { return (d, .Some(wrong("A date is missing, or there is no such day.", "Falta una fecha, o ese día no existe."))) }
+    d.settle(old)
+    if d.repeats != "never" && d.repeats != "kept" && d.ends == "until" && d.until < venacava.days.down(d.from, DAY) { return (d, .Some(wrong("The last day is before the first.", "El último día es anterior al primero."))) }
+    (d, .None)
+}
+
+/// Marks a task as done, or as not done yet.
+priv fn tick(a: venacava.app.App, here: venacava.app.Here, mut c: venacava.wire.Conn, f: venacava.form.Fields)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } fails { venacava.wire.Hangup, venacava.app.Stop } {
+    let done = !f.get("done").is_empty()
+    let names = (if done { f.get("done") } else { f.get("open") }).split("/")
+    if names.len() != 2 { fail of_shelf(.Missing) }
+    let id = plain(names[0])?
+    let name = plain(names[1])?
+    let z = venacava.moments.Zones.new(a.zone)
+    let undo = ""
+    let again = false
+    {
+        let t = a.shelves.take(here.home, .Calendars, id) catch { e => fail of_shelf(e) }
+        defer a.shelves.give(move t)
+        let data = t.shelf.read(name) catch { e => fail of_shelf(e) }
+        let s = venacava.lines.Sheet.read(data.view_of()) catch { _ => fail of_shelf(.Unreadable) }
+        let parts = venacava.events.parts(s)
+        if parts.is_empty() || !venacava.drafts.is_task(s, parts[0]) { fail of_shelf(.Missing) }
+        let time = venacava.drafts.next_due(mut z, s)
+        let part = match time { .Some(x) => x.part, .None => venacava.events.main_part(s) ?? parts[0] }
+        // Two clicks are one.
+        if venacava.drafts.is_over(s, part) != done {
+            let next = hand(a, here).ticked(mut z, s, time, done) catch { _ => fail of_shelf(.Unreadable) }
+            // What it was before is gone from a task that went on to its next time.
+            if done && repeats(s) { undo = t.shelf.keep_copy(name) catch { e => fail of_shelf(e) } }
+            let _ = t.shelf.put(name, next.view_of(), true) catch { e => fail of_shelf(e) }
+            let now = venacava.lines.Sheet.read(next.view_of()) catch { _ => fail of_shelf(.Unreadable) }
+            again = done && repeats(now)
+        }
+    }
+    let page = if f.get("back") == "page" { "/calendar/event/${names[0]}/${names[1]}" } else { "/calendar/tasks" }
+    venacava.app.go(mut c, "$page?ok=${if again { "next" } else if done { "done" } else { "undone" }}${if undo.is_empty() { "" } else { "&undo=$undo" }}")?
+}
