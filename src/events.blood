@@ -196,6 +196,26 @@ pub fn times(mut z: venacava.moments.Zones, s: venacava.lines.Sheet, from: i64, 
     out
 }
 
+/// The first time of a row after the one at `clock` that ends at `least` or later, with how many
+/// times of its rule come before it.
+pub fn later(mut z: venacava.moments.Zones, s: venacava.lines.Sheet, part: u64, clock: i64, least: i64) -> Option<(i64, i64)> needs { std.sys.Fs } {
+    let x = span(mut z, s, part)?
+    let r = rule(mut z, s, part, x.start)?
+    let gone = gaps(mut z, s, part, x.start)
+    adjust(mut r, x.start.clock)
+    let w = r.walk(x.start.clock, x.start.clock)
+    let before: i64 = 0
+    for _ in 0..MOST_PASSED {
+        let next = w.next()?
+        if next > clock {
+            let at = z.instant(at_clock(x.start, next), s)
+            if x.end(mut z, s, next, at) >= least && !gone.has(at, next) { return .Some((next, before)) }
+        }
+        before += 1
+    }
+    .None
+}
+
 /// If the first time isn't one of the rule, it still is one of those that are counted.
 priv fn adjust(mut r: venacava.repeats.Rule, start: i64) {
     let n = r.count ?? return

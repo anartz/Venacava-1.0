@@ -126,6 +126,15 @@ pub fn Place.parent(p: Place) -> Place {
     }
 }
 
+/// The first name of it, which is at the top. The top has none.
+pub fn Place.first(p: Place) -> str { p.text[0..p.text.find("/") ?? p.text.len()].clone() }
+
+/// What comes after the first name.
+pub fn Place.without_first(p: Place) -> Place {
+    let at = p.text.find("/") ?? return Place.top()
+    Place { text: p.text[at + 1..].clone() }
+}
+
 /// `name` in the folder `p`, if a file can be called that.
 pub fn Place.join(p: Place, name: str) -> Option<Place> {
     if !is_name(name) { return .None }

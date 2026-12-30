@@ -59,6 +59,17 @@ pub const CALENDAR_STYLE: str = """
     .swatches input:checked { background: #ffffff; }
     .swatches label:has(:focus-visible) { outline: 3px solid var(--red); outline-offset: 2px; }
     .event-form .title h1 { flex-basis: 120px; }
+    .tick { display: grid; place-items: center; width: 44px; height: 44px; margin-left: 6px; padding: 0; border: 0; border-radius: 50%; background: none; color: var(--soft); cursor: pointer; flex: none; }
+    .tick:hover { color: var(--red); background: var(--tint); }
+    .event.done + .tick, .done .tick { color: var(--red); }
+    .todo .dot { margin: 0 6px 0 0; width: 9px; height: 9px; }
+    .late { color: var(--red); font-weight: 600; }
+    .todo .in { display: inline-block; width: 100%; }
+    .quick { display: flex; flex-wrap: wrap; gap: 10px; margin-bottom: 18px; }
+    .quick .text { flex: 1 1 150px; width: auto; min-width: 0; }
+    .quick .text.long { flex: 6 1 260px; }
+    .finished { margin-top: 18px; }
+    .finished > summary { min-height: 44px; padding: 10px 4px; font-weight: 600; cursor: pointer; }
     @supports selector(:has(a)) {
       .event-form:has(input[name=day]:checked) .clock { display: none; }
       .repeating:not(:has(option[value=week]:checked)) .weekdays { display: none; }
@@ -87,7 +98,12 @@ pub struct Cal {
     pub hidden: bool
     /// How many entries it has.
     pub count: u64
+    /// Which kinds of entries it takes. None means all.
+    pub parts: Vec<str>
 }
+
+/// Whether events (`VEVENT`) or tasks (`VTODO`) can go there.
+pub fn Cal.takes(c: Cal, kind: str) -> bool { c.parts.is_empty() || c.parts.contains(kind) }
 
 /// The colours to choose from. Other programs can set any, which is kept as it is.
 pub const COLOURS: Vec<(str, str, str)> = [
@@ -271,7 +287,7 @@ priv fn View.cut(v: View, s: Sight) -> html.Html {
 }
 
 /// Which colour is which calendar, and the way to their page.
-priv fn View.legend(v: View, cals: Vec<Cal>) -> html.Html {
+pub fn View.legend(v: View, cals: Vec<Cal>) -> html.Html {
     html"<div class='legend'>${html.each(cals) { c => html"<span class='${if c.hidden { "off" } else { "" }}'><i class='dot c${c.colour}'></i>${c.name}</span>" }}<a class='btn' href='/calendar/calendars'>${venacava.look.Icon.Gear.html()}${v.say("Calendars", "Calendarios")}</a></div>"
 }
 
@@ -368,6 +384,8 @@ pub struct Occasion {
     pub timeless: bool
     /// The day that the row begins.
     pub start: i64
+    /// When a task was done, as the clock here shows it.
+    pub finished: Option<i64>
 }
 
 /// When it is, in words.
@@ -421,9 +439,9 @@ pub fn View.rhythm(v: View, d: venacava.drafts.Draft, start: i64) -> str {
     }
 }
 
-pub fn View.reminder(v: View, minutes: i64, day: bool) -> str {
+pub fn View.reminder(v: View, minutes: i64, day: bool, task: bool = false) -> str {
     if day && minutes < 1440 { return v.say("On the day, at 9:00", "El mismo día, a las 9:00") }
-    if minutes == 0 { return v.say("When it starts", "Cuando empieza") }
+    if minutes == 0 { return if task { v.say("When it is due", "Cuando toca") } else { v.say("When it starts", "Cuando empieza") } }
     let n = (if minutes < 60 { minutes } else if minutes < 1440 { minutes / 60 } else { minutes / 1440 }).to_u64()
     let en = if minutes < 60 { "$n minutes" } else if minutes < 1440 { venacava.lang.count(n, "hour", "hours") } else if n == 7 { "1 week" } else { venacava.lang.count(n, "day", "days") }
     let es = if minutes < 60 { "$n minutos" } else if minutes < 1440 { venacava.lang.count(n, "hora", "horas") } else if n == 7 { "1 semana" } else { venacava.lang.count(n, "día", "días") }
@@ -449,10 +467,11 @@ priv fn View.deeds(v: View, o: Occasion) -> html.Html {
     let pen = html"${venacava.look.Icon.Edit.html()}${v.say("Edit", "Editar")}"
     let bin = html"${venacava.look.Icon.Trash.html()}${v.say("Delete", "Borrar")}"
     if !b.repeats {
-        let edit = html.when(!b.task) { html"<a class='btn' href='/calendar/edit/$url'>$pen</a>" }
-        return html"$edit<form method='post' action='/do/unevent'>$hold<button class='btn danger' name='what' value='all'>$bin</button></form>"
+        let edit = html"<a class='btn' href='/calendar/edit/$url'>$pen</a>"
+        let tick = html.when(b.task) { v.tick_button(b, o.cal.id) }
+        return html"$tick$edit<form method='post' action='/do/unevent'>$hold<button class='btn danger' name='what' value='all'>$bin</button></form>"
     }
-    let edit = html.when(!b.task) {
+    let edit = if b.task { html"${v.tick_button(b, o.cal.id)}<a class='btn' href='/calendar/edit/$url'>$pen</a>" } else {
         html"<details class='menu'><summary class='btn'>$pen</summary><div class='panel'><a class='btn' href='/calendar/edit/$url?at=${b.at}'>${v.say("Only this time", "Solo esta vez")}</a><a class='btn' href='/calendar/edit/$url'>${v.say("All times", "Todas las veces")}</a></div></details>"
     }
     html"$edit<details class='menu'><summary class='btn danger'>$bin</summary><div class='panel'><form method='post' action='/do/unevent'>$hold${hidden("at", "${b.at}")}<button class='btn' name='what' value='one'>${v.say("Only this time", "Solo esta vez")}</button><button class='btn danger' name='what' value='all'>${v.say("All times", "Todas las veces")}</button></form></div></details>"
@@ -466,7 +485,7 @@ pub fn View.occasion(v: View, o: Occasion, notice: html.Html) -> html.Html {
     let bell = match d.reminder {
         "none" => ""
         "kept" => v.say("As it was set up elsewhere", "Como se puso en otro programa")
-        _ => v.reminder(std.num.parse_i64(d.reminder) ?? 0, d.day)
+        _ => v.reminder(std.num.parse_i64(d.reminder) ?? 0, d.day, b.task)
     }
     let state = match o.status {
         "CANCELLED" => v.say("Cancelled", "Cancelado")
@@ -477,9 +496,11 @@ pub fn View.occasion(v: View, o: Occasion, notice: html.Html) -> html.Html {
         _ => ""
     }
     let facts: Vec<html.Html> = []
-    facts.push(fact(if b.task { v.say("Due", "Para") } else { v.say("When", "Cuándo") }, if o.timeless { html"${v.say("No date", "Sin fecha")}" } else { html"<strong>${v.span(b)}</strong>" }))
+    facts.push(fact(if b.task { v.say("Due", "Para") } else { v.say("When", "Cuándo") }, if o.timeless { html"${v.say("No date", "Sin fecha")}" } else if b.task { html"<strong>${v.due(b)}</strong>" } else { html"<strong>${v.span(b)}</strong>" }))
     if !rhythm.is_empty() { facts.push(fact(v.say("Repeats", "Se repite"), html"$rhythm")) }
     if !d.place.is_empty() { facts.push(fact(v.say("Place", "Lugar"), html"<span class='text-of'>${d.place}</span>")) }
+    if b.task && d.priority != 0 { facts.push(fact(v.say("Priority", "Prioridad"), html"${v.urgency(d.priority)}")) }
+    if o.finished is .Some(t) { state = "$state, ${v.lang.short_day(venacava.days.down(t, DAY))}, ${clock(t)}" }
     if !state.is_empty() { facts.push(fact(v.say("State", "Estado"), html"$state")) }
     if !bell.is_empty() { facts.push(fact(v.say("Reminder", "Aviso"), html"$bell")) }
     if !o.guests.is_empty() {
@@ -488,12 +509,11 @@ pub fn View.occasion(v: View, o: Occasion, notice: html.Html) -> html.Html {
     }
     if !d.notes.is_empty() { facts.push(fact(v.say("Notes", "Notas"), html"<span class='text-of'>${d.notes}</span>")) }
     facts.push(fact(v.say("Calendar", "Calendario"), html"<i class='dot c${o.cal.colour}'></i>${o.cal.name}"))
-    let elsewhere = html.when(b.task) { html"<p class='hint'>${v.say("Tasks are changed in the app that they come from.", "Las tareas se cambian en la aplicación de la que vienen.")}</p>" }
-    let back = if o.timeless { "/calendar" } else { "/calendar?day=${venacava.days.text(b.first())}" }
-    v.page(.Calendar, title, "", html"""
-    $notice<nav class="crumbs"><a href="$back">← ${v.say("Calendar", "Calendario")}</a></nav>
+    let back = if b.task { html"<a href='/calendar/tasks'>← ${v.say("Tasks", "Tareas")}</a>" } else if o.timeless { html"<a href='/calendar'>← ${v.say("Calendar", "Calendario")}</a>" } else { html"<a href='/calendar?day=${venacava.days.text(b.first())}'>← ${v.say("Calendar", "Calendario")}</a>" }
+    v.page(if b.task { .Tasks } else { .Calendar }, title, "", html"""
+    $notice<nav class="crumbs">$back</nav>
     <div class="title"><h1>$title</h1><div class="deeds">${v.deeds(o)}</div></div>
-    <section class="card pad"><dl class="facts wide">$facts</dl>$elsewhere</section>
+    <section class="card pad"><dl class="facts wide">$facts</dl></section>
     <p class="hint pad"><a href="/calendar/export/${part(o.cal.id)}/${part(b.file)}">${v.say("Download as .ics", "Descargar en .ics")}</a></p>
     """)
 }
@@ -515,9 +535,10 @@ pub struct EventForm {
     pub was_from: i64
     pub was_to: i64
     pub problem: Option<str>
+    pub task: bool = false
 }
 
-priv fn View.repeating(v: View, d: venacava.drafts.Draft) -> html.Html {
+pub fn View.repeating(v: View, d: venacava.drafts.Draft) -> html.Html {
     let choices: Vec<(str, str)> = [
         ("never", v.say("Never", "Nunca")), ("day", v.say("Every day", "Cada día")), ("week", v.say("Every week", "Cada semana")),
         ("month", v.say("Every month, on the same date", "Cada mes, el mismo día")), ("nth", v.say("Every month, like the second Tuesday", "Cada mes, como el segundo martes")),
@@ -542,6 +563,7 @@ priv fn View.repeating(v: View, d: venacava.drafts.Draft) -> html.Html {
 }
 
 pub fn View.event_form(v: View, f: EventForm) -> html.Html {
+    if f.task { return v.task_form(f) }
     let d = f.draft
     let fresh = f.file.is_empty()
     let from = venacava.days.down(d.from, DAY)
@@ -558,7 +580,7 @@ pub fn View.event_form(v: View, f: EventForm) -> html.Html {
     if d.reminder == "kept" { bells.push(("kept", v.say("As it is now", "Como está ahora"))) }
     for m in venacava.drafts.MINUTES { bells.push(("$m", v.reminder(m, false))) }
     let homes: Vec<(str, str)> = []
-    for c in f.cals { homes.push((c.id.clone(), c.name.clone())) }
+    for c in f.cals { if c.takes("VEVENT") || c.id == f.cal { homes.push((c.id.clone(), c.name.clone())) } }
     let cals = if f.at.is_some() { hidden("cal", f.cal) } else {
         html"<label class='field'>${v.say("Calendar", "Calendario")}${choice("cal", f.cal, homes)}</label>"
     }

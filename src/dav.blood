@@ -10,6 +10,7 @@ namespace venacava.dav
 /// ask for more time while they need it, so locks are only kept in memory.
 priv struct Lock {
     token: str
+    /// Whose files it is in, and where it is there. Several people can have a folder in common.
     user: str
     place: venacava.paths.Place
     /// Whether it also holds for all that is in the folder.
@@ -46,6 +47,17 @@ priv fn Locks.on(l: Locks, user: str, place: venacava.paths.Place, below: bool) 
     }
 }
 
+/// The same for a place as whoever makes a request sees it.
+priv fn locks_on(a: venacava.app.App, call: Call, place: venacava.paths.Place, below: bool) -> Vec<Lock> needs { std.sys.Fs, std.sys.Clock } {
+    let (owner, real) = whose(call, place)
+    a.locks.on(owner, real, below)
+}
+
+priv fn whose(call: Call, place: venacava.paths.Place) -> (str, venacava.paths.Place) needs { std.sys.Fs } {
+    let r = call.home.real(place)
+    (match r.by { .Some(j) => j.owner.clone(), .None => call.user.clone() }, r.place)
+}
+
 /// Whether one of `locks` has that name.
 priv fn names(locks: Vec<Lock>, token: str) -> bool {
     for x in locks { if x.token == token { return true } }
@@ -63,7 +75,7 @@ priv fn of_files(t: venacava.files.Trouble) -> No {
         .Missing => 404
         .Exists => 405
         .BadName => 400
-        .IntoItself | .NotAllowed => 403
+        .IntoItself | .NotAllowed | .OnlyToSee | .IsJoined => 403
         .Full => 507
         .Broken => 500
     } }
@@ -149,16 +161,21 @@ priv fn handle(a: venacava.app.App, mut c: venacava.wire.Conn, r: venacava.wire.
             c.reply(201, venacava.wire.Headers.new(), "")?
         }
         "DELETE" => {
+            // Whoever deletes a folder that somebody shares only leaves it.
+            if call.home.joined_at(call.place) is .Some(j) {
+                a.store.leave(call.user, j.name) catch { _ => fail No { status: 500 } }
+                return c.reply(204, venacava.wire.Headers.new(), "")?
+            }
             may_change(a, call, r, call.place, true)?
             let _ = call.home.stat(call.place) catch { x => fail of_files(x) }
-            throw_away(call.home, call.place)?
+            throw_away(a, call, call.place)?
             c.reply(204, venacava.wire.Headers.new(), "")?
         }
         "MOVE" | "COPY" => transfer(a, mut c, r, call)?
         "LOCK" => lock(a, mut c, r, call)?
         "UNLOCK" => {
             let token = token_in(r.header_or("Lock-Token", "")) ?? fail No { status: 400 }
-            if !names(a.locks.on(call.user, call.place, false), token) { fail No { status: 409 } }
+            if !names(locks_on(a, call, call.place, false), token) { fail No { status: 409 } }
             a.locks.all.with { mut all => all.retain { x => x.token != token } }
             c.reply(204, venacava.wire.Headers.new(), "")?
         }
@@ -181,9 +198,10 @@ pub fn is_litter(name: str) -> bool {
 }
 
 /// Deletes something. It can be brought back from the trash, unless nobody would miss it.
-priv fn throw_away(home: venacava.files.Home, place: venacava.paths.Place) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { No } {
-    let id = home.discard(place) catch { x => fail of_files(x) }
-    if is_litter(place.name()) { home.destroy(id) catch { x => fail of_files(x) } }
+priv fn throw_away(a: venacava.app.App, call: Call, place: venacava.paths.Place) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { No } {
+    if is_litter(place.name()) { return call.home.delete(place) catch { x => fail of_files(x) } }
+    let id = call.home.discard(place) catch { x => fail of_files(x) }
+    a.store.put_aside(call.user, place, id) catch { _ => fail No { status: 500 } }
 }
 
 /// Receives a file.
@@ -267,7 +285,7 @@ priv fn fill(mut c: venacava.wire.Conn, mut file: venacava.files.Incoming) needs
 }
 
 /// Copies or moves something to the address in `Destination`.
-priv fn transfer(a: venacava.app.App, mut c: venacava.wire.Conn, r: venacava.wire.Request, call: Call) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } fails { venacava.wire.Hangup, No } {
+priv fn transfer(a: venacava.app.App, mut c: venacava.wire.Conn, r: venacava.wire.Request, call: Call) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, venacava.machine.Machine, tls.Tls } fails { venacava.wire.Hangup, No } {
     let copy = r.method == "COPY"
     let from = call.place
     let to = destination(r)?
@@ -284,7 +302,13 @@ priv fn transfer(a: venacava.app.App, mut c: venacava.wire.Conn, r: venacava.wir
     let there = !respelt && exists(call.home, to)
     if there {
         if r.header_or("Overwrite", "T") == "F" { fail No { status: 412 } }
-        throw_away(call.home, to)?
+        let old = call.home.stat(to) catch { x => fail of_files(x) }
+        if !e.folder && !old.folder {
+            call.home.move_over(from, to, copy) catch { x => fail of_files(x) }
+            if !copy { a.store.follow(call.user, from, to) catch { _ => fail No { status: 500 } } }
+            return c.reply(204, venacava.wire.Headers.new(), "")?
+        }
+        throw_away(a, call, to)?
     }
     if !copy {
         call.home.rename(from, to) catch { x => fail of_files(x) }
@@ -351,7 +375,7 @@ priv fn conditions(a: venacava.app.App, call: Call, r: venacava.wire.Request) ->
                 about = tagged(word) ?? venacava.paths.Place.top()
                 continue
             }
-            let held = names(a.locks.on(call.user, about, false), word)
+            let held = names(locks_on(a, call, about, false), word)
             if held == negated { all = false }
             if !negated { tokens.push(word) }
             negated = false
@@ -386,12 +410,12 @@ priv fn tagged(url: str) -> Option<venacava.paths.Place> {
 /// Fails if somebody else works on `place`. Whether a name is there at all belongs to the folder
 /// above it, so a lock on that counts too.
 priv fn may_change(a: venacava.app.App, call: Call, r: venacava.wire.Request, place: venacava.paths.Place, below: bool) needs { std.sys.Fs, std.sys.Clock } fails { No } {
-    if place.is_top() { fail No { status: 403 } }
+    if place.is_top() || !call.home.real(place).edit && call.home.joined_at(place).is_none() { fail No { status: 403 } }
     let c = conditions(a, call, r)?
     if !c.hold { fail No { status: 412 } }
-    let locks = a.locks.on(call.user, place, below)
+    let locks = locks_on(a, call, place, below)
     if !exists(call.home, place) || below {
-        for x in a.locks.on(call.user, place.parent(), false) { locks.push(x.clone()) }
+        for x in locks_on(a, call, place.parent(), false) { locks.push(x.clone()) }
     }
     if locks.is_empty() { return }
     // Several can share one lock, and any of theirs will do.
@@ -507,7 +531,7 @@ priv fn push_href(mut out: std.bytes.Bytes, place: venacava.paths.Place, folder:
 
 /// Puts a property of `e` there, with its value unless only the names were asked for. Whether it
 /// has one is the answer.
-priv fn push_property(mut out: std.bytes.Bytes, a: venacava.app.App, user: str, e: venacava.files.Entry, name: str, empty: bool) -> bool needs { std.sys.Clock } {
+priv fn push_property(mut out: std.bytes.Bytes, a: venacava.app.App, call: Call, e: venacava.files.Entry, name: str, empty: bool) -> bool needs { std.sys.Fs, std.sys.Clock } {
     if e.folder && (name == "getcontentlength" || name == "getetag" || name == "getcontenttype") { return false }
     if empty {
         out.push_str("<D:$name/>")
@@ -516,7 +540,7 @@ priv fn push_property(mut out: std.bytes.Bytes, a: venacava.app.App, user: str, 
     out.push_str("<D:$name>")
     match name {
         // From here programs find the calendars and contacts.
-        "current-user-principal" => out.push_str("<D:href>${venacava.caldav.principal(user)}</D:href>")
+        "current-user-principal" => out.push_str("<D:href>${venacava.caldav.principal(call.user)}</D:href>")
         "resourcetype" => if e.folder { out.push_str("<D:collection/>") }
         "getcontentlength" => out.push_u64(e.size)
         "getlastmodified" => out.push_str(http.format_date(e.modified))
@@ -527,14 +551,14 @@ priv fn push_property(mut out: std.bytes.Bytes, a: venacava.app.App, user: str, 
         "supportedlock" => for kind in ["exclusive", "shared"] {
             out.push_str("<D:lockentry><D:lockscope><D:$kind/></D:lockscope><D:locktype><D:write/></D:locktype></D:lockentry>")
         }
-        "lockdiscovery" => for x in a.locks.on(user, e.place, false) { push_lock(mut out, x) }
+        "lockdiscovery" => for x in locks_on(a, call, e.place, false) { push_lock(mut out, call, x) }
         _ => {}
     }
     out.push_str("</D:$name>")
     true
 }
 
-priv fn push_answer(mut out: std.bytes.Bytes, a: venacava.app.App, user: str, e: venacava.files.Entry, ask: Ask, wanted: Vec<Name>) needs { std.sys.Clock } {
+priv fn push_answer(mut out: std.bytes.Bytes, a: venacava.app.App, call: Call, e: venacava.files.Entry, ask: Ask, wanted: Vec<Name>) needs { std.sys.Fs, std.sys.Clock } {
     out.push_str("<D:response>")
     push_href(mut out, e.place, e.folder)
     out.push_str("<D:propstat><D:prop>")
@@ -542,10 +566,10 @@ priv fn push_answer(mut out: std.bytes.Bytes, a: venacava.app.App, user: str, e:
     if ask is .Some {
         for n in wanted {
             let known = n.space == "DAV:" && (KNOWN.contains(" ${n.local} ") || n.local == "current-user-principal")
-            if !known || !push_property(mut out, a, user, e, n.local, false) { missing.push(n.clone()) }
+            if !known || !push_property(mut out, a, call, e, n.local, false) { missing.push(n.clone()) }
         }
     } else {
-        for name in KNOWN.trim().split(" ") { let _ = push_property(mut out, a, user, e, name, ask is .Names) }
+        for name in KNOWN.trim().split(" ") { let _ = push_property(mut out, a, call, e, name, ask is .Names) }
     }
     out.push_str("</D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat>")
     if !missing.is_empty() { push_names(mut out, missing, 404) }
@@ -587,9 +611,9 @@ priv fn find(a: venacava.app.App, mut c: venacava.wire.Conn, r: venacava.wire.Re
         return send_xml(mut c, 403, out)?
     }
     out.push_str("<D:multistatus xmlns:D=\"DAV:\">\n")
-    push_answer(mut out, a, call.user, e, ask, wanted)
+    push_answer(mut out, a, call, e, ask, wanted)
     if depth != "0" && e.folder {
-        for x in (call.home.list(call.place) catch { t => fail of_files(t) }) { push_answer(mut out, a, call.user, x, ask, wanted) }
+        for x in (call.home.list(call.place) catch { t => fail of_files(t) }) { push_answer(mut out, a, call, x, ask, wanted) }
     }
     out.push_str("</D:multistatus>\n")
     send_xml(mut c, 207, out)?
@@ -630,7 +654,7 @@ priv fn patch(a: venacava.app.App, mut c: venacava.wire.Conn, r: venacava.wire.R
 
 // Locking
 
-priv fn push_lock(mut out: std.bytes.Bytes, x: Lock) needs { std.sys.Clock } {
+priv fn push_lock(mut out: std.bytes.Bytes, call: Call, x: Lock) needs { std.sys.Clock } {
     let left = (std.num.max(x.until, std.sys.Clock.now()) - std.sys.Clock.now()) / SECOND
     out.push_str("<D:activelock><D:locktype><D:write/></D:locktype><D:lockscope>${if x.shared { "<D:shared/>" } else { "<D:exclusive/>" }}</D:lockscope><D:depth>${if x.deep { "infinity" } else { "0" }}</D:depth>")
     if !x.owner.is_empty() {
@@ -639,15 +663,16 @@ priv fn push_lock(mut out: std.bytes.Bytes, x: Lock) needs { std.sys.Clock } {
         out.push_str("</D:owner>")
     }
     out.push_str("<D:timeout>Second-$left</D:timeout><D:locktoken><D:href>${x.token}</D:href></D:locktoken><D:lockroot>")
-    push_href(mut out, x.place, false)
+    // It can be on a folder above the one that this user sees.
+    push_href(mut out, if x.user == call.user { x.place.clone() } else { call.home.seen(x.user, x.place) ?? call.place.clone() }, false)
     out.push_str("</D:lockroot></D:activelock>")
 }
 
-priv fn send_lock(mut c: venacava.wire.Conn, status: u16, x: Lock) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { venacava.wire.Hangup } {
+priv fn send_lock(mut c: venacava.wire.Conn, status: u16, call: Call, x: Lock) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { venacava.wire.Hangup } {
     let out = std.bytes.Bytes.new()
     out.push_str(HEAD)
     out.push_str("<D:prop xmlns:D=\"DAV:\"><D:lockdiscovery>")
-    push_lock(mut out, x)
+    push_lock(mut out, call, x)
     out.push_str("</D:lockdiscovery></D:prop>\n")
     let h = venacava.wire.Headers.new()
     h.set("Content-Type", "application/xml; charset=utf-8")
@@ -671,14 +696,14 @@ priv fn lock(a: venacava.app.App, mut c: venacava.wire.Conn, r: venacava.wire.Re
     if data.is_empty() {
         // More time for a lock that is there already.
         let wanted = conditions(a, call, r)?
-        for x in a.locks.on(call.user, call.place, false) {
+        for x in locks_on(a, call, call.place, false) {
             if !wanted.tokens.contains(x.token) { continue }
             a.locks.all.with { mut all =>
                 for i in 0..all.len() { if all[i].token == x.token { all[i].until = until } }
             }
             let longer = x.clone()
             longer.until = until
-            return send_lock(mut c, 200, longer)?
+            return send_lock(mut c, 200, call, longer)?
         }
         fail No { status: 412 }
     }
@@ -691,9 +716,10 @@ priv fn lock(a: venacava.app.App, mut c: venacava.wire.Conn, r: venacava.wire.Re
         if x.depth == 3 && above == "lockscope" && x.name.local == "shared" { shared = true }
         if x.depth >= 2 && above == "owner" { owner.push(x.text.trim()) }
     }
-    let held = a.locks.on(call.user, call.place, r.header_or("Depth", "infinity") != "0")
+    let held = locks_on(a, call, call.place, r.header_or("Depth", "infinity") != "0")
     for x in held { if !shared || !x.shared { fail No { status: 423 } } }
     let there = exists(call.home, call.place)
+    if !call.home.real(call.place).edit { fail No { status: 403 } }
     if !there {
         // A name can be reserved before the file is there.
         has_parent(call.home, call.place)?
@@ -702,10 +728,11 @@ priv fn lock(a: venacava.app.App, mut c: venacava.wire.Conn, r: venacava.wire.Re
         let _ = call.home.replace(move file, call.place, .None) catch { x => fail of_files(x) }
     }
     let id = venacava.files.token(16) catch { x => fail of_files(x) }
+    let (owner_of, place) = whose(call, call.place)
     let made = Lock {
         token: "opaquelocktoken:${id[0..8]}-${id[8..12]}-${id[12..16]}-${id[16..20]}-${id[20..32]}"
-        user: call.user.clone()
-        place: call.place.clone()
+        user: owner_of
+        place
         deep: r.header_or("Depth", "infinity") != "0"
         shared
         owner: owner[0..owner.floor_char_boundary(std.num.min(owner.len(), 500))].clone()
@@ -721,5 +748,5 @@ priv fn lock(a: venacava.app.App, mut c: venacava.wire.Conn, r: venacava.wire.Re
         true
     }
     if !first { fail No { status: 423 } }
-    send_lock(mut c, if there { 200 } else { 201 }, made)?
+    send_lock(mut c, if there { 200 } else { 201 }, call, made)?
 }

@@ -66,9 +66,32 @@ pub fn act(a: venacava.app.App, here: venacava.app.Here, mut c: venacava.wire.Co
         "/do/share" => {
             let at = place(f.get("at"))?
             let e = here.home.stat(at) catch { x => fail venacava.app.of_files(x) }
+            if here.home.way_to(at).is_some() { fail venacava.app.Stop { status: 403, en: "Only whoever a folder belongs to can create links to it.", es: "Solo puede crear enlaces a una carpeta la persona a la que pertenece." } }
             let days = std.num.clamp(std.num.parse_i64(f.get("days")) ?? 7, 0, 3650)
             let _ = a.store.add_share(name, at, f.get("password"), days) catch { x => fail venacava.app.of_store(x) }
             venacava.app.go(mut c, "${if e.folder { "/about/" } else { "/files/" }}${at.url()}?ok=shared#share")?
+        }
+        "/do/common" => {
+            let at = place(f.get("at"))?
+            let e = here.home.stat(at) catch { x => fail venacava.app.of_files(x) }
+            if !e.folder { fail venacava.app.of_files(.Missing) }
+            a.store.add_common(name, at, f.get("with"), f.get("edit") == "1") catch { x => fail venacava.app.of_store(x) }
+            venacava.app.go(mut c, "/about/${at.url()}?ok=common#home")?
+        }
+        "/do/uncommon" => {
+            a.store.remove_common(name, f.get("id")) catch { e => fail venacava.app.of_store(e) }
+            venacava.app.go(mut c, "/links?ok=uncommon")?
+        }
+        "/do/version" => {
+            let at = place(f.get("at"))?
+            let back = f.get("what") == "back"
+            if back { here.home.bring_back(at, f.get("id")) catch { e => fail venacava.app.of_files(e) } }
+            else { here.home.forget_version(at, f.get("id")) catch { e => fail venacava.app.of_files(e) } }
+            venacava.app.go(mut c, if back { "/files/${at.url()}?ok=back" } else { "/versions/${at.url()}?ok=gone" })?
+        }
+        "/do/forget" => {
+            here.home.forget_versions() catch { e => fail venacava.app.of_files(e) }
+            venacava.app.go(mut c, "/settings?ok=gone")?
         }
         "/do/unshare" => {
             a.store.remove_share(name, f.get("token")) catch { e => fail venacava.app.of_store(e) }
@@ -119,13 +142,14 @@ pub fn act(a: venacava.app.App, here: venacava.app.Here, mut c: venacava.wire.Co
 
 /// Takes something out of the trash, whatever it is. The answer is the page that shows it now.
 priv fn bring_back(a: venacava.app.App, here: venacava.app.Here, id: str) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { venacava.app.Stop } {
-    let item = here.home.look_up(id) catch { e => fail venacava.app.of_files(e) }
-    if item.what is .Some(what) {
+    // It isn't in this trash if it was deleted in a folder of somebody else.
+    if (try here.home.look_up(id)).ok() is .Some(item) && item.what is .Some(what) {
         let (shelf, name) = a.shelves.bring_back(here.home, id, what) catch { e => fail venacava.calendar.of_shelf(e) }
         if what.sort == "contacts" { return "/contacts" }
         return if name.is_empty() { "/calendar/calendars" } else { "/calendar/event/${venacava.pages.part(shelf)}/${venacava.pages.part(name)}" }
     }
     let at = here.home.restore(id) catch { e => fail venacava.app.of_files(e) }
+    a.store.take_back(here.view.name, id, at) catch { e => fail venacava.app.of_store(e) }
     "/files/${at.parent().url()}"
 }
 
@@ -186,9 +210,16 @@ priv fn pick(a: venacava.app.App, here: venacava.app.Here, mut c: venacava.wire.
         }
         "move" | "copy" => choose(here, mut c, f.get("what") == "copy", picks, folder)?
         "trash" => {
-            let url = "/files/${folder.url()}?ok=trashed"
+            let left = picks.all { p => here.home.joined_at(p).is_some() }
+            let theirs = here.home.way_to(folder).is_some()
+            let url = "/files/${folder.url()}?ok=${if left { "left" } else if theirs { "theirs" } else { "trashed" }}"
             for p in picks {
+                if here.home.joined_at(p) is .Some(j) {
+                    a.store.leave(here.view.name, j.name) catch { e => fail venacava.app.of_store(e) }
+                    continue
+                }
                 let id = here.home.discard(p) catch { e => fail venacava.app.of_files(e) }
+                a.store.put_aside(here.view.name, p, id) catch { e => fail venacava.app.of_store(e) }
                 // For more than that, the way back is the trash.
                 if picks.len() <= 60 { url.push("&undo=$id") }
             }
@@ -202,7 +233,7 @@ priv fn pick(a: venacava.app.App, here: venacava.app.Here, mut c: venacava.wire.
 priv fn choose(here: venacava.app.Here, mut c: venacava.wire.Conn, copy: bool, picks: Vec<venacava.paths.Place>, at: venacava.paths.Place) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { venacava.wire.Hangup, venacava.app.Stop } {
     let folders = here.home.list(at) catch { e => fail venacava.app.of_files(e) }
     // A folder can't go into itself, so that one isn't offered.
-    folders.retain { x => x.folder && !x.is_hidden() && !picks.any { p => p == x.place } }
+    folders.retain { x => x.folder && !x.is_hidden() && !picks.any { p => p == x.place } && venacava.app.access(here.home, x.place).edit }
     folders.sort_by { x, y => venacava.sorting.by_name(x.name, y.name) }
     let texts: Vec<str> = []
     for p in picks { texts.push(p.text().to_owned()) }
@@ -254,6 +285,7 @@ pub fn upload(here: venacava.app.Here, mut c: venacava.wire.Conn, r: venacava.wi
     let folder = venacava.app.place_of(r, "/upload/")?
     let into = here.home.stat(folder) catch { e => fail venacava.app.of_files(e) }
     if !into.folder { fail venacava.app.of_files(.Missing) }
+    if !venacava.app.access(here.home, folder).edit { fail venacava.app.of_files(.OnlyToSee) }
     let reader = venacava.form.Reader.of(r.header_or("Content-Type", "")) ?? fail cut_off()
     let trusted = false
     let count: u64 = 0

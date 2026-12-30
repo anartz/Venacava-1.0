@@ -111,3 +111,112 @@ test "shared links follow what they lead to" {
         assert s.share(t).is_none() && s.share("").is_none()
     }
 }
+
+test "folders in common are given, follow, and end from both sides" {
+    provide { std.sys.Host, venacava.machine.Own } {
+        let dir = std.r#test.TempDir.with_prefix("venacava")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        std.sys.Fs.make_dir_all("${dir.path()}/users")?
+        let s = Store.open(dir.path())?
+        defer Store.close(move s)
+        for who in ["ana", "ben", "eve"] { s.add_user(who, "long enough", who == "ana", who == "ana")? }
+        s.home("ana").make_path(at("home/bills"))?
+        s.home("ben").make_folder(at("bills"))?
+        s.add_common("ana", at("home/bills"), "ben", false)?
+        s.add_common("ana", at("home/bills"), "eve", true)?
+        // Once more only changes what may be done.
+        s.add_common("ana", at("home/bills"), "ben", true)?
+        assert s.commons_of("ana").len() == 2 && s.commons_with("ben").len() == 1
+        let bens = s.commons_with("ben")[0]
+        assert bens.name == "bills (2)" && bens.edit
+        for (owner, place, with) in [("ana", "", "ben"), ("ana", "home", "ana"), ("ana", "home", "zoe"), ("ben", "bills (2)", "eve"), ("ben", "bills (2)/x", "eve")] {
+            assert (try s.add_common(owner, at(place), with, true)) is .Err(Trouble.Missing)
+        }
+        // Its owner moves it, Ben calls it something else, and Eve changes what is in it.
+        s.home("ana").rename(at("home"), at("house"))?
+        s.follow("ana", at("home"), at("house"))?
+        assert s.home("ben").stat(at("bills (2)"))?.folder
+        s.home("ben").rename(at("bills (2)"), at("Ana's"))?
+        s.follow("ben", at("bills (2)"), at("Ana's"))?
+        assert s.home("ben").joined_at(at("Ana's")).is_some() && s.home("eve").joined_at(at("bills")).is_some()
+        s.home("eve").make_folder(at("bills/old"))?
+        let link = s.add_share("ana", at("house/bills/old"), "", 0)?
+        s.home("eve").rename(at("bills/old"), at("bills/2025"))?
+        s.follow("eve", at("bills/old"), at("bills/2025"))?
+        assert (s.share(link) ?? fail std.NotFound {}).place == "house/bills/2025"
+        // What leaves the shared folder leaves the link behind.
+        s.home("eve").rename(at("bills/2025"), at("mine"))?
+        s.follow("eve", at("bills/2025"), at("mine"))?
+        assert (s.share(link) ?? fail std.NotFound {}).place == "house/bills/2025"
+        // It lasts after a restart.
+        let again = Store.open(dir.path())?
+        defer Store.close(move again)
+        assert again.home("ben").joined_at(at("Ana's")).is_some()
+        // Nobody else can end it.
+        s.remove_common("eve", bens.id)?
+        assert s.commons_with("ben").len() == 1
+        assert (try s.leave("ben", "bills")) is .Err(Trouble.Missing)
+        s.leave("ben", "Ana's")?
+        assert s.commons_with("ben").is_empty() && !std.sys.Fs.exists("${dir.path()}/users/ben/files/Ana's")?
+        assert std.sys.Fs.exists("${dir.path()}/users/ana/files/house/bills")?
+        s.add_common("ana", at("house"), "ben", true)?
+        s.remove_common("ana", s.commons_with("ben")[0].id)?
+        assert !std.sys.Fs.exists("${dir.path()}/users/ben/files/house")?
+        // What is in the trash isn't shared, nor is something new with its name.
+        s.add_common("ana", at("house"), "ben", true)?
+        let inner = s.add_share("ana", at("house/bills"), "", 0)?
+        let id = s.home("ana").discard(at("house"))?
+        s.put_aside("ana", at("house"), id)?
+        s.home("ana").make_path(at("house/bills"))?
+        assert (try s.home("ben").stat(at("house"))) is .Err(venacava.files.Trouble.Missing)
+        assert (try s.home("ana").stat(at((s.share(inner) ?? fail std.NotFound {}).place))) is .Err(venacava.files.Trouble.Missing)
+        assert s.commons_of("ana").is_empty() && s.shares("ana", .None).is_empty()
+        let back = s.home("ana").restore(id)?
+        s.take_back("ana", id, back)?
+        assert back.text() == "house (2)" && (s.share(inner) ?? fail std.NotFound {}).place == "house (2)/bills"
+        assert s.home("ben").stat(at("house/bills"))?.folder
+        // Ben deletes something in it and brings it back.
+        let id = s.home("ben").discard(at("house/bills"))?
+        s.put_aside("ben", at("house/bills"), id)?
+        assert s.shares("ana", .None).is_empty()
+        let back = s.home("ben").restore(id)?
+        s.take_back("ben", id, back)?
+        assert (s.share(inner) ?? fail std.NotFound {}).place == "house (2)/bills"
+        let id = s.home("ana").discard(at("house (2)"))?
+        s.put_aside("ana", at("house (2)"), id)?
+        s.forget_deleted("ana")?
+        assert s.share(inner).is_some() && s.commons_with("ben").len() == 1
+        s.home("ana").destroy(id)?
+        s.forget_deleted("ana")?
+        assert s.share(inner).is_none() && s.commons_with("ben").is_empty()
+        assert !std.sys.Fs.exists("${dir.path()}/users/ben/files/house")?
+        // Accounts take theirs along.
+        s.add_common("ben", at("bills"), "ana", true)?
+        s.add_common("eve", at("mine"), "ana", true)?
+        s.remove_user("ben")?
+        assert s.commons_with("ana").len() == 1
+        s.remove_user("eve")?
+        assert s.commons_with("ana").is_empty() && s.commons_of("ana").is_empty()
+        assert std.sys.Fs.list("${dir.path()}/users/ana/files")?.len() == 1
+    }
+}
+
+test "what an earlier release kept is read as before" {
+    provide { std.sys.Host, venacava.machine.Own } {
+        let dir = std.r#test.TempDir.with_prefix("venacava")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        std.sys.Fs.make_dir_all("${dir.path()}/users")?
+        let s = Store.open(dir.path())?
+        defer Store.close(move s)
+        s.add_user("ana", "long enough", true, true)?
+        let file = "${dir.path()}/venacava.json"
+        let text = std.sys.Fs.read_text(file)?
+        assert text.contains("\"folders\"")
+        let old = text.replace(",\"folders\":[]", "").replace(", \"folders\": []", "")
+        assert !old.contains("\"folders\"")
+        std.sys.write_text(file, old)?
+        let again = Store.open(dir.path())?
+        defer Store.close(move again)
+        assert again.users().len() == 1 && again.commons_of("ana").is_empty()
+    }
+}

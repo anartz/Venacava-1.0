@@ -5,13 +5,41 @@
 ///
 ///     data/users/ana/files/...    what Ana sees
 ///     data/users/ana/trash/ID/    `item` is what was thrown away, `from` says where it was
+///     data/users/ana/versions/    what files were before they were replaced, see `versions.blood`
 ///     data/users/ana/tmp/         uploads that aren't complete yet
 ///     data/users/ana/thumbs/      small copies of photos, which can be made again
 ///
 /// Calendars and contacts are beside them, see `shelf.blood`.
+///
+/// What others share with Ana is among her files as well, as a folder at the top. On the disk
+/// there is only an empty one with that name, so that nothing else can be called that.
 namespace venacava.files
 
-pub struct Home { priv root: str }
+pub struct Home {
+    priv data: str
+    priv root: str
+    priv joined: Vec<Joined>
+}
+
+/// A folder of somebody else that is among a user's files.
+pub struct Joined {
+    /// What the user calls it.
+    pub name: str
+    /// Whose it is, and where it is among their files.
+    pub owner: str
+    pub place: venacava.paths.Place
+    /// Whether the user may change what is in it.
+    pub edit: bool
+}
+
+/// What a place comes to: whose files it is in, and where it is there.
+pub struct Real {
+    pub home: Home
+    pub place: venacava.paths.Place
+    pub edit: bool
+    /// The one that leads there, if it is in a folder of somebody else.
+    pub by: Option<Joined>
+}
 
 /// Why something can't be done.
 @derive(Copy, Eq, Show)
@@ -26,6 +54,10 @@ pub enum Trouble {
     /// The disk is full.
     Full
     NotAllowed
+    /// It is in a folder that somebody shares only to be looked at.
+    OnlyToSee
+    /// It is a folder that somebody shares, and not what is in it.
+    IsJoined
     Broken
 }
 
@@ -37,6 +69,8 @@ pub struct Entry {
     pub modified: std.time.Timestamp
     /// Which file it is, whatever its name. A replaced file has another one.
     pub id: u64 = 0
+    /// Empty, unless this is an earlier version of the file. See `versions.blood`.
+    pub version: str = ""
 }
 
 pub fn why(e: std.sys.IoError) -> Trouble {
@@ -52,7 +86,10 @@ pub fn why(e: std.sys.IoError) -> Trouble {
     }
 }
 
-pub fn Home.of(data: str, user: str) -> Home { Home { root: "$data/users/$user" } }
+pub fn Home.of(data: str, user: str) -> Home { Home { data: data.clone(), root: "$data/users/$user", joined: [] } }
+
+/// The same with the folders that others share with the user.
+pub fn Home.with(h: Home, joined: Vec<Joined>) -> Home { Home { data: h.data.clone(), root: h.root.clone(), joined: joined.clone() } }
 
 pub fn Home.files(h: Home) -> str { "${h.root}/files" }
 priv fn Home.trash(h: Home) -> str { "${h.root}/trash" }
@@ -62,7 +99,93 @@ pub fn Home.thumbs(h: Home) -> str { "${h.root}/thumbs" }
 pub fn Home.folder(h: Home, name: str) -> str { "${h.root}/$name" }
 /// A new name for something that isn't complete yet.
 pub fn Home.temporary(h: Home) -> str needs { std.sys.Random } fails { Trouble } { "${h.tmp()}/${token(16)?}" }
-priv fn Home.disk(h: Home, place: venacava.paths.Place) -> str { place.on_disk(h.files()) }
+
+/// Whose a place is. All that is read or written goes through here.
+pub fn Home.real(h: Home, place: venacava.paths.Place) -> Real needs { std.sys.Fs } {
+    match h.way_to(place) {
+        .Some(j) => Real { home: Home.of(h.data, j.owner), place: place.without_first().under(j.place), edit: j.edit, by: .Some(j) }
+        .None => Real { home: h.clone(), place: place.clone(), edit: true, by: .None }
+    }
+}
+
+/// The folder of somebody else that a place is in.
+pub fn Home.way_to(h: Home, place: venacava.paths.Place) -> Option<Joined> needs { std.sys.Fs } {
+    let i = h.which(place) ?? return .None
+    .Some(h.joined[i].clone())
+}
+
+/// Which one that is.
+priv fn Home.which(h: Home, place: venacava.paths.Place) -> Option<u64> needs { std.sys.Fs } {
+    if h.joined.is_empty() || place.is_top() { return .None }
+    let name = place.first()
+    for i in 0..h.joined.len() { if h.joined[i].name == name { return .Some(i) } }
+    // Some disks don't tell `a` from `A`. Then that is the same folder.
+    for i in 0..h.joined.len() {
+        if !std.text.eq_fold(h.joined[i].name, name) { continue }
+        let x = std.sys.Fs.stat("${h.files()}/${h.joined[i].name}") ?? continue
+        let y = std.sys.Fs.stat("${h.files()}/$name") ?? continue
+        if x.inode == y.inode && x.dev == y.dev { return .Some(i) }
+    }
+    .None
+}
+
+/// The folder of somebody else that a place is, if it is one and not something in it.
+pub fn Home.joined_at(h: Home, place: venacava.paths.Place) -> Option<Joined> needs { std.sys.Fs } {
+    if place.is_top() || !place.parent().is_top() { .None } else { h.way_to(place) }
+}
+
+/// Where the user sees what somebody else has at `place`.
+pub fn Home.seen(h: Home, owner: str, place: venacava.paths.Place) -> Option<venacava.paths.Place> {
+    for j in h.joined {
+        if j.owner == owner && place.below(j.place) is .Some(rest) { return .Some(rest.under(venacava.paths.Place.top().join(j.name)?)) }
+    }
+    .None
+}
+
+/// The names of the folders that others share with the user, and where they really are.
+pub fn Home.detours(h: Home) -> Vec<(str, str)> {
+    h.joined.map { j => (j.name.clone(), j.place.on_disk("${h.data}/users/${j.owner}/files")) }
+}
+
+pub fn Home.disk(h: Home, place: venacava.paths.Place) -> str needs { std.sys.Fs } {
+    match h.which(place) {
+        .Some(i) => place.without_first().under(h.joined[i].place).on_disk("${h.data}/users/${h.joined[i].owner}/files")
+        .None => place.on_disk(h.files())
+    }
+}
+
+/// Where something is that is about to be changed, renamed or taken away, if that is all right.
+pub fn Home.to_change(h: Home, place: venacava.paths.Place) -> Real needs { std.sys.Fs } fails { Trouble } {
+    if place.is_top() { fail Trouble.NotAllowed }
+    if h.joined_at(place).is_some() { fail Trouble.IsJoined }
+    let r = h.real(place)
+    if !r.edit { fail Trouble.OnlyToSee }
+    r
+}
+
+/// The same for something that is about to get a name.
+priv fn Home.to_make(h: Home, place: venacava.paths.Place) -> Real needs { std.sys.Fs } fails { Trouble } {
+    if place.is_top() || h.joined_at(place).is_some() { fail Trouble.Exists }
+    h.to_change(place)?
+}
+
+/// Makes the empty folder that keeps a name for one that somebody shares. Answers with the name,
+/// which gets a number if something is called that already.
+pub fn Home.make_room_for(h: Home, name: str) -> str needs { std.sys.Fs } fails { Trouble } {
+    for n in 1..10_000 {
+        let given = venacava.paths.numbered(name, n)
+        match try std.sys.Fs.create_dir("${h.files()}/$given") {
+            .Ok(_) => return given
+            .Err(e) => if !(e.kind is .Exists) { fail why(e) }
+        }
+    }
+    fail Trouble.Exists
+}
+
+/// Takes that folder away again. If somebody put something into it on the disk, it stays.
+pub fn Home.clear_room_of(h: Home, name: str) needs { std.sys.Fs } {
+    if venacava.paths.is_name(name) { std.sys.Fs.remove("${h.files()}/$name") ?? () }
+}
 
 /// Makes the folders of a new user. Nobody else on the computer may look into them.
 pub fn Home.prepare(h: Home) needs { std.sys.Fs } fails { Trouble } {
@@ -149,9 +272,10 @@ pub struct Usage { pub bytes: u64, pub files: u64 }
 
 pub fn Home.usage(h: Home) -> Usage needs { std.sys.Fs } fails { Trouble } {
     let all: Vec<venacava.paths.Place> = []
+    // What others share counts as theirs.
     h.walk(venacava.paths.Place.top()) { place, folder =>
         if !folder { all.push(place.clone()) }
-        true
+        h.joined_at(place).is_none()
     }?
     let sum = Usage { bytes: 0, files: all.len() }
     for place in all {
@@ -274,7 +398,10 @@ priv fn Home.settle(h: Home, from: str, folder: venacava.paths.Place, name: str,
     needs { std.sys.Fs } fails { Trouble } {
     for n in 1..10_000 {
         let place = folder.join(venacava.paths.numbered(name, n)) ?? fail Trouble.BadName
-        let to = h.disk(place)
+        let made = try h.to_make(place)
+        if made is .Err(Trouble.Exists) { continue }
+        let real = made?
+        let to = real.place.on_disk(real.home.files())
         // An empty folder would be replaced without a word.
         if is_folder && (std.sys.Fs.exists(to) ?? false) { continue }
         let there = try {
@@ -290,7 +417,7 @@ priv fn Home.settle(h: Home, from: str, folder: venacava.paths.Place, name: str,
 }
 
 pub fn Home.make_folder(h: Home, place: venacava.paths.Place) needs { std.sys.Fs } fails { Trouble } {
-    if place.is_top() { fail Trouble.Exists }
+    let _ = h.to_make(place)?
     std.sys.Fs.create_dir(h.disk(place)) catch { e => fail why(e) }
 }
 
@@ -299,6 +426,10 @@ pub fn Home.make_path(h: Home, folder: venacava.paths.Place) needs { std.sys.Fs 
     let at = venacava.paths.Place.top()
     for name in folder.names() {
         at = at.join(name) ?? fail Trouble.BadName
+        if h.way_to(at) is .Some(j) {
+            if at.parent().is_top() || (!j.edit && (std.sys.Fs.exists(h.disk(at)) ?? false)) { continue }
+            if !j.edit { fail Trouble.OnlyToSee }
+        }
         std.sys.Fs.create_dir(h.disk(at)) catch {
             std.sys.IoError { kind: .Exists, .. } => {},
             e => fail why(e),
@@ -311,16 +442,28 @@ pub fn Home.rename(h: Home, from: venacava.paths.Place, to: venacava.paths.Place
     if from.is_top() || to.is_top() { fail Trouble.NotAllowed }
     if from == to { return }
     let entry = h.stat(from)?
+    if h.joined_at(from).is_some() { return h.rename_joined(from, to)? }
     let same = h.is_same(from, to)
     if entry.folder && !same && h.is_inside(to, from) { fail Trouble.IntoItself }
+    let old = h.to_change(from)?
+    let new = h.to_make(to)?
     if std.sys.Fs.exists(h.disk(to)) ?? false {
-        if same {
-            std.sys.Fs.rename(h.disk(from), h.disk(to)) catch { e => fail why(e) }
-            return
-        }
-        fail Trouble.Exists
+        if !same { fail Trouble.Exists }
+        std.sys.Fs.rename(h.disk(from), h.disk(to)) catch { e => fail why(e) }
+    } else {
+        h.bring(h.disk(from), h.disk(to), entry.folder)?
     }
-    h.bring(h.disk(from), h.disk(to), entry.folder)?
+    follow(old, new, entry.folder)
+}
+
+/// Another name for a folder that somebody else shares. They keep theirs. `Store.follow` has to
+/// come right after it.
+priv fn Home.rename_joined(h: Home, from: venacava.paths.Place, to: venacava.paths.Place) needs { std.sys.Fs } fails { Trouble } {
+    if !to.parent().is_top() { fail Trouble.IsJoined }
+    let old = from.on_disk(h.files())
+    let new = to.on_disk(h.files())
+    if (std.sys.Fs.exists(new) ?? false) && !std.text.eq_fold(from.text(), to.text()) { fail Trouble.Exists }
+    std.sys.Fs.rename(old, new) catch { e => fail why(e) }
 }
 
 /// Whether two places are one and the same thing, although they are written differently. That is so
@@ -364,7 +507,10 @@ pub fn Home.move_into(h: Home, from: venacava.paths.Place, folder: venacava.path
     if !h.stat(folder)?.folder { fail Trouble.Missing }
     if entry.folder && h.is_inside(folder, from) { fail Trouble.IntoItself }
     if h.is_same(from.parent(), folder) { return from.clone() }
-    h.settle(h.disk(from), folder, entry.name, entry.folder)?
+    let old = h.to_change(from)?
+    let now = h.settle(h.disk(from), folder, entry.name, entry.folder)?
+    follow(old, h.real(now), entry.folder)
+    now
 }
 
 /// Copies something into `folder`. The answer is where the copy is.
@@ -378,6 +524,26 @@ pub fn Home.copy_into(h: Home, from: venacava.paths.Place, folder: venacava.path
     errdefer { std.sys.Fs.remove_tree(tmp) ?? () }
     copy_tree(h.disk(from), tmp, entry.folder)?
     h.settle(tmp, folder, name, entry.folder)?
+}
+
+/// Moves a file to where another one is, or copies it there. What was there is kept as an
+/// earlier version, for that is how many programs save.
+pub fn Home.move_over(h: Home, from: venacava.paths.Place, to: venacava.paths.Place, copy: bool)
+    needs { std.sys.Fs, std.sys.Random, std.sys.Clock, venacava.machine.Machine } fails { Trouble } {
+    let entry = h.stat(from)?
+    if entry.folder || h.stat(to)?.folder || h.is_same(from, to) { fail Trouble.Exists }
+    let path = h.disk(from)
+    if copy {
+        path = "${h.tmp()}/${token(16)?}"
+        errdefer { std.sys.Fs.remove(path) ?? () }
+        copy_tree(h.disk(from), path, false)?
+    } else {
+        let _ = h.to_change(from)?
+    }
+    let result = try h.swap_in(path, to, venacava.machine.Machine.hold(h.disk(to)))
+    // What was to be moved stays where it is if that didn't work.
+    if copy && result.is_err() { std.sys.Fs.remove(path) ?? () }
+    let _ = result?
 }
 
 // Writing
@@ -442,7 +608,9 @@ pub fn Home.keep(h: Home, move f: Incoming, folder: venacava.paths.Place, name: 
 pub fn Home.replace(h: Home, move f: Incoming, place: venacava.paths.Place, modified: Option<std.time.Timestamp>) -> bool
     needs { std.sys.Fs, std.sys.Random, std.sys.Clock, venacava.machine.Machine } fails { Trouble } {
     let path = Incoming.seal(move f)?
-    h.replace_with(path, place, modified, venacava.machine.Machine.hold(h.disk(place)))?
+    errdefer { std.sys.Fs.remove(path) ?? () }
+    if modified is .Some(t) { std.sys.Fs.set_times(path, .Omit, .At(t)) ?? () }
+    h.swap_in(path, place, venacava.machine.Machine.hold(h.disk(place)))?
 }
 
 /// `replace`, if `fits` says yes to what is there at the last moment: somebody else may have
@@ -455,6 +623,7 @@ pub fn Home.replace_if(h: Home, move f: Incoming, place: venacava.paths.Place, m
     errdefer { std.sys.Fs.remove(path) ?? () }
     if modified is .Some(t) { std.sys.Fs.set_times(path, .Omit, .At(t)) ?? () }
     let s = std.sys.Fs.stat(path) catch { e => fail why(e) }
+    let _ = h.to_make(place)?
     let to = h.disk(place)
     let done = turn.with { _ =>
         // Where the system can do that, it keeps others from changing the old file from here on.
@@ -470,7 +639,7 @@ pub fn Home.replace_if(h: Home, move f: Incoming, place: venacava.paths.Place, m
             return Option<bool>.Some(false)
         }
         // Both change places at once. That way it shows if another program was faster still.
-        if (try std.sys.Fs.exchange(path, to)) is .Err(_) { return Option<bool>.Some(h.replace_with(path, place, .None, held)?) }
+        if (try std.sys.Fs.exchange(path, to)) is .Err(_) { return Option<bool>.Some(h.swap_in(path, place, held)?) }
         held.release()
         let was = (try std.sys.Fs.stat(path)).ok()
         let right = if was is .Some(w) { w.inode == e.id && w.len == e.size && w.modified.ns == e.modified.ns } else { false }
@@ -489,27 +658,30 @@ pub fn Home.replace_if(h: Home, move f: Incoming, place: venacava.paths.Place, m
     .Some((there, Entry { name: place.name(), place: place.clone(), folder: false, size: s.len, modified: s.modified, id: s.inode }))
 }
 
-/// Lets go of the version of a file that was replaced, which is at `path` now. Another program on
+/// Puts away the version of a file that was replaced, which is at `path` now. Another program on
 /// this computer may still have it open, and what that writes must not vanish with it. So it goes
-/// to the trash then, where it can go on.
+/// to the trash then, where it can go on, and otherwise to the earlier versions.
 priv fn Home.retire(h: Home, path: str, place: venacava.paths.Place, was: std.sys.Stat) needs { std.sys.Fs, std.sys.Random, std.sys.Clock, venacava.machine.Machine } {
     let free = !(venacava.machine.Machine.writers(path) is .Somebody)
     let now = std.sys.Fs.stat(path) ?? return
-    if free && now.len == was.len && now.modified.ns == was.modified.ns { return std.sys.Fs.remove(path) ?? () }
+    let r = h.real(place)
+    if free && now.len == was.len && now.modified.ns == was.modified.ns {
+        let new = r.place.on_disk(r.home.files())
+        if !is_worth_it(path, now, r.place.name(), new) { return std.sys.Fs.remove(path) ?? () }
+        if r.home.keep_version(path, r.place, now.len) { return }
+    }
     // If not even that can be done, it stays where it is until `tidy` comes.
-    let _ = h.throw(path, false, "from", place.text()) ?? ""
+    let _ = r.home.throw(path, false, "from", r.place.text()) ?? ""
 }
 
-/// Moves the complete file at `path` to `place`. If that can't be done, it is gone. `held` is what
-/// came of holding the file that is at `place`, and ends here.
-priv fn Home.replace_with(h: Home, path: str, place: venacava.paths.Place, modified: Option<std.time.Timestamp>, held: venacava.machine.Held) -> bool
+/// Moves the complete file at `path` to `place`. Whether there was one is the answer. `held` is
+/// what came of holding the file that is at `place`, and ends here.
+pub fn Home.swap_in(h: Home, path: str, place: venacava.paths.Place, held: venacava.machine.Held) -> bool
     needs { std.sys.Fs, std.sys.Random, std.sys.Clock, venacava.machine.Machine } fails { Trouble } {
-    errdefer { std.sys.Fs.remove(path) ?? () }
     let hold = held
     defer hold.release()
-    if place.is_top() { fail Trouble.NotAllowed }
-    if modified is .Some(t) { std.sys.Fs.set_times(path, .Omit, .At(t)) ?? () }
-    let to = h.disk(place)
+    let r = h.to_make(place)?
+    let to = r.place.on_disk(r.home.files())
     let old = (try std.sys.Fs.stat(to)).ok()
     if old is .Some(s) && s.kind is .Dir { fail Trouble.Exists }
     if old.is_some() && (try std.sys.Fs.exchange(path, to)).is_ok() {
@@ -529,7 +701,14 @@ priv fn Home.replace_with(h: Home, path: str, place: venacava.paths.Place, modif
         .Taken => old.is_some()
         .Unknown => old.is_some() && venacava.machine.Machine.writers(to) is .Somebody
     }
-    if busy { let _ = h.throw(to, false, "from", place.text()) ?? "" }
+    let kept = ""
+    if busy {
+        let _ = r.home.throw(to, false, "from", r.place.text()) ?? ""
+    } else if old is .Some(s) && is_worth_it(to, s, r.place.name(), path) {
+        // It gets a second name before the first one goes to the new file.
+        kept = r.home.keep_double(to, r.place, s.len)
+    }
+    errdefer { if !kept.is_empty() { std.sys.Fs.remove(kept) ?? () } }
     let renamed = try std.sys.Fs.rename(path, to)
     if hold is .Got { .. } && renamed is .Err(e) && !is_other_disk(e) {
         // Some disks don't replace what is open, not even if only this program has it open.
@@ -546,6 +725,7 @@ priv fn Home.replace_with(h: Home, path: str, place: venacava.paths.Place, modif
 }
 
 pub fn Home.set_time(h: Home, place: venacava.paths.Place, t: std.time.Timestamp) needs { std.sys.Fs } fails { Trouble } {
+    let _ = h.to_change(place)?
     std.sys.Fs.set_times(h.disk(place), .Omit, .At(t)) catch { e => fail why(e) }
 }
 
@@ -569,9 +749,11 @@ pub fn Home.read_start(h: Home, place: venacava.paths.Place, most: u64) -> std.b
 // Small pictures
 
 /// The file with the small copy of a picture. Another version of the picture gets another one.
-priv fn Home.thumb_path(h: Home, e: Entry) -> str {
-    let hash = std.hash.blake3("${e.place.text().to_owned()}\n${e.modified.ns}\n${e.size}")
-    "${h.thumbs()}/${std.enc.hex_str(hash[0..16])}"
+priv fn Home.thumb_path(h: Home, e: Entry) -> str needs { std.sys.Fs } {
+    // All who may see a picture share one copy.
+    let r = h.real(e.place)
+    let hash = std.hash.blake3("${r.place.text().to_owned()}\n${e.modified.ns}\n${e.size}")
+    "${r.home.thumbs()}/${std.enc.hex_str(hash[0..16])}"
 }
 
 /// The small copy, if there is one. An empty one says that none can be made.
@@ -618,12 +800,15 @@ priv fn is_trash_id(id: str) -> bool {
     true
 }
 
-/// Puts something into the trash. The answer is what brings it back.
+/// Puts something into the trash of whoever it belongs to. The answer is what brings it back.
 pub fn Home.discard(h: Home, place: venacava.paths.Place) -> str
     needs { std.sys.Fs, std.sys.Random, std.sys.Clock } fails { Trouble } {
-    if place.is_top() { fail Trouble.NotAllowed }
+    let r = h.to_change(place)?
     let entry = h.stat(place)?
-    h.throw(h.disk(place), entry.folder, "from", place.text())?
+    let id = r.home.throw(r.place.on_disk(r.home.files()), entry.folder, "from", r.place.text())?
+    // Its earlier versions go along.
+    move_all(r.home.versions_of(r.place, entry.folder), "${r.home.trash()}/$id/versions")
+    id
 }
 
 /// The same for something that isn't one of the user's files, with a note that says what it is.
@@ -682,15 +867,42 @@ pub fn Home.discarded(h: Home) -> Vec<Discarded> needs { std.sys.Fs } fails { Tr
     out
 }
 
-/// Puts something back where it was, with its folder if that is gone too.
+/// Puts something back where it was, with its folder if that is gone too. That can also be
+/// something which the user deleted in a folder of somebody else.
 pub fn Home.restore(h: Home, id: str) -> venacava.paths.Place needs { std.sys.Fs } fails { Trouble } {
-    let item = h.look_up(id)?
+    let (home, owner) = h.trash_with(id)?
+    let item = home.look_up(id)?
     if item.what.is_some() { fail Trouble.NotAllowed }
-    let dir = "${h.trash()}/$id"
-    h.make_path(item.from.parent())?
-    let place = h.settle("$dir/item", item.from.parent(), item.from.name(), item.folder)?
+    let dir = "${home.trash()}/$id"
+    home.make_path(item.from.parent())?
+    let place = home.settle("$dir/item", item.from.parent(), item.from.name(), item.folder)?
+    move_all("$dir/versions", home.versions_of(place, item.folder))
     std.sys.Fs.remove_tree(dir) ?? ()
-    place
+    if owner.is_empty() { place } else { h.seen(owner, place) ?? fail Trouble.Missing }
+}
+
+/// Whose trash has that, as far as the user may take something out of it. The user's own has no
+/// owner here.
+priv fn Home.trash_with(h: Home, id: str) -> (Home, str) needs { std.sys.Fs } fails { Trouble } {
+    if !is_trash_id(id) { fail Trouble.Missing }
+    if std.sys.Fs.exists("${h.trash()}/$id") ?? false { return (h.clone(), "") }
+    for j in h.joined {
+        if !j.edit { continue }
+        let home = Home.of(h.data, j.owner)
+        let item = home.look_up(id) ?? continue
+        // What lay outside of the folder is none of the user's business.
+        if item.what.is_none() && item.from != j.place && item.from.is_within(j.place) { return (home, j.owner.clone()) }
+    }
+    fail Trouble.Missing
+}
+
+/// Whether something is still there that `discard` answered with this for.
+pub fn Home.is_in_trash(h: Home, id: str) -> bool needs { std.sys.Fs } { is_trash_id(id) && (std.sys.Fs.exists("${h.trash()}/$id") ?? true) }
+
+/// Deletes something for good that nobody would miss.
+pub fn Home.delete(h: Home, place: venacava.paths.Place) needs { std.sys.Fs, std.sys.Random, std.sys.Clock } fails { Trouble } {
+    let r = h.to_change(place)?
+    r.home.destroy(h.discard(place)?)?
 }
 
 /// Deletes something in the trash for good.
@@ -707,9 +919,12 @@ pub fn Home.empty_trash(h: Home) needs { std.sys.Fs } fails { Trouble } {
 
 /// Deletes what has been in the trash for `days`, and uploads that never ended.
 /// Small pictures go after three months. They are made again when somebody looks at them.
-pub fn Home.tidy(h: Home, days: i64) needs { std.sys.Fs, std.sys.Clock } fails { Trouble } {
+/// Earlier versions go after as many days as what is in the trash.
+pub fn Home.tidy(h: Home, days: i64) needs { std.sys.Fs, std.sys.Clock, venacava.machine.Machine } fails { Trouble } {
     let day: i64 = 86_400_000_000_000
     let now = std.sys.Clock.wall().ns
+    // Without its empty folder, what somebody shares wouldn't show up in lists.
+    for j in h.joined { std.sys.Fs.create_dir("${h.files()}/${j.name}") ?? () }
     for item in h.discarded()? {
         if now - item.at.ns > days * day { h.destroy(item.id)? }
     }
@@ -723,4 +938,5 @@ pub fn Home.tidy(h: Home, days: i64) needs { std.sys.Fs, std.sys.Clock } fails {
         let s = std.sys.Fs.stat(path) catch { std.sys.IoError { .. } => continue }
         if now - s.modified.ns > 90 * day { std.sys.Fs.remove(path) ?? () }
     }
+    h.tidy_versions(days)
 }

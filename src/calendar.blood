@@ -52,6 +52,8 @@ pub fn page(a: venacava.app.App, here: venacava.app.Here, mut c: venacava.wire.C
         }
         "/search" => search(a, here, mut c, r)?
         "/new" => fresh(a, here, mut c, r)?
+        "/tasks" => tasks(a, here, mut c, notice)?
+        "/tasks/new" => fresh_task(a, here, mut c, r)?
         "/calendars" => {
             let (cals, _) = look(a, here, { _ => false })?
             venacava.app.show(mut c, 200, v.calendars(cals, notice))?
@@ -113,7 +115,7 @@ priv fn look(a: venacava.app.App, here: venacava.app.Here, wanted: venacava.shel
         let hidden = about.hidden ?? false
         let items: Vec<venacava.shelf.Item> = []
         if !hidden { for x in t.shelf.items { if wanted(x) { items.push(x.clone()) } } }
-        let cal = venacava.pages.Cal { id: id.clone(), name: if about.name.is_empty() { id.clone() } else { about.name.clone() }, colour: venacava.pages.colour_of(about.colour), hidden, count: t.shelf.items.len() }
+        let cal = venacava.pages.Cal { id: id.clone(), name: if about.name.is_empty() { id.clone() } else { about.name.clone() }, colour: venacava.pages.colour_of(about.colour), hidden, count: t.shelf.items.len(), parts: about.parts.clone() }
         a.shelves.give(move t)
         all.push((if about.order <= 0 { 1_000_000 } else { about.order }, cal, items))
     }
@@ -166,13 +168,15 @@ priv fn repeats(s: venacava.lines.Sheet) -> bool {
 
 priv fn state(s: venacava.lines.Sheet, part: u64) -> str { std.text.ascii_upper_str(s.raw(part, "STATUS").trim()) }
 
-priv fn is_done(status: str) -> bool { status == "COMPLETED" || status == "CANCELLED" }
-
 priv fn bit_of(mut z: venacava.moments.Zones, s: venacava.lines.Sheet, t: venacava.events.Time, cal: u64, name: str) -> venacava.pages.Bit {
+    let task = venacava.drafts.is_task(s, t.part)
+    let day = t.id.kind is .Day
+    // The day that a task is due belongs to it.
+    let last: i64 = if task && day && t.to > t.from { DAY } else { 0 }
     venacava.pages.Bit {
         cal, file: name.clone(), title: venacava.events.brief(s.plain(t.part, "SUMMARY"), 200), place: venacava.events.brief(s.plain(t.part, "LOCATION"), 200)
-        day: t.id.kind is .Day, from: z.clock_here(t.from), to: z.clock_here(t.to), at: t.at, repeats: repeats(s)
-        task: s.parts[t.part].name == "VTODO", done: is_done(state(s, t.part))
+        day, from: z.clock_here(t.from), to: z.clock_here(t.to) + last, at: t.at, repeats: repeats(s)
+        task, done: task && venacava.drafts.is_over(s, t.part)
     }
 }
 
@@ -216,7 +220,7 @@ priv fn timeless(s: venacava.lines.Sheet, cal: u64, name: str) -> venacava.pages
     let p = venacava.events.main_part(s) ?? venacava.events.parts(s)[0]
     venacava.pages.Bit {
         cal, file: name.clone(), title: venacava.events.brief(s.plain(p, "SUMMARY"), 200), place: venacava.events.brief(s.plain(p, "LOCATION"), 200)
-        day: true, from: 0, to: 0, at: 0, repeats: false, task: s.parts[p].name == "VTODO", done: is_done(state(s, p))
+        day: true, from: 0, to: 0, at: 0, repeats: false, task: venacava.drafts.is_task(s, p), done: venacava.drafts.is_over(s, p)
     }
 }
 
@@ -266,7 +270,9 @@ priv fn occasion(a: venacava.app.App, here: venacava.app.Here, mut c: venacava.w
     let o = open(a, here, id, name)?
     let s = o.sheet
     let z = venacava.moments.Zones.new(a.zone)
-    let time = time_of(mut z, s, number(r.param("at")), here.view.now.ns / 1_000_000_000)
+    let now = here.view.now.ns / 1_000_000_000
+    let next: Option<venacava.events.Time> = if r.param("at").is_empty() && venacava.drafts.is_task(s, venacava.events.parts(s)[0]) { venacava.drafts.next_due(mut z, s) } else { .None }
+    let time = if next.is_some() { next } else { time_of(mut z, s, number(r.param("at")), now) }
     let part = match time { .Some(t) => t.part, .None => venacava.events.main_part(s) ?? venacava.events.parts(s)[0] }
     let draft = venacava.drafts.of(mut z, s, part)
     let start = venacava.days.down(draft.from, DAY)
@@ -289,7 +295,7 @@ priv fn occasion(a: venacava.app.App, here: venacava.app.Here, mut c: venacava.w
         guests.push(venacava.pages.Guest { name: l.param("CN"), mail, answer: std.text.ascii_upper_str(l.param("PARTSTAT")) })
     }
     let bit = match time { .Some(t) => bit_of(mut z, s, t, o.cal, name), .None => timeless(s, o.cal, name) }
-    let page = venacava.pages.Occasion { bit, cal: o.cals[o.cal].clone(), draft, guests, status: state(s, part), timeless: time.is_none(), start }
+    let page = venacava.pages.Occasion { bit, cal: o.cals[o.cal].clone(), draft, guests, status: state(s, part), timeless: time.is_none(), start, finished: finished(mut z, s, part) }
     venacava.app.show(mut c, 200, here.view.occasion(page, notice))?
 }
 
@@ -306,7 +312,7 @@ priv fn fresh(a: venacava.app.App, here: venacava.app.Here, mut c: venacava.wire
     let hour = v.zone.at(v.now).time.hour.to_i64() + 1
     d.from = day * DAY + (if day == v.today() && hour < 24 { hour } else { 9 }) * 3600
     d.to = d.from + 3600
-    let cal = cals[cals.find_index { x => !x.hidden } ?? 0].id.clone()
+    let cal = cals[cals.find_index { x => !x.hidden && x.takes("VEVENT") } ?? 0].id.clone()
     let f = venacava.pages.EventForm { was_from: d.from, was_to: d.to, draft: d, cals, cal, old_cal: "", file: "", etag: "", at: .None, problem: .None }
     venacava.app.show(mut c, 200, v.event_form(f))?
 }
@@ -316,15 +322,16 @@ priv fn edit(a: venacava.app.App, here: venacava.app.Here, mut c: venacava.wire.
     let o = open(a, here, id, name)?
     let z = venacava.moments.Zones.new(a.zone)
     let (old, at) = before(mut z, o.sheet, number(r.param("at")))?
-    let f = venacava.pages.EventForm { was_from: old.from, was_to: old.to, draft: old, cals: o.cals.clone(), cal: id.clone(), old_cal: id.clone(), file: name.clone(), etag: o.etag.clone(), at, problem: .None }
+    let f = venacava.pages.EventForm { was_from: old.from, was_to: old.to, draft: old, cals: o.cals.clone(), cal: id.clone(), old_cal: id.clone(), file: name.clone(), etag: o.etag.clone(), at, problem: .None, task: venacava.drafts.is_task(o.sheet, venacava.events.parts(o.sheet)[0]) }
     venacava.app.show(mut c, 200, here.view.event_form(f))?
 }
 
 /// What the form begins with, and which time it is about if it isn't about all of them.
 priv fn before(mut z: venacava.moments.Zones, s: venacava.lines.Sheet, at: Option<i64>) -> (venacava.drafts.Draft, Option<i64>) needs { std.sys.Fs } fails { venacava.app.Stop } {
     let first = venacava.events.parts(s)[0]
-    if s.parts[first].name != "VEVENT" { fail venacava.app.Stop { status: 409, en: "Tasks are changed in the app that they come from.", es: "Las tareas se cambian en la aplicación de la que vienen." } }
-    if at is .Some(t) && repeats(s) {
+    if s.parts[first].name == "VJOURNAL" { fail venacava.app.Stop { status: 409, en: "Notes of a calendar are changed in the app that they come from.", es: "Las notas de un calendario se cambian en la aplicación de la que vienen." } }
+    // A task that repeats has only one time that matters: the next.
+    if at is .Some(t) && repeats(s) && !venacava.drafts.is_task(s, first) {
         let time = venacava.drafts.time_at(mut z, s, t) ?? fail of_shelf(.Missing)
         return (draft_of(mut z, s, time), .Some(t))
     }
@@ -335,6 +342,35 @@ priv fn wrong(en: str, es: str) -> venacava.app.Stop { venacava.app.Stop { statu
 
 /// The day of a field, if there is such a day.
 priv fn day_of(f: venacava.form.Fields, name: str) -> Option<i64> { sane(venacava.days.parse(f.get(name).trim())?) }
+
+/// Reads how it repeats. The answer is whether the last day of it is there, if it needs one.
+priv fn rhythm(f: venacava.form.Fields, old: venacava.drafts.Draft, mut d: venacava.drafts.Draft) -> bool {
+    let known: Vec<str> = ["day", "week", "month", "nth", "last", "year"]
+    if f.get("repeats") == "kept" && old.repeats == "kept" {
+        d.repeats = "kept"
+        d.interval = old.interval
+        d.weekdays = old.weekdays.clone()
+        d.ends = old.ends.clone()
+        d.count = old.count
+        d.until = old.until
+    } else if known.contains(f.get("repeats")) {
+        d.repeats = f.get("repeats")
+        d.interval = std.num.clamp(number(f.get("interval").trim()) ?? 1, 1, 999)
+        for w in f.every("weekday") {
+            let n = number(w) ?? continue
+            if n >= 0 && n < 7 && !d.weekdays.contains(n) { d.weekdays.push(n) }
+        }
+        d.weekdays.sort()
+        d.ends = match f.get("ends") { "until" => "until", "count" => "count", _ => "never" }
+        d.count = std.num.clamp(number(f.get("count").trim()) ?? 1, 1, 9999)
+        if d.ends == "until" {
+            let last = day_of(f, "until")
+            d.until = last ?? 0
+            return last.is_some()
+        }
+    }
+    true
+}
 
 /// What the form sent, and what is wrong with it. `old` is what it showed at first.
 pub fn filled(f: venacava.form.Fields, old: venacava.drafts.Draft) -> (venacava.drafts.Draft, Option<venacava.app.Stop>) {
@@ -359,30 +395,7 @@ pub fn filled(f: venacava.form.Fields, old: venacava.drafts.Draft) -> (venacava.
     d.reminder = f.get("reminder")
     // Only what was offered.
     if !(d.reminder == "kept" && old.reminder == "kept") && !(venacava.drafts.MINUTES.any { m => "$m" == d.reminder }) && d.reminder != old.reminder { d.reminder = "none" }
-    let known: Vec<str> = ["day", "week", "month", "nth", "last", "year"]
-    if f.get("repeats") == "kept" && old.repeats == "kept" {
-        d.repeats = "kept"
-        d.interval = old.interval
-        d.weekdays = old.weekdays.clone()
-        d.ends = old.ends.clone()
-        d.count = old.count
-        d.until = old.until
-    } else if known.contains(f.get("repeats")) {
-        d.repeats = f.get("repeats")
-        d.interval = std.num.clamp(number(f.get("interval").trim()) ?? 1, 1, 999)
-        for w in f.every("weekday") {
-            let n = number(w) ?? continue
-            if n >= 0 && n < 7 && !d.weekdays.contains(n) { d.weekdays.push(n) }
-        }
-        d.weekdays.sort()
-        d.ends = match f.get("ends") { "until" => "until", "count" => "count", _ => "never" }
-        d.count = std.num.clamp(number(f.get("count").trim()) ?? 1, 1, 9999)
-        if d.ends == "until" {
-            let last = day_of(f, "until")
-            if last.is_none() { no_date = true }
-            d.until = last ?? 0
-        }
-    }
+    if !rhythm(f, old, mut d) { no_date = true }
     if no_date { problem = .Some(wrong("A date is missing, or there is no such day.", "Falta una fecha, o ese día no existe.")) }
     if problem.is_some() { return (d, problem) }
     d.settle(old)
@@ -395,7 +408,9 @@ pub fn filled(f: venacava.form.Fields, old: venacava.drafts.Draft) -> (venacava.
 pub fn act(a: venacava.app.App, here: venacava.app.Here, mut c: venacava.wire.Conn, r: venacava.wire.Request, f: venacava.form.Fields) -> bool
     needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } fails { venacava.wire.Hangup, venacava.app.Stop } {
     match r.path {
-        "/do/event" => save(a, here, mut c, f)?
+        "/do/event" => save(a, here, mut c, f, false)?
+        "/do/task" => save(a, here, mut c, f, true)?
+        "/do/tick" => tick(a, here, mut c, f)?
         "/do/unevent" => remove(a, here, mut c, f)?
         "/do/calendar" => describe(a, here, mut c, f)?
         "/do/uncalendar" => {
@@ -427,7 +442,7 @@ priv fn rewritten(h: venacava.drafts.Hand, mut z: venacava.moments.Zones, s: ven
     h.changed(mut z, s, venacava.events.main_part(s) ?? venacava.events.parts(s)[0], d)?
 }
 
-priv fn save(a: venacava.app.App, here: venacava.app.Here, mut c: venacava.wire.Conn, f: venacava.form.Fields)
+priv fn save(a: venacava.app.App, here: venacava.app.Here, mut c: venacava.wire.Conn, f: venacava.form.Fields, task: bool)
     needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } fails { venacava.wire.Hangup, venacava.app.Stop } {
     let name = f.get("file")
     let old_cal = f.get("old_cal")
@@ -437,6 +452,7 @@ priv fn save(a: venacava.app.App, here: venacava.app.Here, mut c: venacava.wire.
     let opened: Option<Opened> = if name.is_empty() { .None } else { .Some(open(a, here, old_cal, name)?) }
     let at: Option<i64> = .None
     if opened is .Some(o) {
+        if venacava.drafts.is_task(o.sheet, venacava.events.parts(o.sheet)[0]) != task { fail of_shelf(.Missing) }
         let (d, t) = before(mut z, o.sheet, number(f.get("at")))?
         first = d
         at = t
@@ -446,14 +462,14 @@ priv fn save(a: venacava.app.App, here: venacava.app.Here, mut c: venacava.wire.
         first.from = number(was[0]) ?? first.from
         first.to = number(was[1]) ?? first.to
     }
-    let (d, problem) = filled(f, first)
+    let (d, problem) = if task { filled_task(f, first) } else { filled(f, first) }
     let etag = if opened is .Some(o) { o.etag.clone() } else { "" }
     if problem.is_none() && etag != f.get("etag") {
-        problem = .Some(venacava.app.Stop { status: 409, en: "This event was changed elsewhere in the meantime. Save again to put what is here in its place.", es: "Mientras tanto, este evento ha cambiado en otro sitio. Guarda otra vez para dejar lo que hay aquí." })
+        problem = .Some(venacava.app.Stop { status: 409, en: "This was changed elsewhere in the meantime. Save again to put what is here in its place.", es: "Mientras tanto, esto ha cambiado en otro sitio. Guarda otra vez para dejar lo que hay aquí." })
     }
     if problem is .Some(p) {
         let (cals, _) = look(a, here, { _ => false })?
-        let form = venacava.pages.EventForm { draft: d, cals, cal, old_cal, file: name, etag, at, was_from: first.from, was_to: first.to, problem: .Some(here.view.lang.say(p.en, p.es)) }
+        let form = venacava.pages.EventForm { draft: d, cals, cal, old_cal, file: name, etag, at, was_from: first.from, was_to: first.to, problem: .Some(here.view.lang.say(p.en, p.es)), task }
         return venacava.app.show(mut c, p.status, here.view.event_form(form))?
     }
     let h = hand(a, here)
@@ -464,7 +480,7 @@ priv fn save(a: venacava.app.App, here: venacava.app.Here, mut c: venacava.wire.
     } else {
         let uid = new_uid()?
         name = "$uid.ics"
-        h.fresh(mut z, d, uid) catch { _ => fail of_shelf(.Unreadable) }
+        h.fresh(mut z, d, uid, task) catch { _ => fail of_shelf(.Unreadable) }
     }
     {
         let t = a.shelves.take(here.home, .Calendars, to) catch { e => fail of_shelf(e) }
@@ -473,6 +489,7 @@ priv fn save(a: venacava.app.App, here: venacava.app.Here, mut c: venacava.wire.
         if to != old_cal && t.shelf.find(name).is_some() { name = "${new_uid()?}.ics" }
         let _ = t.shelf.put(name, data.view_of(), true) catch { e => fail of_shelf(e) }
     }
+    if task && opened.is_none() { return venacava.app.go(mut c, "/calendar/tasks?ok=saved")? }
     if opened.is_none() { return venacava.app.go(mut c, "/calendar?day=${venacava.days.text(venacava.days.down(d.from, DAY))}&ok=saved")? }
     if to != old_cal {
         let t = a.shelves.take(here.home, .Calendars, old_cal) catch { e => fail of_shelf(e) }
@@ -497,6 +514,7 @@ priv fn remove(a: venacava.app.App, here: venacava.app.Here, mut c: venacava.wir
         left = hand(a, here).without(mut z, o.sheet, t) catch { _ => fail of_shelf(.Unreadable) }
     }
     let one = left.is_some()
+    let page = if venacava.drafts.is_task(o.sheet, venacava.events.parts(o.sheet)[0]) { "/calendar/tasks?" } else { "/calendar?$day" }
     let id = {
         let t = a.shelves.take(here.home, .Calendars, f.get("cal")) catch { e => fail of_shelf(e) }
         defer a.shelves.give(move t)
@@ -509,7 +527,7 @@ priv fn remove(a: venacava.app.App, here: venacava.app.Here, mut c: venacava.wir
             t.shelf.remove(name) catch { e => fail of_shelf(e) }
         }
     }
-    venacava.app.go(mut c, "/calendar?${day}ok=${if one { "less" } else { "trashed" }}&undo=$id")?
+    venacava.app.go(mut c, "${page}ok=${if one { "less" } else { "trashed" }}&undo=$id")?
 }
 
 /// Makes a calendar, or changes its name and colour.

@@ -1,0 +1,189 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 anartz
+/// Tasks, as the form and other programs write them.
+namespace venacava.drafts
+
+priv fn task(lines: str) -> str { "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VTODO\r\nUID:one\r\n${lines}X-KEEP;A=b:me\r\nEND:VTODO\r\nEND:VCALENDAR\r\n" }
+
+priv fn changed_task(text: str, edit: (mut Draft) -> ()) -> str needs { std.sys.Fs } fails { venacava.lines.Unreadable } {
+    let z = venacava.moments.Zones.new(venacava.zone.Zone.utc())
+    let s = venacava.lines.Sheet.read(text)?
+    let part = venacava.events.main_part(s) ?? 0
+    let d = of(mut z, s, part)
+    edit(mut d)
+    difference(text, std.text.from_utf8_lossy(hand().changed(mut z, s, part, d)?))
+}
+
+/// Moves when a task is due, as its form does it.
+priv fn due(mut d: Draft, to: i64) {
+    d.from += to - d.to
+    d.to = to
+}
+
+/// The file after somebody did the task at that moment.
+priv fn done_at(text: str, now: i64) -> str needs { std.sys.Fs } fails { venacava.lines.Unreadable } {
+    let z = venacava.moments.Zones.new(venacava.zone.Zone.utc())
+    let s = venacava.lines.Sheet.read(text)?
+    let h = Hand { zone: "", here: venacava.zone.Zone.utc(), now }
+    let next = next_due(mut z, s)
+    std.text.from_utf8_lossy(h.ticked(mut z, s, next, true)?)
+}
+
+priv fn undone(text: str) -> str needs { std.sys.Fs } fails { venacava.lines.Unreadable } {
+    let z = venacava.moments.Zones.new(venacava.zone.Zone.utc())
+    let s = venacava.lines.Sheet.read(text)?
+    let next = next_due(mut z, s)
+    std.text.from_utf8_lossy(hand().ticked(mut z, s, next, false)?)
+}
+
+test "a new task, with and without a date" {
+    provide { std.sys.Host } {
+        let z = venacava.moments.Zones.new(venacava.zone.Zone.utc())
+        let d = Draft.empty()
+        d.title = "Water the plants"
+        d.dated = false
+        d.priority = 1
+        let text = hand().fresh(mut z, d, "abc", true)?
+        let s = venacava.lines.Sheet.read(text)?
+        assert s.parts[1].name == "VTODO" && s.raw(1, "STATUS") == "NEEDS-ACTION" && s.raw(1, "PRIORITY") == "1"
+        assert s.find(1, "DUE").is_none() && s.find(1, "DTSTART").is_none() && venacava.events.fault(s).is_none()
+        let back = of(mut z, s, 1)
+        assert !back.dated && back.priority == 1 && back.title == d.title
+        assert difference(std.text.from_utf8_lossy(text), std.text.from_utf8_lossy(hand().changed(mut z, s, 1, back)?)) == ""
+        // For a whole day, with a reminder.
+        let d = Draft.empty()
+        d.day = true
+        d.from = at(5, 4, 0)
+        d.to = d.from
+        d.reminder = "1440"
+        let text = hand().fresh(mut z, d, "abc", true)?
+        let s = venacava.lines.Sheet.read(text)?
+        assert s.unfolded(s.find(1, "DUE") ?? 0) == "DUE;VALUE=DATE:20260504" && s.find(1, "DTSTART").is_none()
+        assert s.unfolded(s.find(2, "TRIGGER") ?? 0) == "TRIGGER;RELATED=END:-PT15H"
+        let back = of(mut z, s, 1)
+        assert back.dated && back.day && back.to == d.to && back.from == d.to && back.reminder == "1440"
+        // If it repeats, it needs a beginning.
+        d.day = false
+        d.to = at(5, 4, 18)
+        d.from = d.to
+        d.repeats = "week"
+        d.weekdays = [0]
+        let text = hand().fresh(mut z, d, "abc", true)?
+        let s = venacava.lines.Sheet.read(text)?
+        assert s.raw(1, "DUE") == "20260504T180000Z" && s.raw(1, "DTSTART") == "20260504T180000Z" && s.raw(1, "RRULE") == "FREQ=WEEKLY;BYDAY=MO"
+        let back = of(mut z, s, 1)
+        assert same_rule(back, d) && back.reminder == "1440" && back.to == d.to
+        assert difference(std.text.from_utf8_lossy(text), std.text.from_utf8_lossy(hand().changed(mut z, s, 1, back)?)) == ""
+    }
+}
+
+test "tasks of other programs change only where the form does" {
+    provide { std.sys.Host } {
+        assert changed_task(task("SUMMARY:Pay\r\nDUE:20260504T100000Z\r\nPRIORITY:3\r\n"), { _ => () })? == ""
+        assert changed_task(task("SUMMARY:Pay\r\nPRIORITY:3\r\n"), { mut d => d.priority = 9 })? == "-PRIORITY:3 +PRIORITY:9"
+        assert changed_task(task("SUMMARY:Pay\r\nPRIORITY:3\r\n"), { mut d => d.priority = 0 })? == "-PRIORITY:3"
+        assert changed_task(task("DUE:20260504T100000Z\r\n"), { mut d => due(mut d, at(5, 5, 9)) })? == "-DUE:20260504T100000Z +DUE:20260505T090000Z +SEQUENCE:1"
+        // What tells when to begin moves along.
+        assert changed_task(task("DTSTART:20260502T100000Z\r\nDUE:20260504T100000Z\r\n"), { mut d => due(mut d, at(5, 5, 9)) })? == "-DTSTART:20260502T100000Z -DUE:20260504T100000Z +DTSTART:20260503T090000Z +DUE:20260505T090000Z +SEQUENCE:1"
+        assert changed_task(task("DTSTART;VALUE=DATE:20260502\r\nDUE;VALUE=DATE:20260504\r\n"), { mut d => due(mut d, at(5, 6, 0)) })? == "-DTSTART;VALUE=DATE:20260502 -DUE;VALUE=DATE:20260504 +DTSTART;VALUE=DATE:20260504 +DUE;VALUE=DATE:20260506 +SEQUENCE:1"
+        // Only a beginning.
+        assert changed_task(task("DTSTART:20260502T100000Z\r\n"), { _ => () })? == ""
+        assert changed_task(task("DTSTART:20260502T100000Z\r\n"), { mut d => due(mut d, at(5, 3, 9)) })? == "-DTSTART:20260502T100000Z +DTSTART:20260503T090000Z +DUE:20260503T090000Z +SEQUENCE:1"
+        // No date any more.
+        assert changed_task(task("DTSTART:20260504T100000Z\r\nDUE:20260504T100000Z\r\nRRULE:FREQ=DAILY\r\n"), { mut d =>
+            d.dated = false
+            d.repeats = "never"
+        })? == "-DTSTART:20260504T100000Z -DUE:20260504T100000Z -RRULE:FREQ=DAILY"
+        assert changed_task(task("SUMMARY:Pay\r\n"), { mut d =>
+            d.dated = true
+            d.day = true
+            due(mut d, at(5, 4, 0))
+        })? == "+DUE;VALUE=DATE:20260504 +SEQUENCE:1"
+        // A rule about something else than the day that it is due isn't one that the form can show.
+        let z = venacava.moments.Zones.new(venacava.zone.Zone.utc())
+        let s = venacava.lines.Sheet.read(task("DTSTART:20260502T100000Z\r\nDUE:20260504T100000Z\r\nRRULE:FREQ=WEEKLY\r\n"))?
+        assert of(mut z, s, 1).repeats == "kept"
+        assert changed_task(task("DTSTART:20260502T100000Z\r\nDUE:20260504T100000Z\r\nRRULE:FREQ=WEEKLY\r\n"), { mut d => d.title = "x" })? == "+SUMMARY:x"
+    }
+}
+
+test "done, and not done after all" {
+    provide { std.sys.Host } {
+        let one = task("SUMMARY:Pay\r\nSTATUS:NEEDS-ACTION\r\nDUE:20260504T100000Z\r\n")
+        let done = done_at(one, at(5, 3, 8))?
+        assert difference(one, done) == "-STATUS:NEEDS-ACTION +STATUS:COMPLETED +COMPLETED:20260503T080000Z +PERCENT-COMPLETE:100"
+        assert difference(one, undone(done)?) == ""
+        let bare = task("SUMMARY:Pay\r\nPERCENT-COMPLETE:40\r\n")
+        let done = done_at(bare, at(5, 3, 8))?
+        assert difference(bare, done) == "-PERCENT-COMPLETE:40 +PERCENT-COMPLETE:100 +STATUS:COMPLETED +COMPLETED:20260503T080000Z"
+        let s = venacava.lines.Sheet.read(done)?
+        assert is_over(s, 1)
+    }
+}
+
+test "what repeats goes on to its next time" {
+    provide { std.sys.Host } {
+        let z = venacava.moments.Zones.new(venacava.zone.Zone.utc())
+        // The 4th of May 2026 is a Monday.
+        let bins = task("DTSTART:20260504T180000Z\r\nDUE:20260504T180000Z\r\nRRULE:FREQ=WEEKLY;BYDAY=MO,TH\r\n")
+        assert difference(bins, done_at(bins, at(5, 4, 17))?) == "-DTSTART:20260504T180000Z -DUE:20260504T180000Z +DTSTART:20260507T180000Z +DUE:20260507T180000Z +SEQUENCE:1 +STATUS:NEEDS-ACTION"
+        // Three weeks late, once is enough.
+        assert difference(bins, done_at(bins, at(5, 28, 9))?) == "-DTSTART:20260504T180000Z -DUE:20260504T180000Z +DTSTART:20260528T180000Z +DUE:20260528T180000Z +SEQUENCE:1 +STATUS:NEEDS-ACTION"
+        // Too early, it is still the next one.
+        assert done_at(bins, at(4, 1, 0))?.contains("DUE:20260507T180000Z")
+        // Only a date when it is due, whole days, and a beginning some days before.
+        assert done_at(task("DUE;VALUE=DATE:20260131\r\nRRULE:FREQ=MONTHLY\r\n"), at(1, 31, 9))?.contains("DUE;VALUE=DATE:20260331")
+        let early = done_at(task("DTSTART;VALUE=DATE:20260501\r\nDUE;VALUE=DATE:20260504\r\nRRULE:FREQ=MONTHLY\r\n"), at(5, 2, 9))?
+        assert early.contains("DTSTART;VALUE=DATE:20260601") && early.contains("DUE;VALUE=DATE:20260604")
+        // It counts, and leaves some out.
+        let some = task("DTSTART:20260504T180000Z\r\nDUE:20260504T190000Z\r\nRRULE:FREQ=DAILY;COUNT=4\r\nEXDATE:20260505T180000Z\r\n")
+        let second = done_at(some, at(5, 4, 9))?
+        assert second.contains("DUE:20260506T190000Z") && second.contains("COUNT=2")
+        let third = done_at(second, at(5, 6, 9))?
+        assert third.contains("DUE:20260507T190000Z") && third.contains("COUNT=1")
+        let last = done_at(third, at(5, 7, 9))?
+        assert last.contains("DUE:20260507T190000Z") && !last.contains("RRULE") && last.contains("STATUS:COMPLETED")
+        let s = venacava.lines.Sheet.read(last)?
+        assert venacava.events.times(mut z, s, venacava.events.ALWAYS, venacava.events.NEVER, 9).len() == 1
+        // As many are left as there would have been.
+        let count = venacava.events.times(mut z, venacava.lines.Sheet.read(second)?, venacava.events.ALWAYS, venacava.events.NEVER, 9).len()
+        assert count == 2
+        // Reminders that are moments move along.
+        let bell = "BEGIN:VCALENDAR\r\nBEGIN:VTODO\r\nUID:one\r\nDUE:20260504T180000Z\r\nRRULE:FREQ=DAILY\r\nBEGIN:VALARM\r\nACTION:DISPLAY\r\nTRIGGER;VALUE=DATE-TIME:20260504T173000Z\r\nEND:VALARM\r\nEND:VTODO\r\nEND:VCALENDAR\r\n"
+        assert done_at(bell, at(5, 4, 17))?.contains("TRIGGER;VALUE=DATE-TIME:20260505T173000Z")
+    }
+}
+
+test "programs that keep what is done as parts of their own get it that way" {
+    provide { std.sys.Host } {
+        let z = venacava.moments.Zones.new(venacava.zone.Zone.utc())
+        let text = "BEGIN:VCALENDAR\r\nBEGIN:VTODO\r\nUID:one\r\nSUMMARY:Bins\r\nDTSTART:20260504T180000Z\r\nDUE:20260504T190000Z\r\nRRULE:FREQ=DAILY\r\nEND:VTODO\r\nBEGIN:VTODO\r\nUID:one\r\nSUMMARY:Bins\r\nRECURRENCE-ID:20260504T180000Z\r\nDTSTART:20260504T180000Z\r\nDUE:20260504T190000Z\r\nSTATUS:COMPLETED\r\nEND:VTODO\r\nEND:VCALENDAR\r\n"
+        let s = venacava.lines.Sheet.read(text)?
+        assert (next_due(mut z, s) ?? fail std.NotFound {}).from == at(5, 5, 18)
+        let more = done_at(text, at(5, 5, 9))?
+        let s = venacava.lines.Sheet.read(more)?
+        assert venacava.events.parts(s).len() == 3 && (next_due(mut z, s) ?? fail std.NotFound {}).from == at(5, 6, 18)
+        let p = own_part(mut z, s, at(5, 5, 18)) ?? fail std.NotFound {}
+        assert is_over(s, p) && s.raw(p, "DUE") == "20260505T190000Z" && s.find(p, "RRULE").is_none()
+        assert !is_over(s, venacava.events.main_part(s) ?? 0)
+    }
+}
+
+test "one time of a task that has no beginning can go" {
+    provide { std.sys.Host } {
+        let z = venacava.moments.Zones.new(venacava.zone.Zone.utc())
+        let s = venacava.lines.Sheet.read(task("DUE:20260504T180000Z\r\nRRULE:FREQ=DAILY\r\n"))?
+        let time = time_at(mut z, s, at(5, 5, 18)) ?? fail std.NotFound {}
+        let left = hand().without(mut z, s, time)? ?? fail std.NotFound {}
+        assert std.text.from_utf8_lossy(left).contains("EXDATE:20260505T180000Z")
+    }
+}
+
+test "a task keeps its hour when the clocks change" {
+    provide { std.sys.Host } {
+        let zone = "BEGIN:VTIMEZONE\r\nTZID:Office\r\nBEGIN:DAYLIGHT\r\nDTSTART:19810329T020000\r\nRRULE:FREQ=YEARLY;BYMONTH=3;BYDAY=-1SU\r\nTZOFFSETFROM:+0100\r\nTZOFFSETTO:+0200\r\nEND:DAYLIGHT\r\nBEGIN:STANDARD\r\nDTSTART:19961027T030000\r\nRRULE:FREQ=YEARLY;BYMONTH=10;BYDAY=-1SU\r\nTZOFFSETFROM:+0200\r\nTZOFFSETTO:+0100\r\nEND:STANDARD\r\nEND:VTIMEZONE\r\n"
+        let text = "BEGIN:VCALENDAR\r\n${zone}BEGIN:VTODO\r\nUID:one\r\nDTSTART;TZID=Office:20260323T090000\r\nDUE;TZID=Office:20260323T180000\r\nRRULE:FREQ=WEEKLY\r\nEND:VTODO\r\nEND:VCALENDAR\r\n"
+        let next = done_at(text, at(3, 23, 12))?
+        assert next.contains("DTSTART;TZID=Office:20260330T090000") && next.contains("DUE;TZID=Office:20260330T180000") && next.contains(zone)
+    }
+}

@@ -1,0 +1,113 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 anartz
+/// How the file of a task changes when somebody has done it.
+namespace venacava.drafts
+
+/// The levels that the form offers. Programs write other numbers for the same.
+pub fn urgency(priority: i64) -> i64 { if priority <= 0 { 0 } else if priority < 5 { 1 } else if priority == 5 { 5 } else { 9 } }
+
+/// Whether a part says that nothing is left to do.
+pub fn is_over(s: venacava.lines.Sheet, part: u64) -> bool {
+    let state = std.text.ascii_upper_str(s.raw(part, "STATUS").trim())
+    state == "COMPLETED" || state == "CANCELLED" || (state.is_empty() && s.find(part, "COMPLETED").is_some())
+}
+
+/// The time of a task that has to be done next, or the last one if all are done. A task without
+/// a date has none.
+pub fn next_due(mut z: venacava.moments.Zones, s: venacava.lines.Sheet) -> Option<venacava.events.Time> needs { std.sys.Fs } {
+    let most: u64 = 1
+    let last: Option<venacava.events.Time> = .None
+    while true {
+        let all = venacava.events.times(mut z, s, venacava.events.ALWAYS, venacava.events.NEVER, most)
+        for t in all { if !is_over(s, t.part) { return .Some(t.clone()) } }
+        if !all.is_empty() { last = .Some(all[all.len() - 1].clone()) }
+        // Those that were done have parts of their own, so there can't be many more of them.
+        if all.len() < most || most > venacava.events.parts(s).len() { return last }
+        most = venacava.events.parts(s).len() + 1
+    }
+    last
+}
+
+pub fn Hand.stamps(h: Hand) -> Vec<venacava.lines.Change> { [change("DTSTAMP", ["DTSTAMP:${h.stamp()}"]), change("LAST-MODIFIED", ["LAST-MODIFIED:${h.stamp()}"])] }
+
+/// The file with a part marked as done, or as not done yet.
+pub fn Hand.marked(h: Hand, s: venacava.lines.Sheet, part: u64, done: bool) -> Vec<u8> {
+    let changes = h.stamps()
+    changes.push(change("STATUS", ["STATUS:${if done { "COMPLETED" } else { "NEEDS-ACTION" }}"]))
+    changes.push(change("COMPLETED", if done { ["COMPLETED:${h.stamp()}"] } else { [] }))
+    changes.push(change("PERCENT-COMPLETE", if done { ["PERCENT-COMPLETE:100"] } else { [] }))
+    s.changed(part, changes, { _ => false }, [])
+}
+
+/// The file after somebody did the task, or found out that it isn't done yet. `at` is the time
+/// that this is about, if the task has a date.
+pub fn Hand.ticked(h: Hand, mut z: venacava.moments.Zones, s: venacava.lines.Sheet, at: Option<venacava.events.Time>, done: bool) -> Vec<u8> needs { std.sys.Fs } fails { venacava.lines.Unreadable } {
+    let main = venacava.events.main_part(s) ?? venacava.events.parts(s)[0]
+    let t = at ?? return h.marked(s, main, done)
+    let own = s.find(t.part, "RECURRENCE-ID").is_some()
+    let several = s.find(main, "RRULE").is_some() || s.find(main, "RDATE").is_some()
+    if own || !several || !done { return h.marked(s, t.part, done) }
+    if venacava.events.parts(s).len() == 1 && s.find(main, "RDATE").is_none() { return h.moved_on(mut z, s, main, t)? }
+    // Whoever wrote this file keeps what is done as parts of their own.
+    let apart = venacava.lines.Sheet.read(set_apart(mut z, s, t)?.view_of())?
+    h.marked(apart, own_part(mut z, apart, t.at) ?? fail venacava.lines.Unreadable {}, true)
+}
+
+/// Lets a task that repeats go on to its next time, as most programs for tasks do. Whoever is
+/// late doesn't have to do it as often as it was missed: the next time is today or later.
+pub fn Hand.moved_on(h: Hand, mut z: venacava.moments.Zones, s: venacava.lines.Sheet, part: u64, t: venacava.events.Time) -> Vec<u8> needs { std.sys.Fs } fails { venacava.lines.Unreadable } {
+    let x = venacava.events.span(mut z, s, part) ?? return h.marked(s, part, true)
+    let today = z.instant_here(venacava.days.down(z.clock_here(h.now), DAY) * DAY)
+    let next = venacava.events.later(mut z, s, part, t.id.clock, today)
+    let clock = match next { .Some(n) => n.0, .None => t.id.clock }
+    let start = venacava.events.at_clock(x.start, clock)
+    let from = z.instant(start, s)
+    let changes = h.stamps()
+    if s.find(part, "DTSTART").is_some() { changes.push(change("DTSTART", [start.line("DTSTART")])) }
+    if venacava.events.moment(s, part, "DUE") is .Some(due) {
+        let to = if due.kind is .Day && start.kind is .Day { clock + x.length.days * DAY } else { z.clock(x.end(mut z, s, clock, from), due, s) }
+        changes.push(change("DUE", [venacava.events.at_clock(due, to).line("DUE")]))
+    }
+    let n = std.num.clamp(std.num.parse_i64(s.raw(part, "SEQUENCE").trim()) ?? 0, 0, 1_000_000)
+    changes.push(change("SEQUENCE", ["SEQUENCE:${n + 1}"]))
+    if next is .Some((_, before)) {
+        let i = s.find(part, "RRULE") ?? fail venacava.lines.Unreadable {}
+        changes.push(change("RRULE", ["RRULE:${fewer(s.lines[i].value, before)}"]))
+        changes.push(change("STATUS", ["STATUS:NEEDS-ACTION"]))
+        changes.push(change("COMPLETED", []))
+        changes.push(change("PERCENT-COMPLETE", []))
+    } else {
+        // That was the last one.
+        for name in ["RRULE", "EXDATE", "EXRULE"] { changes.push(change(name, [])) }
+        changes.push(change("STATUS", ["STATUS:COMPLETED"]))
+        changes.push(change("COMPLETED", ["COMPLETED:${h.stamp()}"]))
+        changes.push(change("PERCENT-COMPLETE", ["PERCENT-COMPLETE:100"]))
+    }
+    h.later_alarms(mut z, s.changed(part, changes, { _ => false }, []), from - x.from)?
+}
+
+/// A rule without as many of its times. That matters only if it counts them.
+priv fn fewer(rule: str, by: i64) -> str {
+    let out: Vec<str> = []
+    for one in rule.split(";") {
+        let count: Option<i64> = if std.text.ascii_upper_str(one).starts_with("COUNT=") { (try std.num.parse_i64(one["COUNT=".len()..])).ok() } else { .None }
+        out.push(match count { .Some(n) => "COUNT=${std.num.max(n - by, 1)}", .None => one.clone() })
+    }
+    std.text.join(out, ";")
+}
+
+/// Some programs write reminders as moments. These move along.
+pub fn Hand.later_alarms(h: Hand, mut z: venacava.moments.Zones, move text: Vec<u8>, by: i64) -> Vec<u8> needs { std.sys.Fs } fails { venacava.lines.Unreadable } {
+    let out = text
+    let s = venacava.lines.Sheet.read(out.view_of())?
+    let part = venacava.events.main_part(s) ?? return out
+    for n in 0..s.inside(part, "VALARM").len() {
+        let now = venacava.lines.Sheet.read(out.view_of())?
+        let p = now.inside(venacava.events.main_part(now) ?? return out, "VALARM")[n]
+        let i = now.find(p, "TRIGGER") ?? continue
+        let m = venacava.moments.of(now.lines[i]) ?? continue
+        let to = "${venacava.moments.clock_text(z.instant(m, now) + by)}Z"
+        out = now.changed(p, [change("TRIGGER", ["TRIGGER;VALUE=DATE-TIME:$to"])], { _ => false }, [])
+    }
+    out
+}

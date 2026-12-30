@@ -76,7 +76,7 @@ pub fn file(mut c: venacava.wire.Conn, r: venacava.wire.Request, home: venacava.
             .None | .Ignore => {}
         }
     }
-    let fd = home.open(e.place)?
+    let fd = home.open_entry(e)?
     defer std.sys.Fs.close_quiet(move fd)
     c.start(status, headers, .Some(to - from))?
     if c.is_bare() { return }

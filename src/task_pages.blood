@@ -1,0 +1,148 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 anartz
+/// The pages with tasks.
+namespace venacava.pages
+
+priv const A_DAY: i64 = 86_400
+
+/// A task in the list.
+pub struct Todo {
+    /// Which of the calendars it is in.
+    pub cal: u64
+    pub file: str
+    pub title: str
+    pub dated: bool
+    /// It is due on a day, whatever the time.
+    pub day: bool
+    /// What the clock here shows when it is due.
+    pub due: i64
+    pub repeats: bool
+    pub priority: i64
+    pub done: bool
+    /// When it was done, or 0 if nobody knows.
+    pub finished: i64
+    /// The title of the task that it is a part of.
+    pub whole: str
+}
+
+/// The calendar that new tasks go to.
+pub fn home_of_tasks(cals: Vec<Cal>) -> Option<str> {
+    for c in cals { if !c.hidden && c.takes("VTODO") { return .Some(c.id.clone()) } }
+    for c in cals { if c.takes("VTODO") { return .Some(c.id.clone()) } }
+    .None
+}
+
+pub fn View.urgency(v: View, priority: i64) -> str {
+    match venacava.drafts.urgency(priority) {
+        1 => v.say("High", "Alta")
+        5 => v.say("Medium", "Media")
+        9 => v.say("Low", "Baja")
+        _ => v.say("None", "Ninguna")
+    }
+}
+
+/// When a task is due, in words.
+pub fn View.due(v: View, b: Bit) -> str {
+    let end = if b.day && b.to > b.from { b.to - A_DAY } else { std.num.max(b.to, b.from) }
+    let day = venacava.lang.title(v.lang.long_day(venacava.days.down(end, A_DAY)))
+    if b.day { day } else { "$day, ${venacava.days.clock(venacava.days.rest(end, A_DAY))}" }
+}
+
+/// The same for the list, where most are due soon.
+priv fn View.soon(v: View, t: Todo) -> str {
+    let day = venacava.days.down(t.due, A_DAY)
+    let name = match day - v.today() {
+        -1 => v.say("Yesterday", "Ayer")
+        0 => v.say("Today", "Hoy")
+        1 => v.say("Tomorrow", "Mañana")
+        n => if n > 1 && n < 7 { venacava.lang.title(v.lang.weekday(venacava.days.weekday(day))) } else { v.lang.short_day(day) }
+    }
+    if t.day { name } else { "$name, ${venacava.days.clock(venacava.days.rest(t.due, A_DAY))}" }
+}
+
+/// Marks a task as done or not done, on its own page.
+pub fn View.tick_button(v: View, b: Bit, cal: str) -> html.Html {
+    let name = if b.done { "open" } else { "done" }
+    let kind = if b.done { "btn" } else { "btn main" }
+    let text = if b.done { v.say("Not done yet", "Aún no está hecha") } else { v.say("Mark as done", "Marcar como hecha") }
+    html"<form method='post' action='/do/tick'>${v.sealed()}${hidden("back", "page")}<button class='$kind' name='$name' value='${part(cal)}/${part(b.file)}'>${venacava.look.Icon.Done.html()}$text</button></form>"
+}
+
+priv fn View.todo(v: View, cals: Vec<Cal>, t: Todo, now: i64) -> html.Html {
+    let c = cals[t.cal]
+    let url = "${part(c.id)}/${part(t.file)}"
+    let title = if t.title.is_empty() { v.say("Untitled task", "Tarea sin título") } else { t.title.clone() }
+    let label = if t.done { v.say("Not done yet: $title", "Aún no está hecha: $title") } else { v.say("Mark as done: $title", "Marcar como hecha: $title") }
+    let late = !t.done && t.dated && is_late(t, v.today(), now)
+    let when = if t.done {
+        html.when(t.finished > 0) { html"${v.say("Done on", "Hecha el")} ${v.lang.short_day(venacava.days.down(t.finished, A_DAY))} · " }
+    } else { html.when(t.dated) { html"<span class='${if late { "late" } else { "" }}'>${v.soon(t)}</span> · " } }
+    let level = html.when(!t.done && venacava.drafts.urgency(t.priority) == 1) { html" <span class='tag'>${v.say("High priority", "Prioridad alta")}</span>" }
+    let whole = if t.whole.is_empty() { "" } else { v.say("part of “${t.whole}” · ", "parte de «${t.whole}» · ") }
+    let icon = if t.done { venacava.look.Icon.Done } else { venacava.look.Icon.Task }
+    html"<li class='todo${if t.done { " done" } else { "" }}'><button class='tick' name='${if t.done { "open" } else { "done" }}' value='$url' aria-label='$label'>${icon.html()}</button><a class='open event${if t.done { " done" } else { "" }}' href='/calendar/event/$url'><span class='name'>$title$level<span class='in'>$when$whole<i class='dot c${c.colour}'></i>${c.name}</span></span>${html.when(t.repeats) { venacava.look.Icon.Again.html() }}</a></li>"
+}
+
+priv fn is_late(t: Todo, today: i64, now: i64) -> bool { if t.day { venacava.days.down(t.due, A_DAY) < today } else { t.due < now } }
+
+/// All tasks. `count` tells how many are done, as only the latest of them are shown.
+pub fn View.tasks(v: View, cals: Vec<Cal>, open: Vec<Todo>, over: Vec<Todo>, count: u64, cut: bool, now: i64, notice: html.Html) -> html.Html {
+    let title = v.say("Tasks", "Tareas")
+    let today = v.today()
+    let groups: Vec<(str, Vec<Todo>)> = [(v.say("Overdue", "Atrasadas"), []), (v.say("Today", "Hoy"), []), (v.say("Coming", "Próximas"), []), (v.say("No date", "Sin fecha"), [])]
+    for t in open {
+        let day = venacava.days.down(t.due, A_DAY)
+        let i: u64 = if !t.dated { 3 } else if is_late(t, today, now) { 0 } else if day == today { 1 } else { 2 }
+        groups[i].1.push(t.clone())
+    }
+    let shown: Vec<html.Html> = []
+    for (name, some) in groups {
+        if some.is_empty() { continue }
+        shown.push(html"<h2 class='month'>$name</h2><ul class='card list'>${html.each(some) { t => v.todo(cals, t, now) }}</ul>")
+    }
+    let nothing = html.when(open.is_empty()) {
+        html"<div class='card none'>${venacava.look.Icon.Done.html()}<strong>${v.say("Nothing left to do", "No queda nada por hacer")}</strong><span>${v.say("What you write down here shows up in the apps for tasks on your devices too.", "Lo que apuntes aquí sale también en las aplicaciones de tareas de tus dispositivos.")}</span></div>"
+    }
+    let more = html.when(cut) { html"<p class='hint pad'>${v.say("There are more tasks than fit on this page.", "Hay más tareas de las que caben en esta página.")}</p>" }
+    let finished = html.when(count > 0) {
+        html"<details class='finished'><summary>${v.say("Done", "Hechas")} ($count)</summary><ul class='card list'>${html.each(over) { t => v.todo(cals, t, now) }}</ul></details>"
+    }
+    let quick = match home_of_tasks(cals) {
+        .Some(cal) => html"<form class='quick' method='post' action='/do/task'>${v.sealed()}${hidden("cal", cal)}<input class='text long' name='title' maxlength='500' required autocomplete='off' placeholder='${v.say("What is to be done?", "¿Qué hay que hacer?")}' aria-label='${v.say("New task", "Nueva tarea")}'><input class='text' type='date' name='due_day' aria-label='${v.say("Due on (optional)", "Para el día (opcional)")}'><button class='btn main'>${venacava.look.Icon.Plus.html()}${v.say("Add", "Añadir")}</button></form>"
+        .None => html"<p class='hint pad'><a href='/calendar/calendars'>${v.say("None of your calendars is for tasks. Create a new one.", "Ninguno de tus calendarios es para tareas. Crea uno nuevo.")}</a></p>"
+    }
+    v.page(.Tasks, title, "", html"""
+    $notice<div class="title"><h1>$title</h1><a class="btn" href="/calendar/tasks/new">${v.say("With all details", "Con todos los datos")}</a></div>
+    $quick<form method="post" action="/do/tick">${v.sealed()}$nothing$shown$more$finished</form>
+    ${v.legend(cals)}
+    """)
+}
+
+/// The form of a task.
+pub fn View.task_form(v: View, f: EventForm) -> html.Html {
+    let d = f.draft
+    let fresh = f.file.is_empty()
+    let title = if fresh { v.say("New task", "Nueva tarea") } else { v.say("Change task", "Cambiar tarea") }
+    let back = if fresh { "/calendar/tasks" } else { "/calendar/event/${part(f.old_cal)}/${part(f.file)}" }
+    let day = if d.dated && d.to != 0 { venacava.days.text(venacava.days.down(d.to, A_DAY)) } else { "" }
+    let time = if d.dated && !d.day && d.to != 0 { venacava.days.clock(venacava.days.rest(d.to, A_DAY)) } else { "" }
+    let hold: Vec<html.Html> = [v.sealed(), hidden("file", f.file), hidden("old_cal", f.old_cal), hidden("etag", f.etag)]
+    let bells: Vec<(str, str)> = [("none", v.say("None", "Ninguno"))]
+    if d.reminder == "kept" { bells.push(("kept", v.say("As it is now", "Como está ahora"))) }
+    for m in venacava.drafts.MINUTES { bells.push(("$m", v.reminder(m, false, true))) }
+    let levels: Vec<(str, str)> = []
+    for n in [0i64, 1, 5, 9] { levels.push(("$n", v.urgency(n))) }
+    let homes: Vec<(str, str)> = []
+    for c in f.cals { if c.takes("VTODO") || c.id == f.cal { homes.push((c.id.clone(), c.name.clone())) } }
+    v.page(.Tasks, title, "", html"""
+    ${complaint(f.problem)}<form class="event-form" method="post" action="/do/task">$hold
+    <div class="title"><h1>$title</h1><a class="btn" href="$back">${v.say("Cancel", "Cancelar")}</a><button class="btn main">${v.say("Save", "Guardar")}</button></div>
+    <div class="card pad"><label class="field">${v.say("What is to be done", "Qué hay que hacer")}<input name="title" value="${d.title}" maxlength="500" autocomplete="off" ${html.flag("required", fresh || !d.title.is_empty())} ${html.flag("autofocus", fresh)}></label>
+    <div class="pair"><fieldset class="moment"><legend>${v.say("Due, if there is a date. Without a time, it is for the whole day", "Para cuándo, si hay fecha. Sin hora, vale todo el día")}</legend><input class="text" type="date" name="due_day" value="$day" aria-label="${v.say("Due on", "Para el día")}"><input class="text" type="time" name="due_time" value="$time" aria-label="${v.say("At", "A las")}"></fieldset>
+    <label class="field">${v.say("Priority", "Prioridad")}${choice("priority", "${venacava.drafts.urgency(d.priority)}", levels)}</label></div>
+    ${v.repeating(d)}
+    <div class="pair"><label class="field">${v.say("Calendar", "Calendario")}${choice("cal", f.cal, homes)}</label><label class="field">${v.say("Reminder on your devices", "Aviso en tus dispositivos")}${choice("reminder", d.reminder, bells)}</label></div>
+    <label class="field">${v.say("Notes", "Notas")}<textarea class="short" name="notes" maxlength="50000">
+    ${d.notes}</textarea></label></div></form>
+    """)
+}
