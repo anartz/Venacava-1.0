@@ -2,7 +2,7 @@
 
 **English** · [Castellano](README.es.md)
 
-Your own cloud at home: files, photos, calendar and contacts, on a computer of yours. One small program,
+Your own cloud at home: files, photos, calendar, tasks and contacts, on a computer of yours. One small program,
 written from end to end in the [Blood](https://github.com/anomalyco/blood) language. Its pages have no
 JavaScript, so they work in [Hemoglobin](https://github.com/G-man3207/Hemoglobin) as well as in the
 browsers that everybody has.
@@ -17,24 +17,32 @@ browsers that everybody has.
   things at once as a .zip.
 - **Photos:** all your pictures and videos by month, whichever folder they are in.
 - **Look inside:** pictures, video, sound, PDF and text open in the browser. Text can be edited there.
+- **Earlier versions:** when a file is replaced, what it was before stays for 30 days. Look at it, download it
+  or bring it back.
+- **Folders in common:** give a folder to the people at home, to look at or to change as well. It shows up among
+  their own files, on all their devices.
 - **Links to share:** for one file or a folder, for some days or for good, with a password if you like.
 - **As a disk (WebDAV):** Mac, Windows, Linux and phones can open the files without a browser.
 - **Calendar:** by month or as a list, with events that repeat and several calendars. Phones and computers
   keep theirs in step with it (CalDAV).
+- **Tasks:** write them down, with a date, a priority or a reminder if you like, and mark them as done. One that
+  repeats goes on to its next time. They show up in the apps for tasks on your devices too.
 - **Contacts:** with photos, birthdays and a search, also in step with your devices (CardDAV). Both take in
   what you have elsewhere, from .ics and .vcf files, and give all of it back the same way.
 - **A folder in step:** on a Linux computer, the same program keeps a folder and your files on the server
   the same, both ways.
-- **People at home:** everybody has an account and files of their own.
+- **People at home:** everybody has an account and files of their own, and shares only what they choose to.
 - **Trash:** what you delete stays there for 30 days.
 - In English, and in Spanish for those who choose it. Light and dark, on a phone or a computer.
 
-Your files are ordinary files in `venacava-data/users/NAME/files`. Each event is an .ics file and each contact
-a .vcf file, in the folders next to it. To make a backup, copy `venacava-data`.
+Your files are ordinary files in `venacava-data/users/NAME/files`. Each event and each task is an .ics file and
+each contact a .vcf file, in the folders next to it. To make a backup, copy `venacava-data`.
 
 ![Every photo, month by month, in the dark look, and a sunset on a phone](docs/photos.webp)
 
-![A month in the calendar, and a contact with a photo, telephones and a birthday](docs/days.webp)
+![A month in the calendar, the list of tasks on a phone, and a contact with a photo and telephones](docs/days.webp)
+
+![The list of files with a folder that is shared with two people, and the earlier versions of a recipe](docs/family.webp)
 
 ## How light it is
 
@@ -42,7 +50,7 @@ Measured on 64-bit Linux:
 
 | | |
 |---|---|
-| The program | One file of about 4.6 MB, with nothing to install and no database |
+| The program | One file of about 4.8 MB, with nothing to install and no database |
 | Memory when nobody uses it | 6 MB |
 | Memory in use | About 25 MB, and up to 50 MB for a moment while people sign in |
 | Processor when nobody uses it | None to speak of |
@@ -67,7 +75,7 @@ There is none for a Mac yet. Its browsers and its Finder can use one that runs e
 
 | Browser | Tested with |
 |---|---|
-| Hemoglobin | 0.6.6 |
+| Hemoglobin | 0.7.4 |
 | Chrome, Edge and others based on Chromium | Chromium 159 |
 | Firefox | 153 ESR |
 | Safari | WebKitGTK 2.52, which has the same engine. Not on a Mac or an iPhone |
@@ -153,7 +161,18 @@ Restart=on-failure
 WantedBy=multi-user.target
 ```
 
-## Calendar and contacts on your devices
+## Folders in common and earlier versions
+
+To share a folder at home, open its options and choose the person under *Share at home*. They find it at the top
+of their own files, where they can give it another name. If they delete it there, they only leave it, and nothing
+happens to yours. What they delete inside of it goes to your trash. *Shared* shows everything that you share and
+that others share with you, and ends it.
+
+Whenever a file is replaced, on the pages, by WebDAV or by the synchroniser, the one before is kept. They are
+under *Earlier versions* in the options of the file. Up to 30 of each file stay, for 30 days. When the disk of the
+server gets nearly full, the oldest go first. The settings show how much room they take and can delete them.
+
+## Calendar, tasks and contacts on your devices
 
 Make a password for the device in the settings. The same page shows the address, which is the one that you
 open in the browser, and your user name. Then:
@@ -165,8 +184,8 @@ open in the browser, and your user name. Then:
 - **Thunderbird:** New Calendar → On the Network, and Add CardDAV Address Book.
 
 What a device sends is kept as it is, also the parts that Vena Cava doesn't show. Calendars can't be shared
-between people yet, and there are no invitations by e-mail. Tasks are kept and shown, but only the app that
-they come from can change them.
+between people yet, and there are no invitations by e-mail. Tasks are in the same calendars, for apps that show
+those too, such as Thunderbird, or Tasks.org next to DAVx⁵.
 
 ## Keeping a folder in step
 
@@ -189,6 +208,8 @@ settings and can take back there at any time. If the server uses `--https home`,
   is kept in the same way. On the server's own computer it goes to the trash.
 - What was deleted here goes to the trash on the server. What was deleted there stays here for 30 days, in
   `~/.local/state/venacava`.
+- Folders that others share with you are there too. In one that you may only look at, what you change stays on
+  your computer, and what you delete comes back.
 - If the folder is missing, or most of the files are gone on one side, it stops and deletes nothing. More
   often than not, a disk isn't connected. `--allow-deletions` says that it was meant.
 - It can be stopped at any moment and goes on where it was. When the server is away, it waits.
@@ -248,7 +269,7 @@ HTTPS, also at home.
 
 ## What to know before you trust it
 
-- This is version 0.1, and Blood itself is still a preview. Keep a copy of your files somewhere else.
+- This is version 0.2, and Blood itself is still a preview. Keep a copy of your files somewhere else.
 - Nobody has audited its security, nor the cryptography of Blood's library and of MitralS.
 - It has no office documents, as Nextcloud does, and no apps of its own for phones.
 - The synchroniser is new. It was stopped by force hundreds of times while files were changing on both sides,
