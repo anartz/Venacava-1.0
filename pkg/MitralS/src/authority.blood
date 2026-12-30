@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: MIT
 // Copyright (C) 2026 anartz
 /// An authority of one's own, for names that no public one can vouch for: `localhost`, addresses
 /// at home, `cloud.local`. Browsers trust its certificates once `authority.pem` is installed on

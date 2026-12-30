@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: MIT
 // Copyright (C) 2026 anartz
 namespace MitralS
 
@@ -32,7 +32,7 @@ test "the authority stays the same, so that devices need it only once" {
 }
 
 test "a door needs names, and good ones" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, tls.Unaudited } {
         let dir = std.r#test.TempDir.with_prefix("MitralS")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let wrong: Vec<Vec<str>> = [[], ["not a name"], ["localhost", ""]]
@@ -49,7 +49,7 @@ test "a door needs names, and good ones" {
 }
 
 /// Lets one client in and greets it. The answer is what went wrong.
-priv fn welcome(d: Door, listener: std.os.Fd) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+priv fn welcome(d: Door, listener: std.os.Fd) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } {
     let fd = std.sys.Net.accept(listener) catch { _ => return "nobody came" }
     let got = d.greet(move fd, std.sys.Clock.now() + 10 * SECOND) catch { _ => return "no agreement" }
     let s = got ?? return "no visit"
@@ -59,19 +59,19 @@ priv fn welcome(d: Door, listener: std.os.Fd) -> str needs { std.sys.Net, std.sy
 }
 
 /// Calls as a browser would that trusts `authority`, and answers what it was told.
-priv fn visit(listener: std.os.Fd, authority: str) -> str needs { std.sys.Host } fails { std.sys.IoError, tls.Error, tls.BadServerName, std.os.Errno, std.io.TooLong, std.Malformed } {
+priv fn visit(listener: std.os.Fd, authority: str) -> str needs { std.sys.Host, tls.Tls } fails { std.sys.IoError, tls.Error, tls.BadServerName, std.os.Errno, std.io.TooLong, std.Malformed } {
     let roots = tls.TrustStore.from_pem(authority)?
     let seed = tls.array32(std.sys.Random.bytes(32)?)
     let config = tls.ClientConfig { server_name: tls.ServerName.parse("localhost")?, roots, alpn: ["http/1.1"] }
     let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(std.sys.Net.local_port(listener)?), .None)?
-    let hs = tls.io.Handshake.client_manual(move config, move fd, seed, std.sys.Clock.wall())
+    let hs = tls.io.Handshake.client_manual(move config, move fd, seed, std.sys.Clock.wall())?
     let c = http.Socket.handshake(move hs, std.sys.Clock.now() + 10 * SECOND)?
     defer http.Socket.close(move c)
     c.read_line_str(100, std.sys.Clock.now() + 10 * SECOND)? ?? ""
 }
 
 test "a client gets in, also after the certificates changed" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited } {
         let dir = std.r#test.TempDir.with_prefix("MitralS")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let d = Door.open(local(dir.path(), ["localhost", "127.0.0.1"]))?
@@ -102,7 +102,7 @@ test "after failures the pause doubles from an hour to a day" {
 }
 
 test "no certificate is made by a clock that is wrong" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, tls.Unaudited } {
         provide { std.sys.Clock.Test } {
             let dir = std.r#test.TempDir.with_prefix("MitralS")?
             defer std.r#test.TempDir.close_quiet(move dir)
@@ -166,7 +166,7 @@ priv fn trusts(known: str, a: Authority) -> bool needs { std.sys.Clock, std.sys.
 }
 
 test "certificates follow a clock that is put right" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, tls.Unaudited } {
         provide { std.sys.Clock.Test } {
             let dir = std.r#test.TempDir.with_prefix("MitralS")?
             defer std.r#test.TempDir.close_quiet(move dir)

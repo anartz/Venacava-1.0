@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: MIT
 // Copyright (C) 2026 anartz
 /// The server's side of TLS 1.2 (RFC 5246), for browsers and programs from before TLS 1.3. Only
 /// what is still thought to be safe: keys that are new for each connection (ECDHE, RFC 8422) and

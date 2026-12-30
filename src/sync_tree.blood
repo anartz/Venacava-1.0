@@ -263,14 +263,14 @@ pub fn etag(look: venacava.sync_plan.Look) -> str {
 
 /// Answers whoever has shown to be `user`.
 pub fn answer(a: venacava.app.App, mut c: venacava.wire.Conn, r: venacava.wire.Request, user: str)
-    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { venacava.wire.Hangup, venacava.dav.No } {
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { venacava.wire.Hangup, venacava.dav.No } {
     if r.path == "/sync/tree" && r.method == "GET" { return tree(a, mut c, r, user)? }
     if r.path == "/sync/hashes" && r.method == "POST" { return hashes(a, mut c, user)? }
     fail venacava.dav.No { status: if r.path == "/sync/tree" || r.path == "/sync/hashes" { 405 } else { 404 } }
 }
 
 priv fn tree(a: venacava.app.App, mut c: venacava.wire.Conn, r: venacava.wire.Request, user: str)
-    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { venacava.wire.Hangup, venacava.dav.No } {
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { venacava.wire.Hangup, venacava.dav.No } {
     let root = a.store.home(user).files()
     let known = r.header_or("If-None-Match", "")
     let h = venacava.wire.Headers.new()
@@ -294,7 +294,7 @@ priv const MOST_PATHS: u64 = 4 * 1024 * 1024
 /// Sends a line for each path in the body: `HASH SIZE TIME ID`, or `-` for what can't be read.
 /// Empty lines in between only say that a long file is still being read.
 priv fn hashes(a: venacava.app.App, mut c: venacava.wire.Conn, user: str)
-    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { venacava.wire.Hangup, venacava.dav.No } {
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { venacava.wire.Hangup, venacava.dav.No } {
     let home = a.store.home(user)
     let paths = (c.read_all(MOST_PATHS)? ?? fail venacava.dav.No { status: 413 }).into_str_lossy()
     let h = venacava.wire.Headers.new()
@@ -315,7 +315,7 @@ priv fn hashes(a: venacava.app.App, mut c: venacava.wire.Conn, user: str)
 }
 
 priv fn hash_line(mut c: venacava.wire.Conn, home: venacava.files.Home, path: str) -> str
-    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { venacava.wire.Hangup } {
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { venacava.wire.Hangup } {
     let place = venacava.paths.Place.parse(path) ?? return "-"
     let entry = home.stat(place) ?? return "-"
     if entry.folder { return "-" }

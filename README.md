@@ -263,7 +263,7 @@ HTTPS, also at home.
 
 ## Building it
 
-With Blood 0.0.26:
+With Blood 0.0.28:
 
 ```sh
 blood test
@@ -276,4 +276,5 @@ and the Build Tools of Visual Studio, and the program is called `venacava.exe`.
 ## Licence
 
 Copyright (C) 2026 anartz. Free software under the [GPL](LICENSE), version 3 or later, with no warranty.
-The parts of Blood that end up in the program are under the [MIT licence](licenses/blood.txt).
+[MitralS](https://github.com/anartz/MitralS) in `pkg/MitralS` is under the [MIT licence](licenses/MitralS.txt), and so are the
+parts of [Blood](licenses/blood.txt) that end up in the program.

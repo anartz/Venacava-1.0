@@ -25,7 +25,7 @@ pub struct App {
 
 /// `hint` is what the zone may be called.
 pub fn App.open(data: str, code: str, hint: str, door: MitralS.Settings) -> App
-    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, venacava.machine.Machine } fails { std.sys.IoError, std.Malformed, std.json.Bad, venacava.files.Trouble, NoHttps } {
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, venacava.machine.Machine, tls.Tls } fails { std.sys.IoError, std.Malformed, std.json.Bad, venacava.files.Trouble, NoHttps } {
     let zone = venacava.zone.Zone.load()
     let store = venacava.store.Store.open(data)?
     errdefer venacava.store.Store.close(move store)
@@ -44,7 +44,7 @@ pub fn App.open(data: str, code: str, hint: str, door: MitralS.Settings) -> App
     }
 }
 
-pub fn App.close(move a: App) {
+pub fn App.close(move a: App) needs { tls.Tls } {
     let App { store, locks, shelves, door, watches, .. } = move a
     MitralS.Door.close(move door)
     venacava.shelf.Shelves.close(move shelves)
@@ -102,12 +102,12 @@ pub fn page_headers() -> venacava.wire.Headers {
     h
 }
 
-pub fn show(mut c: venacava.wire.Conn, status: u16, page: html.Html) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { venacava.wire.Hangup } {
+pub fn show(mut c: venacava.wire.Conn, status: u16, page: html.Html) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { venacava.wire.Hangup } {
     c.reply(status, page_headers(), page.as_str())?
 }
 
 /// Sends the browser on to another page. After a form this keeps it from being sent twice.
-pub fn go(mut c: venacava.wire.Conn, url: str) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { venacava.wire.Hangup } {
+pub fn go(mut c: venacava.wire.Conn, url: str) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { venacava.wire.Hangup } {
     let h = page_headers()
     h.set("Location", url)
     c.reply(303, h, "")?
@@ -125,7 +125,7 @@ priv fn cookie_text(r: venacava.wire.Request, name: str, value: str, path: str, 
 }
 
 /// Answers one request, whatever comes of it.
-pub fn App.serve(a: App, mut c: venacava.wire.Conn, r: venacava.wire.Request) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, venacava.machine.Machine } fails { venacava.wire.Hangup } {
+pub fn App.serve(a: App, mut c: venacava.wire.Conn, r: venacava.wire.Request) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, venacava.machine.Machine, tls.Tls } fails { venacava.wire.Hangup } {
     if r.path == "/dav" || r.path.starts_with("/dav/") || r.path.starts_with("/sync/") {
         venacava.dav.serve(a, mut c, r)?
         return
@@ -189,7 +189,7 @@ priv fn is_foreign(r: venacava.wire.Request) -> bool {
     origin != "null" && origin != "http://$host" && origin != "https://$host"
 }
 
-priv fn App.route(a: App, mut c: venacava.wire.Conn, r: venacava.wire.Request) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, venacava.machine.Machine } fails { venacava.wire.Hangup, Stop } {
+priv fn App.route(a: App, mut c: venacava.wire.Conn, r: venacava.wire.Request) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, venacava.machine.Machine, tls.Tls } fails { venacava.wire.Hangup, Stop } {
     let get = r.method == "GET" || r.method == "HEAD"
     let post = r.method == "POST"
     if !get && !post { fail Stop { status: 405, en: "That can't be done here.", es: "Eso no se puede hacer aquí." } }
@@ -251,7 +251,7 @@ priv fn App.route(a: App, mut c: venacava.wire.Conn, r: venacava.wire.Request) n
 }
 
 /// What is the same for everybody.
-priv fn App.fixed(a: App, mut c: venacava.wire.Conn, r: venacava.wire.Request) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { venacava.wire.Hangup } {
+priv fn App.fixed(a: App, mut c: venacava.wire.Conn, r: venacava.wire.Request) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { venacava.wire.Hangup } {
     let h = venacava.wire.Headers.new()
     h.set("X-Content-Type-Options", "nosniff")
     if r.path == "/authority.pem" {
@@ -283,7 +283,7 @@ priv fn App.fixed(a: App, mut c: venacava.wire.Conn, r: venacava.wire.Request) -
 pub fn text_of(data: std.bytes.Bytes) -> str { data.clone().into_str_lossy() }
 
 /// Reads a form without files.
-pub fn read_form(mut c: venacava.wire.Conn, r: venacava.wire.Request) -> venacava.form.Fields needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { venacava.wire.Hangup, Stop } {
+pub fn read_form(mut c: venacava.wire.Conn, r: venacava.wire.Request) -> venacava.form.Fields needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { venacava.wire.Hangup, Stop } {
     let body = c.read_all(MOST_IN_FORM)? ?? fail Stop { status: 413, en: "That is too much text for one form.", es: "Es demasiado texto para un formulario." }
     let kind = r.header_or("Content-Type", "")
     let reader = venacava.form.Reader.of(kind) ?? return venacava.form.Fields.parse(body.into_str_lossy())
@@ -309,7 +309,7 @@ pub fn read_form(mut c: venacava.wire.Conn, r: venacava.wire.Request) -> venacav
 // Entering
 
 priv fn App.enter(a: App, mut c: venacava.wire.Conn, r: venacava.wire.Request, name: str, password: str, next: str)
-    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { venacava.wire.Hangup, venacava.store.Trouble } {
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } fails { venacava.wire.Hangup, venacava.store.Trouble } {
     let token = a.store.sign_in(name, password, r.header_or("User-Agent", ""))?
     let h = page_headers()
     h.set("Set-Cookie", cookie_text(r, COOKIE, token, "/", venacava.store.SESSION_TIME))
@@ -318,7 +318,7 @@ priv fn App.enter(a: App, mut c: venacava.wire.Conn, r: venacava.wire.Request, n
     c.reply(303, h, "")?
 }
 
-priv fn App.set_up(a: App, mut c: venacava.wire.Conn, r: venacava.wire.Request) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { venacava.wire.Hangup, Stop } {
+priv fn App.set_up(a: App, mut c: venacava.wire.Conn, r: venacava.wire.Request) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } fails { venacava.wire.Hangup, Stop } {
     let lang = lang_of(r)
     if r.method != "POST" {
         show(mut c, 200, venacava.pages.set_up(lang, .None, r.param("code"), ""))?
@@ -344,7 +344,7 @@ priv fn App.set_up(a: App, mut c: venacava.wire.Conn, r: venacava.wire.Request) 
     }
 }
 
-priv fn App.sign_in(a: App, mut c: venacava.wire.Conn, r: venacava.wire.Request) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { venacava.wire.Hangup, Stop } {
+priv fn App.sign_in(a: App, mut c: venacava.wire.Conn, r: venacava.wire.Request) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } fails { venacava.wire.Hangup, Stop } {
     let lang = lang_of(r)
     if r.method != "POST" {
         if a.store.visitor(cookie(r, COOKIE)).is_some() { go(mut c, "/files/")? } else { show(mut c, 200, venacava.pages.sign_in(lang, .None, "", r.param("next")))? }
@@ -362,7 +362,7 @@ priv fn App.sign_in(a: App, mut c: venacava.wire.Conn, r: venacava.wire.Request)
 }
 
 /// Signs out this browser.
-pub fn App.leave(a: App, here: Here, mut c: venacava.wire.Conn, r: venacava.wire.Request) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { venacava.wire.Hangup, Stop } {
+pub fn App.leave(a: App, here: Here, mut c: venacava.wire.Conn, r: venacava.wire.Request) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { venacava.wire.Hangup, Stop } {
     a.store.sign_out(here.token) catch { e => fail of_store(e) }
     let h = page_headers()
     h.set("Set-Cookie", cookie_text(r, COOKIE, "", "/", 0))
@@ -417,7 +417,7 @@ priv fn listing(home: venacava.files.Home, place: venacava.paths.Place, r: venac
 
 /// Sends the content of a file or folder, if the address asks for that and not for a page.
 priv fn App.content(a: App, mut c: venacava.wire.Conn, r: venacava.wire.Request, home: venacava.files.Home, e: venacava.files.Entry) -> bool
-    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { venacava.wire.Hangup, venacava.files.Trouble } {
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } fails { venacava.wire.Hangup, venacava.files.Trouble } {
     if e.folder {
         if r.param("zip") != "1" { return false }
         venacava.sending.zip(mut c, home, [e.place.clone()], if e.place.is_top() { lang_of(r).say("My files", "Mis archivos") } else { e.name }, a.zone)?
@@ -461,7 +461,7 @@ priv fn neighbours(mut s: venacava.pages.Showing, rows: Vec<venacava.pages.Row>)
     if i + 1 < rows.len() { s.after = .Some(rows[i + 1].entry.place.clone()) }
 }
 
-priv fn App.browse(a: App, here: Here, mut c: venacava.wire.Conn, r: venacava.wire.Request) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { venacava.wire.Hangup, Stop } {
+priv fn App.browse(a: App, here: Here, mut c: venacava.wire.Conn, r: venacava.wire.Request) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } fails { venacava.wire.Hangup, Stop } {
     let place = place_of(r, "/files/")?
     let e = here.home.stat(place) catch { x => fail of_files(x) }
     let sent = a.content(mut c, r, here.home, e) catch {
@@ -488,7 +488,7 @@ priv fn App.browse(a: App, here: Here, mut c: venacava.wire.Conn, r: venacava.wi
     c.reply(200, h, page.as_str())?
 }
 
-priv fn App.about(a: App, here: Here, mut c: venacava.wire.Conn, r: venacava.wire.Request) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { venacava.wire.Hangup, Stop } {
+priv fn App.about(a: App, here: Here, mut c: venacava.wire.Conn, r: venacava.wire.Request) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { venacava.wire.Hangup, Stop } {
     let place = place_of(r, "/about/")?
     if place.is_top() { return go(mut c, "/files/")? }
     let e = here.home.stat(place) catch { x => fail of_files(x) }
@@ -498,7 +498,7 @@ priv fn App.about(a: App, here: Here, mut c: venacava.wire.Conn, r: venacava.wir
     show(mut c, 200, here.view.about(s, here.view.notice(r.param("ok"), [])))?
 }
 
-priv fn edit(here: Here, mut c: venacava.wire.Conn, r: venacava.wire.Request) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { venacava.wire.Hangup, Stop } {
+priv fn edit(here: Here, mut c: venacava.wire.Conn, r: venacava.wire.Request) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { venacava.wire.Hangup, Stop } {
     let place = place_of(r, "/edit/")?
     let e = here.home.stat(place) catch { x => fail of_files(x) }
     let s = showing(here.home, e, r)?
@@ -510,7 +510,7 @@ priv fn edit(here: Here, mut c: venacava.wire.Conn, r: venacava.wire.Request) ne
 
 priv const FOUND: u64 = 200
 
-priv fn search(here: Here, mut c: venacava.wire.Conn, r: venacava.wire.Request) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { venacava.wire.Hangup, Stop } {
+priv fn search(here: Here, mut c: venacava.wire.Conn, r: venacava.wire.Request) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { venacava.wire.Hangup, Stop } {
     let query = r.param("q").trim().clone()
     if query.is_empty() { return go(mut c, "/files/")? }
     let hits = here.home.search(query, FOUND + 1) catch { e => fail of_files(e) }
@@ -526,7 +526,7 @@ priv fn search(here: Here, mut c: venacava.wire.Conn, r: venacava.wire.Request) 
 
 priv const PHOTOS: u64 = 120
 
-priv fn photos(here: Here, mut c: venacava.wire.Conn, r: venacava.wire.Request) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { venacava.wire.Hangup, Stop } {
+priv fn photos(here: Here, mut c: venacava.wire.Conn, r: venacava.wire.Request) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { venacava.wire.Hangup, Stop } {
     let places: Vec<venacava.paths.Place> = []
     here.home.walk(venacava.paths.Place.top()) { place, folder =>
         let name = place.name()
@@ -552,7 +552,7 @@ priv fn photos(here: Here, mut c: venacava.wire.Conn, r: venacava.wire.Request) 
 }
 
 pub fn App.settings(a: App, here: Here, mut c: venacava.wire.Conn, r: venacava.wire.Request, secret: str, problem: Option<Stop>)
-    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { venacava.wire.Hangup, Stop } {
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { venacava.wire.Hangup, Stop } {
     let s = venacava.pages.Settings {
         users: a.store.users()
         sessions: a.store.sessions(here.view.name)
@@ -568,7 +568,7 @@ pub fn App.settings(a: App, here: Here, mut c: venacava.wire.Conn, r: venacava.w
 
 // Shared links
 
-priv fn App.shared(a: App, mut c: venacava.wire.Conn, r: venacava.wire.Request) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { venacava.wire.Hangup, Stop } {
+priv fn App.shared(a: App, mut c: venacava.wire.Conn, r: venacava.wire.Request) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } fails { venacava.wire.Hangup, Stop } {
     let lang = lang_of(r)
     let rest: view str = r.path["/s/".len()..]
     let slash = rest.find("/") ?? rest.len()

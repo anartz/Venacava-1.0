@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: MIT
 // Copyright (C) 2026 anartz
 /// A connection on its way through the door. The first bytes decide what becomes of it: TLS 1.3,
 /// TLS 1.2, a check by a public authority, or a browser that forgot the `s` of `https`.
@@ -21,7 +21,7 @@ priv enum Coming {
     Listening
     /// A request without encryption.
     Asking { street: Street }
-    Newer { hs: tls.ServerHandshake }
+    Newer { conn: tls.Conn }
     /// `check` is for an authority that only wants to see the certificate.
     Older { older: Older, check: bool }
     /// Nothing is left but to send what is queued, and to wait until the client leaves.
@@ -80,7 +80,7 @@ pub fn Arrival.fd(a: Arrival) -> i32 { a.wire.borrow().raw_fd() }
 
 pub fn Arrival.wants_write(a: Arrival) -> bool { a.wire.wants_write() }
 
-pub fn Arrival.close(move a: Arrival) needs { std.sys.Net } {
+pub fn Arrival.close(move a: Arrival) needs { std.sys.Net, tls.Tls } {
     let Arrival { wire, rx, coming, seed, .. } = move a
     std.crypto.Wipe.wipe_in_place(mut seed)
     rx.zeroize()
@@ -88,9 +88,9 @@ pub fn Arrival.close(move a: Arrival) needs { std.sys.Net } {
     wire.close()
 }
 
-priv fn end_coming(move c: Coming) {
+priv fn end_coming(move c: Coming) needs { tls.Tls } {
     match move c {
-        .Newer { hs } => { let _ = hs.abort() }
+        .Newer { conn } => tls.Tls.close(move conn)
         .Older { older, .. } => older_wipe(move older)
         .Listening | .Asking { .. } | .Leaving { .. } => {}
     }
@@ -109,7 +109,7 @@ priv enum Turn {
 }
 
 /// Goes on as far as it can without waiting.
-pub fn Door.advance(d: Door, move a: Arrival) -> Came needs { std.sys.Net } {
+pub fn Door.advance(d: Door, move a: Arrival) -> Came needs { std.sys.Net, tls.Tls } {
     let Arrival { wire: first, rx, coming, seed, older } = move a
     loop (turn: Turn = Turn.On { coming: move coming, wire: move first }) {
         match move turn {
@@ -139,11 +139,11 @@ pub fn Door.advance(d: Door, move a: Arrival) -> Came needs { std.sys.Net } {
     }
 }
 
-priv fn turn_of(d: Door, move now: Coming, move wire: tls.io.Wire, mut rx: std.bytes.Bytes, seed: [u8; 32], older: bool) -> Turn needs { std.sys.Net } {
+priv fn turn_of(d: Door, move now: Coming, move wire: tls.io.Wire, mut rx: std.bytes.Bytes, seed: [u8; 32], older: bool) -> Turn needs { std.sys.Net, tls.Tls } {
     match move now {
         .Listening => listen(d, move wire, mut rx, seed, older)
         .Asking { street } => ask(d, move wire, mut rx, street)
-        .Newer { hs } => go_newer(move hs, move wire, mut rx)
+        .Newer { conn } => go_newer(move conn, move wire, mut rx)
         .Older { older: o, check } => go_older(move o, move wire, mut rx, check)
         .Leaving { told } => {
             rx.zeroize()
@@ -157,7 +157,7 @@ priv fn turn_of(d: Door, move now: Coming, move wire: tls.io.Wire, mut rx: std.b
 priv fn farewell(move wire: tls.io.Wire) -> Turn { Turn.On { coming: .Leaving { told: false }, wire: move wire } }
 
 /// Decides what the connection is, by its first message.
-priv fn listen(d: Door, move wire: tls.io.Wire, mut rx: std.bytes.Bytes, seed: [u8; 32], older: bool) -> Turn {
+priv fn listen(d: Door, move wire: tls.io.Wire, mut rx: std.bytes.Bytes, seed: [u8; 32], older: bool) -> Turn needs { tls.Tls } {
     if d.is_plain() {
         wire.queue_read(rx.view_of())
         return .In { line: line_clear(move wire) }
@@ -187,10 +187,10 @@ priv fn listen(d: Door, move wire: tls.io.Wire, mut rx: std.bytes.Bytes, seed: [
     }
 }
 
-priv fn begin_newer(d: Door, move wire: tls.io.Wire, seed: [u8; 32]) -> Turn {
-    let hs: Option<tls.ServerHandshake> = d.live.with { mut live => if live.server is .Some(s) { Option.Some(s.handshake(seed)) } else { Option.None } }
-    match move hs {
-        .Some(h) => .On { coming: .Newer { hs: move h }, wire: move wire }
+priv fn begin_newer(d: Door, move wire: tls.io.Wire, seed: [u8; 32]) -> Turn needs { tls.Tls } {
+    let begun: Option<tls.Conn> = d.live.with { mut live => if live.server is .Some(s) { (try tls.Tls.accept(s, seed)).ok() } else { Option.None } }
+    match move begun {
+        .Some(conn) => .On { coming: .Newer { conn: move conn }, wire: move wire }
         .None => .Out { wire: move wire }
     }
 }
@@ -234,24 +234,30 @@ priv fn follow(move begun: Begun, move wire: tls.io.Wire, mut rx: std.bytes.Byte
     }
 }
 
-priv fn go_newer(move hs: tls.ServerHandshake, move wire: tls.io.Wire, mut rx: std.bytes.Bytes) -> Turn needs { std.sys.Net } {
-    let tx = std.bytes.Bytes.new()
-    let got = try hs.step(mut rx, mut tx)
-    wire.queue_write(tx.view_of())
-    match move got {
-        .Err(_) => farewell(move wire)
-        .Ok(.NeedMore { hs: next }) => send_on(Coming.Newer { hs: move next }, move wire)
-        .Ok(.Established { session, peer }) => {
-            wire.queue_read(rx.view_of())
-            rx.zeroize()
-            let stream = tls.io.Stream.from_session(move wire, move session, peer.alpn)
+priv fn go_newer(move conn: tls.Conn, move wire: tls.io.Wire, mut rx: std.bytes.Bytes) -> Turn needs { std.sys.Net, tls.Tls } {
+    // From here on Blood's library takes what it needs out of the wire itself.
+    wire.queue_read(rx.view_of())
+    rx.zeroize()
+    match try wire.step_handshake(conn) {
+        .Err(_) => {
+            tls.Tls.close(move conn)
+            farewell(move wire)
+        }
+        .Ok(.NeedMore) => send_on(Coming.Newer { conn: move conn }, move wire)
+        .Ok(.ServerEstablished { peer }) => {
+            let stream = tls.io.Stream.from_conn(move wire, move conn, peer.alpn)
             let _ = stream.flush()
             .In { line: line_newer(move stream) }
+        }
+        // That is how a client's side ends, and this is none.
+        .Ok(.Established { .. }) => {
+            tls.Tls.close(move conn)
+            .Out { wire: move wire }
         }
     }
 }
 
-priv fn go_older(move o: Older, move wire: tls.io.Wire, mut rx: std.bytes.Bytes, check: bool) -> Turn needs { std.sys.Net } {
+priv fn go_older(move o: Older, move wire: tls.io.Wire, mut rx: std.bytes.Bytes, check: bool) -> Turn needs { std.sys.Net, tls.Tls } {
     let tx = std.bytes.Bytes.new()
     let got = try older_step(mut o, mut rx, mut tx)
     let done = got is .Ok(true)
@@ -269,7 +275,7 @@ priv fn go_older(move o: Older, move wire: tls.io.Wire, mut rx: std.bytes.Bytes,
 }
 
 /// Sends what is queued, and then waits for the client's answer.
-priv fn send_on(move coming: Coming, move wire: tls.io.Wire) -> Turn needs { std.sys.Net } {
+priv fn send_on(move coming: Coming, move wire: tls.io.Wire) -> Turn needs { std.sys.Net, tls.Tls } {
     if wire.flush() is .Failed { .. } {
         end_coming(move coming)
         return .Out { wire: move wire }

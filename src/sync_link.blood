@@ -135,7 +135,7 @@ priv fn why_not_safe(e: tls.Error) -> Trouble {
     }
 }
 
-pub fn Link.open(target: Target) -> Link needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { Trouble } {
+pub fn Link.open(target: Target) -> Link needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls } fails { Trouble } {
     let roots = if !target.address.secure {
         tls.TrustStore.new()
     } else if target.authority.is_empty() {
@@ -168,14 +168,14 @@ pub fn Link.open(target: Target) -> Link needs { std.sys.Fs, std.sys.Net, std.sy
     }
 }
 
-pub fn Link.close(move l: Link) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+pub fn Link.close(move l: Link) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
     let Link { client, socket, .. } = move l
     tls.Client.close(move client)
     socket.close()
 }
 
 /// Makes a connection, to the first address of the server that answers.
-priv fn dial(target: Target, client: tls.Client) -> http.Socket needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Trouble } {
+priv fn dial(target: Target, client: tls.Client) -> http.Socket needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } fails { Trouble } {
     let host = target.address.host
     let ips: Vec<std.sys.IpAddr> = []
     if (try std.sys.IpAddr.parse(host)).ok() is .Some(ip) { ips.push(ip) } else {
@@ -201,7 +201,7 @@ priv fn dial(target: Target, client: tls.Client) -> http.Socket needs { std.sys.
                 fail .Away { why: "this computer has no random numbers" }
             }
         }
-        let hello = tls.io.Handshake.from_client_manual(client, move fd, tls.array32(seed), std.sys.Clock.wall())
+        let hello = tls.io.Handshake.from_client_manual(client, move fd, tls.array32(seed), std.sys.Clock.wall()) catch { e => fail why_not_safe(e) }
         return http.Socket.handshake(move hello, std.sys.Clock.now() + TO_CONNECT.to_u64() * SECOND) catch {
             std.sys.IoError { kind, path } => fail why(std.sys.IoError { kind, path }),
             e => fail why_not_safe(e),
@@ -211,7 +211,7 @@ priv fn dial(target: Target, client: tls.Client) -> http.Socket needs { std.sys.
 }
 
 /// Makes sure that there is a connection which can be used.
-priv fn Link.ready(mut l: Link) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Trouble } {
+priv fn Link.ready(mut l: Link) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } fails { Trouble } {
     if !l.broken && l.body is .None && std.sys.Clock.now() - l.used < QUIET { return }
     l.broken = true
     let fresh = dial(l.target, l.client)?
@@ -222,7 +222,7 @@ priv fn Link.ready(mut l: Link) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, 
     l.rx.clear()
 }
 
-priv fn Link.write(mut l: Link, data: [u8]) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Trouble } {
+priv fn Link.write(mut l: Link, data: [u8]) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Trouble } {
     l.socket.write_all(data, std.sys.Clock.now() + FOR_A_PIECE) catch {
         std.sys.IoError { kind, path } => {
             l.broken = true
@@ -236,7 +236,7 @@ priv fn Link.write(mut l: Link, data: [u8]) needs { std.sys.Net, std.sys.Poll, s
 }
 
 /// Reads a line of an answer's head. Nothing comes back if that takes longer than `patience`.
-priv fn Link.line(mut l: Link, patience: u64) -> Option<str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Trouble } {
+priv fn Link.line(mut l: Link, patience: u64) -> Option<str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Trouble } {
     let line = l.socket.read_line_str(16_384, std.sys.Clock.now() + patience) catch {
         std.sys.IoError { kind: .TimedOut, .. } => return .None,
         std.sys.IoError { kind, path } => {
@@ -263,7 +263,7 @@ priv fn Link.line(mut l: Link, patience: u64) -> Option<str> needs { std.sys.Net
     line
 }
 
-priv fn Link.send_head(mut l: Link, method: str, path: str, headers: Vec<(str, str)>, length: Option<u64>, with: [u8]) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Trouble } {
+priv fn Link.send_head(mut l: Link, method: str, path: str, headers: Vec<(str, str)>, length: Option<u64>, with: [u8]) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Trouble } {
     let out = std.bytes.Bytes.with_capacity(1024 + with.len())
     out.push_str("$method $path HTTP/1.1\r\nHost: ${l.target.address.name()}\r\nAuthorization: ${l.login}\r\nUser-Agent: venacava-sync/${venacava.pages.VERSION}\r\n")
     for (name, value) in headers { out.push_str("$name: $value\r\n") }
@@ -275,7 +275,7 @@ priv fn Link.send_head(mut l: Link, method: str, path: str, headers: Vec<(str, s
 
 /// Sends a request that is complete in itself, and reads the start of the answer.
 pub fn Link.ask(mut l: Link, method: str, path: str, headers: Vec<(str, str)>, body: [u8]) -> Reply
-    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Trouble } {
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } fails { Trouble } {
     let length: Option<u64> = if method == "GET" || method == "HEAD" { .None } else { .Some(body.len()) }
     l.ready()?
     let first = try {
@@ -293,7 +293,7 @@ pub fn Link.ask(mut l: Link, method: str, path: str, headers: Vec<(str, str)>, b
 /// Begins to send a body of `length` bytes, which then go through `push`. The answer is there
 /// already if the server doesn't want it.
 pub fn Link.begin(mut l: Link, method: str, path: str, headers: Vec<(str, str)>, length: u64) -> Option<Reply>
-    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Trouble } {
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } fails { Trouble } {
     l.ready()?
     if length < WORTH_ASKING {
         l.send_head(method, path, headers, .Some(length), "")?
@@ -311,10 +311,10 @@ pub fn Link.begin(mut l: Link, method: str, path: str, headers: Vec<(str, str)>,
     .Some(l.head(first)?)
 }
 
-pub fn Link.push(mut l: Link, data: [u8]) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Trouble } { l.write(data)? }
+pub fn Link.push(mut l: Link, data: [u8]) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Trouble } { l.write(data)? }
 
 /// What the server said before it closed the connection in the middle of a body, if anything.
-pub fn Link.last_words(mut l: Link) -> Option<Reply> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+pub fn Link.last_words(mut l: Link) -> Option<Reply> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
     l.broken = true
     let said = try {
         let first = l.line(2 * SECOND)?
@@ -329,7 +329,7 @@ pub fn Link.last_words(mut l: Link) -> Option<Reply> needs { std.sys.Net, std.sy
 pub fn Link.give_up(mut l: Link) { l.broken = true }
 
 /// Reads the start of the answer to what was sent.
-pub fn Link.answer(mut l: Link) -> Reply needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Trouble } {
+pub fn Link.answer(mut l: Link) -> Reply needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Trouble } {
     while true {
         let first = l.line(TO_THINK)? ?? {
             l.broken = true
@@ -342,7 +342,7 @@ pub fn Link.answer(mut l: Link) -> Reply needs { std.sys.Net, std.sys.Poll, std.
 }
 
 /// Reads what is behind the first line of an answer, up to its body.
-priv fn Link.head(mut l: Link, first: str) -> Reply needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Trouble } {
+priv fn Link.head(mut l: Link, first: str) -> Reply needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Trouble } {
     let status = if first.starts_with("HTTP/1.") && first.len() >= 12 { std.num.parse_u64(first[9..12]) ?? 0 } else { 0 }
     let r = Reply { status: status.to_u16(), headers: [] }
     while true {
@@ -382,7 +382,7 @@ priv fn Link.over(mut l: Link) needs { std.sys.Clock } {
 
 /// Puts the next piece of the body at the end of `into`. The answer is how long it is, and 0
 /// stands for the end. A body that breaks off is an error.
-pub fn Link.read(mut l: Link, mut into: std.bytes.Bytes) -> u64 needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Trouble } {
+pub fn Link.read(mut l: Link, mut into: std.bytes.Bytes) -> u64 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Trouble } {
     match l.body {
         .None => 0
         .Sized => {
@@ -415,7 +415,7 @@ pub fn Link.read(mut l: Link, mut into: std.bytes.Bytes) -> u64 needs { std.sys.
     }
 }
 
-priv fn Link.receive(mut l: Link, mut into: std.bytes.Bytes, most: u64) -> u64 needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Trouble } {
+priv fn Link.receive(mut l: Link, mut into: std.bytes.Bytes, most: u64) -> u64 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Trouble } {
     let n = l.socket.read(mut into, most, std.sys.Clock.now() + FOR_A_PIECE) catch {
         std.sys.IoError { kind, path } => {
             l.broken = true
@@ -437,7 +437,7 @@ priv fn Link.receive(mut l: Link, mut into: std.bytes.Bytes, most: u64) -> u64 n
 priv const MOST: u64 = 512 * 1024 * 1024
 
 /// The whole body, unpacked.
-pub fn Link.text(mut l: Link, r: Reply) -> std.bytes.Bytes needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Trouble } {
+pub fn Link.text(mut l: Link, r: Reply) -> std.bytes.Bytes needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Trouble } {
     let all = std.bytes.Bytes.new()
     while l.read(mut all)? > 0 {
         if all.len() > MOST {
@@ -453,7 +453,7 @@ pub fn Link.text(mut l: Link, r: Reply) -> std.bytes.Bytes needs { std.sys.Net, 
 }
 
 /// Reads the rest of a short body, so that the next request can follow.
-pub fn Link.skip(mut l: Link) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Trouble } {
+pub fn Link.skip(mut l: Link) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Trouble } {
     let waste = std.bytes.Bytes.new()
     while l.read(mut waste)? > 0 {
         if waste.len() > WORTH_ASKING {

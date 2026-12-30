@@ -104,7 +104,7 @@ priv fn of_shelf(t: venacava.shelf.Trouble) -> venacava.app.Stop {
 // Which page
 
 pub fn serve(a: venacava.app.App, here: venacava.app.Here, mut c: venacava.wire.Conn, r: venacava.wire.Request)
-    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { venacava.wire.Hangup, venacava.app.Stop } {
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } fails { venacava.wire.Hangup, venacava.app.Stop } {
     let post = r.method == "POST"
     match r.path {
         "/contacts" | "/contacts/" => if !post { return list(a, here, mut c, r)? }
@@ -197,7 +197,7 @@ priv fn letter_of(key: str) -> str {
 // The list
 
 priv fn list(a: venacava.app.App, here: venacava.app.Here, mut c: venacava.wire.Conn, r: venacava.wire.Request)
-    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { venacava.wire.Hangup, venacava.app.Stop } {
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } fails { venacava.wire.Hangup, venacava.app.Stop } {
     let query = r.param("q").trim().clone()
     let (_, rows) = gather(a, here, query)?
     let v = here.view
@@ -325,7 +325,7 @@ priv fn open(a: venacava.app.App, here: venacava.app.Here, spot: Spot) -> (venac
 priv fn sheet_of(data: Vec<u8>) -> venacava.lines.Sheet fails { venacava.app.Stop } { venacava.lines.Sheet.read(data.view_of()) catch { _ => fail of_shelf(.Unreadable) } }
 
 priv fn one(a: venacava.app.App, here: venacava.app.Here, mut c: venacava.wire.Conn, r: venacava.wire.Request, spot: Spot)
-    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { venacava.wire.Hangup, venacava.app.Stop } {
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } fails { venacava.wire.Hangup, venacava.app.Stop } {
     let (item, data) = open(a, here, spot)?
     if !r.param("photo").is_empty() { return photo(a, mut c, r, item, data)? }
     let v = here.view
@@ -342,7 +342,7 @@ priv fn one(a: venacava.app.App, here: venacava.app.Here, mut c: venacava.wire.C
 
 /// The picture. It is always made anew as a JPEG, so that nothing else can pass for one.
 priv fn photo(a: venacava.app.App, mut c: venacava.wire.Conn, r: venacava.wire.Request, item: venacava.shelf.Item, data: Vec<u8>)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { venacava.wire.Hangup, venacava.app.Stop } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { venacava.wire.Hangup, venacava.app.Stop } {
     let h = venacava.wire.Headers.new()
     h.set("X-Content-Type-Options", "nosniff")
     let small = r.param("small") == "1"
@@ -577,7 +577,7 @@ priv fn form(v: venacava.pages.View, s: Sheet) -> html.Html {
 priv struct Sent { f: venacava.form.Fields, file: Vec<u8> }
 
 priv fn receive(here: venacava.app.Here, mut c: venacava.wire.Conn, r: venacava.wire.Request, most: u64) -> Sent
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { venacava.wire.Hangup, venacava.app.Stop } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { venacava.wire.Hangup, venacava.app.Stop } {
     let broken = stop(400, "The form arrived incomplete.", "El formulario ha llegado incompleto.")
     let reader = venacava.form.Reader.of(r.header_or("Content-Type", "")) ?? {
         let f = venacava.app.read_form(mut c, r)?
@@ -684,7 +684,7 @@ priv fn checked(a: venacava.app.App, v: venacava.pages.View, mut t: Typed, file:
 
 priv fn seconds(v: venacava.pages.View) -> i64 { v.now.ns / 1_000_000_000 }
 
-priv fn blank(a: venacava.app.App, here: venacava.app.Here, mut c: venacava.wire.Conn) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { venacava.wire.Hangup, venacava.app.Stop } {
+priv fn blank(a: venacava.app.App, here: venacava.app.Here, mut c: venacava.wire.Conn) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } fails { venacava.wire.Hangup, venacava.app.Stop } {
     let books = books_of(a, here)?
     let book = books[0].id.clone()
     venacava.app.show(mut c, 200, form(here.view, Sheet { typed: typed(venacava.cards.Card.empty()), to: "/contacts/new", back: "/contacts", etag: "", books, book, photo: "", problem: .None }))?
@@ -696,7 +696,7 @@ priv fn books_of(a: venacava.app.App, here: venacava.app.Here) -> Vec<Book> need
     books
 }
 
-priv fn add(a: venacava.app.App, here: venacava.app.Here, mut c: venacava.wire.Conn, r: venacava.wire.Request) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { venacava.wire.Hangup, venacava.app.Stop } {
+priv fn add(a: venacava.app.App, here: venacava.app.Here, mut c: venacava.wire.Conn, r: venacava.wire.Request) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } fails { venacava.wire.Hangup, venacava.app.Stop } {
     let sent = receive(here, mut c, r, MOST_IN_FORM)?
     let t = typed_in(sent.f)
     let books = books_of(a, here)?
@@ -725,7 +725,7 @@ priv fn sheet(spot: Spot, t: Typed, etag: str, photo: str, problem: Option<str>)
     Sheet { typed: t.clone(), to: "${spot.url()}/edit", back: spot.url(), etag: etag.clone(), books: [], book: "", photo: photo.clone(), problem: problem.clone() }
 }
 
-priv fn edit(a: venacava.app.App, here: venacava.app.Here, mut c: venacava.wire.Conn, spot: Spot) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { venacava.wire.Hangup, venacava.app.Stop } {
+priv fn edit(a: venacava.app.App, here: venacava.app.Here, mut c: venacava.wire.Conn, spot: Spot) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } fails { venacava.wire.Hangup, venacava.app.Stop } {
     let (item, data) = open(a, here, spot)?
     let card = venacava.cards.of(sheet_of(data)?, 0)
     venacava.app.show(mut c, 200, form(here.view, sheet(spot, typed(card), item.etag, photo_url(spot, item), .None)))?
@@ -744,7 +744,7 @@ priv fn replace(a: venacava.app.App, here: venacava.app.Here, spot: Spot, card: 
     .None
 }
 
-priv fn change(a: venacava.app.App, here: venacava.app.Here, mut c: venacava.wire.Conn, r: venacava.wire.Request, spot: Spot) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { venacava.wire.Hangup, venacava.app.Stop } {
+priv fn change(a: venacava.app.App, here: venacava.app.Here, mut c: venacava.wire.Conn, r: venacava.wire.Request, spot: Spot) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } fails { venacava.wire.Hangup, venacava.app.Stop } {
     let sent = receive(here, mut c, r, MOST_IN_FORM)?
     let t = typed_in(sent.f)
     let etag = sent.f.get("etag")
@@ -763,7 +763,7 @@ priv fn change(a: venacava.app.App, here: venacava.app.Here, mut c: venacava.wir
 
 // Deleting
 
-priv fn remove(a: venacava.app.App, here: venacava.app.Here, mut c: venacava.wire.Conn, r: venacava.wire.Request) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { venacava.wire.Hangup, venacava.app.Stop } {
+priv fn remove(a: venacava.app.App, here: venacava.app.Here, mut c: venacava.wire.Conn, r: venacava.wire.Request) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } fails { venacava.wire.Hangup, venacava.app.Stop } {
     let f = venacava.app.read_form(mut c, r)?
     sealed(here, f)?
     let id = discard(a, here, Spot { book: f.get("book"), name: f.get("name") })?
@@ -846,7 +846,7 @@ priv fn take_all(a: venacava.app.App, here: venacava.app.Here, data: Vec<u8>) ->
     n
 }
 
-priv fn take_in(a: venacava.app.App, here: venacava.app.Here, mut c: venacava.wire.Conn, r: venacava.wire.Request) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { venacava.wire.Hangup, venacava.app.Stop } {
+priv fn take_in(a: venacava.app.App, here: venacava.app.Here, mut c: venacava.wire.Conn, r: venacava.wire.Request) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } fails { venacava.wire.Hangup, venacava.app.Stop } {
     let sent = receive(here, mut c, r, MOST_IN_FILE)?
     let n = take_all(a, here, sent.file)?
     if n.added + n.there + n.bad == 0 {
@@ -856,7 +856,7 @@ priv fn take_in(a: venacava.app.App, here: venacava.app.Here, mut c: venacava.wi
 }
 
 /// Sends all contacts as one file, one after the other. The shelves are free meanwhile.
-priv fn export(a: venacava.app.App, here: venacava.app.Here, mut c: venacava.wire.Conn) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { venacava.wire.Hangup, venacava.app.Stop } {
+priv fn export(a: venacava.app.App, here: venacava.app.Here, mut c: venacava.wire.Conn) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } fails { venacava.wire.Hangup, venacava.app.Stop } {
     let paths: Vec<str> = []
     let ids = a.shelves.all(here.home, .Contacts) catch { e => fail of_shelf(e) }
     for id in ids {

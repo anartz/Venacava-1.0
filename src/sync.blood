@@ -93,7 +93,7 @@ priv fn read_options() -> Option<Options> needs { std.sys.Env } fails { Wrong } 
 }
 
 /// Runs until it is stopped, or until somebody has to do something.
-pub fn run() needs { std.sys.Host, venacava.machine.Machine } fails { Wrong } {
+pub fn run() needs { std.sys.Host, venacava.machine.Machine, tls.Tls } fails { Wrong } {
     let o = read_options()? ?? {
         std.sys.Stdio.write_out(help()) ?? ()
         return
@@ -135,7 +135,7 @@ priv fn words_for(t: venacava.sync_round.Trouble) -> str {
 
 /// Makes the first connection. A computer often starts before its network is there, so unless
 /// this is for one round, it waits.
-priv fn connect(o: Options, s: venacava.sync_round.Settings) -> venacava.sync_link.Link needs { std.sys.Host } fails { Wrong } {
+priv fn connect(o: Options, s: venacava.sync_round.Settings) -> venacava.sync_link.Link needs { std.sys.Host, tls.Tls } fails { Wrong } {
     let wait: u64 = 5
     let first = true
     while true {
@@ -156,7 +156,7 @@ priv fn connect(o: Options, s: venacava.sync_round.Settings) -> venacava.sync_li
 }
 
 /// One round after the other.
-priv fn go_on(o: Options, mut k: venacava.sync_round.Keeper, state: str, password: str) needs { std.sys.Host, venacava.machine.Machine } fails { Wrong } {
+priv fn go_on(o: Options, mut k: venacava.sync_round.Keeper, state: str, password: str) needs { std.sys.Host, venacava.machine.Machine, tls.Tls } fails { Wrong } {
     let trash = "$state/trash"
     let away: u64 = 0
     let waits: u64 = 0

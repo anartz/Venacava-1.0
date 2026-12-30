@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: MIT
 // Copyright (C) 2026 anartz
 /// Writes certificates that Blood's own library doesn't: for several names at once, requests to
 /// a public authority (PKCS#10, RFC 2986), and what `tls-alpn-01` asks for (RFC 8737). All of

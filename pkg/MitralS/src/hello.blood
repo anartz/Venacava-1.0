@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: MIT
 // Copyright (C) 2026 anartz
 /// Reads the first message of a client, the ClientHello (RFC 8446 §4.1.2 and RFC 5246 §7.4.1.2),
 /// to know which version of TLS it wants and for what. It only looks: whoever goes on with the
