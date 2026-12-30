@@ -80,7 +80,7 @@ priv fn View.todo(v: View, cals: Vec<Cal>, t: Todo, now: i64) -> html.Html {
     let level = html.when(!t.done && venacava.drafts.urgency(t.priority) == 1) { html" <span class='tag'>${v.say("High priority", "Prioridad alta")}</span>" }
     let whole = if t.whole.is_empty() { "" } else { v.say("part of “${t.whole}” · ", "parte de «${t.whole}» · ") }
     let icon = if t.done { venacava.look.Icon.Done } else { venacava.look.Icon.Task }
-    html"<li class='todo${if t.done { " done" } else { "" }}'><button class='tick' name='${if t.done { "open" } else { "done" }}' value='$url' aria-label='$label'>${icon.html()}</button><a class='open event${if t.done { " done" } else { "" }}' href='/calendar/event/$url'><span class='name'>$title$level<span class='in'>$when$whole<i class='dot c${c.colour}'></i>${c.name}</span></span>${html.when(t.repeats) { venacava.look.Icon.Again.html() }}</a></li>"
+    html"<li class='todo${if t.done { " done" } else { "" }}'><button class='tick' name='${if t.done { "open" } else { "done" }}' value='$url' aria-label='$label'>${icon.html()}</button><a class='open event${if t.done { " done" } else { "" }}' href='/calendar/event/$url'><span class='name'><span class='said'>$title</span>$level<span class='in'>$when$whole<i class='dot c${c.colour}'></i>${c.name}</span></span>${html.when(t.repeats) { venacava.look.Icon.Again.html() }}</a></li>"
 }
 
 priv fn is_late(t: Todo, today: i64, now: i64) -> bool { if t.day { venacava.days.down(t.due, A_DAY) < today } else { t.due < now } }

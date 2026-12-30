@@ -64,7 +64,8 @@ pub const CALENDAR_STYLE: str = """
     .event.done + .tick, .done .tick { color: var(--red); }
     .todo .dot { margin: 0 6px 0 0; width: 9px; height: 9px; }
     .late { color: var(--red); font-weight: 600; }
-    .todo .in { display: inline-block; width: 100%; }
+    .todo .event.done .name { text-decoration: none; }
+    .todo.done .said { text-decoration: line-through; }
     .quick { display: flex; flex-wrap: wrap; gap: 10px; margin-bottom: 18px; }
     .quick .text { flex: 1 1 150px; width: auto; min-width: 0; }
     .quick .text.long { flex: 6 1 260px; }

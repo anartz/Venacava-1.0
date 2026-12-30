@@ -2,7 +2,7 @@
 
 [English](README.md) · **Castellano**
 
-Tu propia nube en casa: archivos, fotos, calendario y contactos, en un ordenador tuyo. Es un solo
+Tu propia nube en casa: archivos, fotos, calendario, tareas y contactos, en un ordenador tuyo. Es un solo
 programa pequeño, escrito de principio a fin en el lenguaje [Blood](https://github.com/anomalyco/blood).
 Sus páginas no llevan JavaScript, así que funcionan en
 [Hemoglobin](https://github.com/G-man3207/Hemoglobin) y también en los navegadores de siempre.
@@ -18,26 +18,34 @@ Sus páginas no llevan JavaScript, así que funcionan en
 - **Fotos:** todas tus fotos y vídeos por meses, estén en la carpeta que estén.
 - **Ver sin descargar:** las imágenes, los vídeos, el sonido, los PDF y los textos se abren en el
   navegador. Los textos se pueden editar ahí mismo.
+- **Versiones anteriores:** cuando un archivo se sustituye, lo que había antes se queda 30 días. Puedes verlo,
+  descargarlo o recuperarlo.
+- **Carpetas en común:** dale una carpeta a la gente de casa, solo para verla o también para cambiarla. Sale entre
+  sus propios archivos, en todos sus dispositivos.
 - **Enlaces para compartir:** de un archivo o de una carpeta, por unos días o para siempre, y con
   contraseña si quieres.
 - **Como un disco (WebDAV):** Mac, Windows, Linux y los móviles pueden abrir los archivos sin navegador.
 - **Calendario:** por meses o en lista, con eventos que se repiten y varios calendarios. Los móviles y los
   ordenadores mantienen el suyo al día con él (CalDAV).
+- **Tareas:** apúntalas, con fecha, prioridad o aviso si quieres, y márcalas como hechas. Las que se repiten pasan
+  solas a la próxima vez. Salen también en las aplicaciones de tareas de tus dispositivos.
 - **Contactos:** con fotos, cumpleaños y buscador, también al día con tus aparatos (CardDAV). Los dos
   aceptan lo que tengas en otro sitio, en archivos .ics y .vcf, y te lo devuelven todo igual.
 - **Una carpeta al día:** en un ordenador con Linux, el mismo programa mantiene iguales una carpeta y tus
   archivos del servidor, en los dos sentidos.
-- **La gente de casa:** cada persona tiene su cuenta y sus archivos.
+- **La gente de casa:** cada persona tiene su cuenta y sus archivos, y comparte solo lo que quiere.
 - **Papelera:** lo que borras se queda ahí 30 días.
 - En inglés, y en castellano si lo eliges. Claro y oscuro, en el móvil o en el ordenador.
 
-Tus archivos son archivos normales y están en `venacava-data/users/NOMBRE/files`. Cada evento es un archivo
-.ics y cada contacto un archivo .vcf, en las carpetas de al lado. Para hacer una copia de seguridad, copia
+Tus archivos son archivos normales y están en `venacava-data/users/NOMBRE/files`. Cada evento y cada tarea es un
+archivo .ics y cada contacto un archivo .vcf, en las carpetas de al lado. Para hacer una copia de seguridad, copia
 `venacava-data`.
 
 ![Todas las fotos, mes a mes, con el aspecto oscuro, y una puesta de sol en un móvil](docs/photos.webp)
 
-![Un mes en el calendario, y un contacto con foto, teléfonos y cumpleaños](docs/days.webp)
+![Un mes en el calendario, la lista de tareas en un móvil, y un contacto con foto y teléfonos](docs/days.webp)
+
+![La lista de archivos con una carpeta compartida con dos personas, y las versiones anteriores de una receta](docs/family.webp)
 
 ## Lo ligera que es
 
@@ -45,7 +53,7 @@ Medido en Linux de 64 bits:
 
 | | |
 |---|---|
-| El programa | Un archivo de unos 4,6 MB, sin nada que instalar y sin base de datos |
+| El programa | Un archivo de unos 4,8 MB, sin nada que instalar y sin base de datos |
 | Memoria cuando nadie la usa | 6 MB |
 | Memoria en uso | Unos 25 MB, y hasta 50 MB un momento mientras alguien entra |
 | Procesador cuando nadie la usa | Prácticamente nada |
@@ -70,7 +78,7 @@ Para Mac todavía no hay. Sus navegadores y su Finder pueden usar uno que esté 
 
 | Navegador | Probado con |
 |---|---|
-| Hemoglobin | 0.6.6 |
+| Hemoglobin | 0.7.4 |
 | Chrome, Edge y los demás basados en Chromium | Chromium 159 |
 | Firefox | 153 ESR |
 | Safari | WebKitGTK 2.52, que tiene el mismo motor. No en un Mac ni en un iPhone |
@@ -159,7 +167,18 @@ Restart=on-failure
 WantedBy=multi-user.target
 ```
 
-## Calendario y contactos en tus dispositivos
+## Carpetas en común y versiones anteriores
+
+Para compartir una carpeta en casa, abre sus opciones y elige a la persona en *Compartir en casa*. La encontrará al
+principio de sus propios archivos, y ahí puede ponerle otro nombre. Si la borra, solo sale de ella, y a la tuya no le
+pasa nada. Lo que borre dentro va a tu papelera. En *Compartido* está todo lo que compartes y lo que comparten
+contigo, y ahí se deja de compartir.
+
+Cuando un archivo se sustituye, en las páginas, por WebDAV o con el sincronizador, se guarda el de antes. Están en
+*Versiones anteriores*, en las opciones del archivo. Se quedan hasta 30 de cada archivo, durante 30 días. Si el disco
+del servidor está casi lleno, se van primero las más antiguas. Los ajustes dicen cuánto ocupan y permiten borrarlas.
+
+## Calendario, tareas y contactos en tus dispositivos
 
 Crea en los ajustes una contraseña para el dispositivo. En esa misma página están la dirección, que es la que
 abres en el navegador, y tu usuario. Después:
@@ -171,8 +190,8 @@ abres en el navegador, y tu usuario. Después:
 - **Thunderbird:** crea un calendario nuevo en la red, y añade una libreta de direcciones CardDAV.
 
 Lo que manda un dispositivo se guarda tal cual, también lo que Vena Cava no enseña. Los calendarios aún no se
-pueden compartir entre personas y no hay invitaciones por correo. Las tareas se guardan y se ven, pero solo las
-puede cambiar la aplicación de la que vienen.
+pueden compartir entre personas y no hay invitaciones por correo. Las tareas están en los mismos calendarios, para las
+aplicaciones que también las enseñan, como Thunderbird, o Tasks.org junto a DAVx⁵.
 
 ## Mantener una carpeta al día
 
@@ -195,6 +214,8 @@ se puede retirar ahí cuando quieras. Si el servidor usa `--https home`, copia s
   antigua se guarda igual. En el propio ordenador del servidor va a la papelera.
 - Lo que borras aquí va a la papelera del servidor. Lo que se borró allí se queda aquí 30 días, en
   `~/.local/state/venacava`.
+- Las carpetas que otros comparten contigo también están. En una que solo puedes ver, lo que cambies se queda en tu
+  ordenador, y lo que borres vuelve.
 - Si falta la carpeta, o ha desaparecido la mayoría de los archivos en un lado, se para y no borra nada. Casi
   siempre es que un disco no está conectado. Con `--allow-deletions` le dices que era a propósito.
 - Se puede parar en cualquier momento y sigue donde estaba. Si el servidor no está, espera.
@@ -256,7 +277,7 @@ con HTTPS, también en casa.
 
 ## Lo que debes saber antes de confiar en ella
 
-- Es la versión 0.1, y el propio Blood está todavía en pruebas. Guarda otra copia de tus archivos en otro
+- Es la versión 0.2, y el propio Blood está todavía en pruebas. Guarda otra copia de tus archivos en otro
   sitio.
 - Nadie ha auditado su seguridad, ni la criptografía de la biblioteca de Blood y de MitralS.
 - No tiene documentos de oficina, como sí tiene Nextcloud, ni aplicaciones propias para el móvil.
