@@ -1,9 +1,9 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: MIT
 // Copyright (C) 2026 anartz
 namespace MitralS
 
 test "a session inside the program carries bytes both ways" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, tls.Unaudited } {
         let dir = std.r#test.TempDir.with_prefix("MitralS")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let door = Door.open(Settings { source: .Local { title: "Try" }, names: ["localhost"], dir: "${dir.path()}/https" })?
@@ -16,7 +16,7 @@ test "a session inside the program carries bytes both ways" {
     }
 }
 
-priv fn talk_inside(door: Door) needs { std.sys.Net, std.sys.Clock, std.sys.Random } fails { Trouble } {
+priv fn talk_inside(door: Door) needs { std.sys.Net, std.sys.Clock, std.sys.Random, tls.Tls } fails { Trouble } {
     let Ends { ours, program } = agree_inside(door, std.sys.Clock.now() + SECOND)?
     let a = line_newer(move ours)
     let b = line_newer(move program)
@@ -29,7 +29,7 @@ priv fn talk_inside(door: Door) needs { std.sys.Net, std.sys.Clock, std.sys.Rand
     if heard != " one one two two" { fail Trouble.Refused { text: heard } }
 }
 
-priv fn say_and_hear(mut from: Line, mut to: Line, text: str) -> str needs { std.sys.Net } {
+priv fn say_and_hear(mut from: Line, mut to: Line, text: str) -> str needs { std.sys.Net, tls.Tls } {
     let said = from.write(text)
     let got = std.bytes.Bytes.new()
     while said is .Moved && got.is_empty() { if to.read(mut got) is .Failed { return "broken" } }
@@ -37,7 +37,7 @@ priv fn say_and_hear(mut from: Line, mut to: Line, text: str) -> str needs { std
 }
 
 test "the way inside doesn't end after some months" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, tls.Unaudited } {
         provide { std.sys.Clock.Test } {
             std.sys.Clock.Test.advance(std.time.Duration { ns: EARLIEST + DAY })
             let dir = std.r#test.TempDir.with_prefix("MitralS")?

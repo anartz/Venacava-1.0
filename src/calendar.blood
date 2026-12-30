@@ -33,7 +33,7 @@ pub fn is_for(r: venacava.wire.Request) -> bool { r.path == "/calendar" || r.pat
 
 /// Shows one of the pages.
 pub fn page(a: venacava.app.App, here: venacava.app.Here, mut c: venacava.wire.Conn, r: venacava.wire.Request)
-    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { venacava.wire.Hangup, venacava.app.Stop } {
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } fails { venacava.wire.Hangup, venacava.app.Stop } {
     let v = here.view
     let undo = venacava.form.Fields.parse(r.query).every("undo")
     let notice = if r.param("ok") == "imported" { v.imported(std.num.parse_u64(r.param("n")) ?? 0, std.num.parse_u64(r.param("bad")) ?? 0) } else { v.notice(r.param("ok"), undo) }
@@ -179,7 +179,7 @@ priv fn bit_of(mut z: venacava.moments.Zones, s: venacava.lines.Sheet, t: venaca
 // Searching
 
 priv fn search(a: venacava.app.App, here: venacava.app.Here, mut c: venacava.wire.Conn, r: venacava.wire.Request)
-    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { venacava.wire.Hangup, venacava.app.Stop } {
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } fails { venacava.wire.Hangup, venacava.app.Stop } {
     let query = r.param("q").trim().clone()
     if query.is_empty() { return venacava.app.go(mut c, "/calendar")? }
     let key = venacava.sorting.plain(query)
@@ -262,7 +262,7 @@ priv fn draft_of(mut z: venacava.moments.Zones, s: venacava.lines.Sheet, t: vena
 }
 
 priv fn occasion(a: venacava.app.App, here: venacava.app.Here, mut c: venacava.wire.Conn, r: venacava.wire.Request, id: str, name: str, notice: html.Html)
-    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { venacava.wire.Hangup, venacava.app.Stop } {
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } fails { venacava.wire.Hangup, venacava.app.Stop } {
     let o = open(a, here, id, name)?
     let s = o.sheet
     let z = venacava.moments.Zones.new(a.zone)
@@ -297,7 +297,7 @@ priv fn occasion(a: venacava.app.App, here: venacava.app.Here, mut c: venacava.w
 
 /// The form for a new event.
 priv fn fresh(a: venacava.app.App, here: venacava.app.Here, mut c: venacava.wire.Conn, r: venacava.wire.Request)
-    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { venacava.wire.Hangup, venacava.app.Stop } {
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } fails { venacava.wire.Hangup, venacava.app.Stop } {
     let v = here.view
     let (cals, _) = look(a, here, { _ => false })?
     let day = sane(venacava.days.parse(r.param("day")) ?? v.today()) ?? v.today()
@@ -312,7 +312,7 @@ priv fn fresh(a: venacava.app.App, here: venacava.app.Here, mut c: venacava.wire
 }
 
 priv fn edit(a: venacava.app.App, here: venacava.app.Here, mut c: venacava.wire.Conn, r: venacava.wire.Request, id: str, name: str)
-    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { venacava.wire.Hangup, venacava.app.Stop } {
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } fails { venacava.wire.Hangup, venacava.app.Stop } {
     let o = open(a, here, id, name)?
     let z = venacava.moments.Zones.new(a.zone)
     let (old, at) = before(mut z, o.sheet, number(r.param("at")))?
@@ -393,7 +393,7 @@ pub fn filled(f: venacava.form.Fields, old: venacava.drafts.Draft) -> (venacava.
 
 /// Does what the forms of the calendar ask for. The answer is whether it was one of them.
 pub fn act(a: venacava.app.App, here: venacava.app.Here, mut c: venacava.wire.Conn, r: venacava.wire.Request, f: venacava.form.Fields) -> bool
-    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { venacava.wire.Hangup, venacava.app.Stop } {
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } fails { venacava.wire.Hangup, venacava.app.Stop } {
     match r.path {
         "/do/event" => save(a, here, mut c, f)?
         "/do/unevent" => remove(a, here, mut c, f)?
@@ -428,7 +428,7 @@ priv fn rewritten(h: venacava.drafts.Hand, mut z: venacava.moments.Zones, s: ven
 }
 
 priv fn save(a: venacava.app.App, here: venacava.app.Here, mut c: venacava.wire.Conn, f: venacava.form.Fields)
-    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { venacava.wire.Hangup, venacava.app.Stop } {
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } fails { venacava.wire.Hangup, venacava.app.Stop } {
     let name = f.get("file")
     let old_cal = f.get("old_cal")
     let cal = f.get("cal")
@@ -484,7 +484,7 @@ priv fn save(a: venacava.app.App, here: venacava.app.Here, mut c: venacava.wire.
 }
 
 priv fn remove(a: venacava.app.App, here: venacava.app.Here, mut c: venacava.wire.Conn, f: venacava.form.Fields)
-    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { venacava.wire.Hangup, venacava.app.Stop } {
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } fails { venacava.wire.Hangup, venacava.app.Stop } {
     let name = f.get("file")
     let o = open(a, here, f.get("cal"), name)?
     let z = venacava.moments.Zones.new(a.zone)
@@ -514,7 +514,7 @@ priv fn remove(a: venacava.app.App, here: venacava.app.Here, mut c: venacava.wir
 
 /// Makes a calendar, or changes its name and colour.
 priv fn describe(a: venacava.app.App, here: venacava.app.Here, mut c: venacava.wire.Conn, f: venacava.form.Fields)
-    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { venacava.wire.Hangup, venacava.app.Stop } {
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } fails { venacava.wire.Hangup, venacava.app.Stop } {
     let name = venacava.events.brief(f.get("name"), 200)
     if name.is_empty() { fail wrong("A calendar needs a name.", "Un calendario necesita un nombre.") }
     let colour = std.num.min(std.num.parse_u64(f.get("colour")) ?? 0, venacava.pages.COLOURS.len() - 1)
@@ -543,7 +543,7 @@ pub const IMPORT: str = "/do/import/"
 
 /// Receives a file with events. Those that are there already are replaced.
 pub fn import(a: venacava.app.App, here: venacava.app.Here, mut c: venacava.wire.Conn, r: venacava.wire.Request)
-    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { venacava.wire.Hangup, venacava.app.Stop } {
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } fails { venacava.wire.Hangup, venacava.app.Stop } {
     let id = plain(r.path[IMPORT.len()..])?
     let data = venacava.actions.one_file(here, mut c, r, MOST_IN_IMPORT)?
     let raw = data.view_of()
@@ -581,7 +581,7 @@ pub fn import(a: venacava.app.App, here: venacava.app.Here, mut c: venacava.wire
 
 /// Sends one event as it is, or a whole calendar as one file.
 priv fn export(a: venacava.app.App, here: venacava.app.Here, mut c: venacava.wire.Conn, id: str, name: str)
-    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { venacava.wire.Hangup, venacava.app.Stop } {
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } fails { venacava.wire.Hangup, venacava.app.Stop } {
     let title = ""
     let names: Vec<str> = []
     let one: Vec<u8> = []

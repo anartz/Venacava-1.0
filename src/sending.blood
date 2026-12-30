@@ -35,7 +35,7 @@ pub fn has_version(r: venacava.wire.Request, etag: str) -> bool {
 /// Sends a file, or the part of it that was asked for: that is how films are skipped through,
 /// and how downloads go on after a break. `forever` is for addresses which change with the file.
 pub fn file(mut c: venacava.wire.Conn, r: venacava.wire.Request, home: venacava.files.Home, e: venacava.files.Entry, manner: Manner, forever: bool)
-    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { venacava.wire.Hangup, venacava.files.Trouble } {
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { venacava.wire.Hangup, venacava.files.Trouble } {
     let ending = venacava.paths.ending_of(e.name)
     let kind = venacava.kinds.shown_as(ending)
     let etag = e.etag()
@@ -93,7 +93,7 @@ pub fn file(mut c: venacava.wire.Conn, r: venacava.wire.Request, home: venacava.
 
 /// Sends files and folders as one `.zip`.
 pub fn zip(mut c: venacava.wire.Conn, home: venacava.files.Home, roots: Vec<venacava.paths.Place>, name: str, zone: venacava.zone.Zone)
-    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { venacava.wire.Hangup, venacava.files.Trouble } {
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { venacava.wire.Hangup, venacava.files.Trouble } {
     let items: Vec<venacava.zipper.Item> = []
     let places: Vec<venacava.paths.Place> = []
     let taken = Set<str>.new()
@@ -172,7 +172,7 @@ priv const SIDE: u32 = 320
 /// Sends the small copy of a picture, and makes it first if need be. `busy` keeps too many from
 /// being made at once, as that takes memory.
 pub fn thumb(mut c: venacava.wire.Conn, r: venacava.wire.Request, home: venacava.files.Home, e: venacava.files.Entry, busy: std.sync.Semaphore)
-    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { venacava.wire.Hangup, venacava.files.Trouble } {
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } fails { venacava.wire.Hangup, venacava.files.Trouble } {
     let headers = venacava.wire.Headers.new()
     headers.set("X-Content-Type-Options", "nosniff")
     // The address changes with the picture.

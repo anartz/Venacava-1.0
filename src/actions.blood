@@ -18,7 +18,7 @@ priv fn place(text: str) -> venacava.paths.Place fails { venacava.app.Stop } {
 
 /// Does what a form without files asks for.
 pub fn act(a: venacava.app.App, here: venacava.app.Here, mut c: venacava.wire.Conn, r: venacava.wire.Request)
-    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, venacava.machine.Machine } fails { venacava.wire.Hangup, venacava.app.Stop } {
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, venacava.machine.Machine, tls.Tls } fails { venacava.wire.Hangup, venacava.app.Stop } {
     let f = venacava.app.read_form(mut c, r)?
     sealed(here, f.get("seal"))?
     if venacava.calendar.act(a, here, mut c, r, f)? { return }
@@ -141,7 +141,7 @@ priv fn text_file(home: venacava.files.Home, text: str) -> venacava.files.Incomi
 }
 
 /// Begins a new text file.
-priv fn note(here: venacava.app.Here, mut c: venacava.wire.Conn, f: venacava.form.Fields) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { venacava.wire.Hangup, venacava.app.Stop } {
+priv fn note(here: venacava.app.Here, mut c: venacava.wire.Conn, f: venacava.form.Fields) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } fails { venacava.wire.Hangup, venacava.app.Stop } {
     let into = place(f.get("in"))?
     let name = f.get("name").trim().clone()
     if !venacava.paths.is_name(name) { fail venacava.app.of_files(.BadName) }
@@ -152,7 +152,7 @@ priv fn note(here: venacava.app.Here, mut c: venacava.wire.Conn, f: venacava.for
     venacava.app.go(mut c, "/edit/${made.url()}")?
 }
 
-priv fn save(here: venacava.app.Here, mut c: venacava.wire.Conn, f: venacava.form.Fields) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, venacava.machine.Machine } fails { venacava.wire.Hangup, venacava.app.Stop } {
+priv fn save(here: venacava.app.Here, mut c: venacava.wire.Conn, f: venacava.form.Fields) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, venacava.machine.Machine, tls.Tls } fails { venacava.wire.Hangup, venacava.app.Stop } {
     let at = place(f.get("at"))?
     let e = here.home.stat(at) catch { x => fail venacava.app.of_files(x) }
     if e.etag() != f.get("etag") {
@@ -170,7 +170,7 @@ priv fn save(here: venacava.app.Here, mut c: venacava.wire.Conn, f: venacava.for
 }
 
 /// Does something with what was ticked, or asks where it should go.
-priv fn pick(a: venacava.app.App, here: venacava.app.Here, mut c: venacava.wire.Conn, f: venacava.form.Fields) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { venacava.wire.Hangup, venacava.app.Stop } {
+priv fn pick(a: venacava.app.App, here: venacava.app.Here, mut c: venacava.wire.Conn, f: venacava.form.Fields) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } fails { venacava.wire.Hangup, venacava.app.Stop } {
     let picks: Vec<venacava.paths.Place> = []
     for text in f.every("pick") { picks.push(place(text)?) }
     let folder = place(f.get("in"))?
@@ -199,7 +199,7 @@ priv fn pick(a: venacava.app.App, here: venacava.app.Here, mut c: venacava.wire.
 }
 
 /// Shows the folders in `at`, to choose where something goes.
-priv fn choose(here: venacava.app.Here, mut c: venacava.wire.Conn, copy: bool, picks: Vec<venacava.paths.Place>, at: venacava.paths.Place) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { venacava.wire.Hangup, venacava.app.Stop } {
+priv fn choose(here: venacava.app.Here, mut c: venacava.wire.Conn, copy: bool, picks: Vec<venacava.paths.Place>, at: venacava.paths.Place) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { venacava.wire.Hangup, venacava.app.Stop } {
     let folders = here.home.list(at) catch { e => fail venacava.app.of_files(e) }
     // A folder can't go into itself, so that one isn't offered.
     folders.retain { x => x.folder && !x.is_hidden() && !picks.any { p => p == x.place } }
@@ -210,7 +210,7 @@ priv fn choose(here: venacava.app.Here, mut c: venacava.wire.Conn, copy: bool, p
 }
 
 /// Moves or copies to the folder that was chosen, or goes on choosing.
-priv fn put(a: venacava.app.App, here: venacava.app.Here, mut c: venacava.wire.Conn, f: venacava.form.Fields) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { venacava.wire.Hangup, venacava.app.Stop } {
+priv fn put(a: venacava.app.App, here: venacava.app.Here, mut c: venacava.wire.Conn, f: venacava.form.Fields) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } fails { venacava.wire.Hangup, venacava.app.Stop } {
     let picks: Vec<venacava.paths.Place> = []
     for text in f.every("pick") { picks.push(place(text)?) }
     let copy = f.get("what") == "copy"
@@ -230,7 +230,7 @@ priv fn put(a: venacava.app.App, here: venacava.app.Here, mut c: venacava.wire.C
 // Uploads
 
 /// The next step of a form with files. It reads on as far as it has to.
-priv fn step(mut c: venacava.wire.Conn, mut reader: venacava.form.Reader, mut out: std.bytes.Bytes) -> venacava.form.Step needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { venacava.wire.Hangup } {
+priv fn step(mut c: venacava.wire.Conn, mut reader: venacava.form.Reader, mut out: std.bytes.Bytes) -> venacava.form.Step needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { venacava.wire.Hangup } {
     let piece = std.bytes.Bytes.new()
     while true {
         let s = reader.step(mut out)
@@ -250,7 +250,7 @@ priv fn cut_off() -> venacava.app.Stop {
 priv const START: u64 = 131_072
 
 /// Receives the files of a form, one after the other, straight to the disk.
-pub fn upload(here: venacava.app.Here, mut c: venacava.wire.Conn, r: venacava.wire.Request) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { venacava.wire.Hangup, venacava.app.Stop } {
+pub fn upload(here: venacava.app.Here, mut c: venacava.wire.Conn, r: venacava.wire.Request) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } fails { venacava.wire.Hangup, venacava.app.Stop } {
     let folder = venacava.app.place_of(r, "/upload/")?
     let into = here.home.stat(folder) catch { e => fail venacava.app.of_files(e) }
     if !into.folder { fail venacava.app.of_files(.Missing) }
@@ -283,7 +283,7 @@ pub fn upload(here: venacava.app.Here, mut c: venacava.wire.Conn, r: venacava.wi
 }
 
 /// Receives a form with a single file, which is small enough to be held.
-pub fn one_file(here: venacava.app.Here, mut c: venacava.wire.Conn, r: venacava.wire.Request, most: u64) -> std.bytes.Bytes needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { venacava.wire.Hangup, venacava.app.Stop } {
+pub fn one_file(here: venacava.app.Here, mut c: venacava.wire.Conn, r: venacava.wire.Request, most: u64) -> std.bytes.Bytes needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { venacava.wire.Hangup, venacava.app.Stop } {
     let reader = venacava.form.Reader.of(r.header_or("Content-Type", "")) ?? fail cut_off()
     let trusted = false
     let is_file = false
@@ -314,7 +314,7 @@ pub fn one_file(here: venacava.app.Here, mut c: venacava.wire.Conn, r: venacava.
 /// Receives one file. The answer is whether there was one: a form without a choice sends an
 /// empty one without a name.
 priv fn receive(here: venacava.app.Here, mut c: venacava.wire.Conn, mut reader: venacava.form.Reader, folder: venacava.paths.Place, filename: str) -> bool
-    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { venacava.wire.Hangup, venacava.app.Stop } {
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } fails { venacava.wire.Hangup, venacava.app.Stop } {
     let file = here.home.receive() catch { e => fail venacava.app.of_files(e) }
     let start = std.bytes.Bytes.new()
     let filled = try fill(mut c, mut reader, mut file, mut start)
@@ -354,7 +354,7 @@ priv fn receive(here: venacava.app.Here, mut c: venacava.wire.Conn, mut reader: 
 
 /// Writes the content of the field that has just begun. A status of 0 means that nobody is left
 /// to be told.
-priv fn fill(mut c: venacava.wire.Conn, mut reader: venacava.form.Reader, mut file: venacava.files.Incoming, mut start: std.bytes.Bytes) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { venacava.app.Stop } {
+priv fn fill(mut c: venacava.wire.Conn, mut reader: venacava.form.Reader, mut file: venacava.files.Incoming, mut start: std.bytes.Bytes) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { venacava.app.Stop } {
     let out = std.bytes.Bytes.new()
     while true {
         out.clear()

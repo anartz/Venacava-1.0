@@ -64,7 +64,7 @@ priv fn of_shelf(t: venacava.shelf.Trouble, sort: venacava.shelf.Sort) -> Refusa
 /// Whoever makes a request.
 priv struct Call { user: str, home: venacava.files.Home, target: Target }
 
-pub fn serve(a: venacava.app.App, mut c: venacava.wire.Conn, r: venacava.wire.Request) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { venacava.wire.Hangup } {
+pub fn serve(a: venacava.app.App, mut c: venacava.wire.Conn, r: venacava.wire.Request) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } fails { venacava.wire.Hangup } {
     let h = venacava.wire.Headers.new()
     h.set("DAV", "1, 3, extended-mkcol, access-control, calendar-access, addressbook")
     if r.path.starts_with("/.well-known/") {
@@ -131,7 +131,7 @@ priv fn href(user: str, t: Target) -> str {
     }
 }
 
-priv fn handle(a: venacava.app.App, mut c: venacava.wire.Conn, r: venacava.wire.Request) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { venacava.wire.Hangup, Refusal } {
+priv fn handle(a: venacava.app.App, mut c: venacava.wire.Conn, r: venacava.wire.Request) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } fails { venacava.wire.Hangup, Refusal } {
     let user = venacava.dav.enter(a, r) catch { venacava.dav.No { status } => fail no(status) }
     let call = Call { home: a.store.home(user), target: target_of(r.path, user)?, user }
     match r.method {
@@ -151,7 +151,7 @@ priv fn handle(a: venacava.app.App, mut c: venacava.wire.Conn, r: venacava.wire.
 
 priv fn kind_of(sort: venacava.shelf.Sort) -> str { if sort is .Calendars { "text/calendar; charset=utf-8" } else { "text/vcard; charset=utf-8" } }
 
-priv fn get(a: venacava.app.App, mut c: venacava.wire.Conn, r: venacava.wire.Request, call: Call) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { venacava.wire.Hangup, Refusal } {
+priv fn get(a: venacava.app.App, mut c: venacava.wire.Conn, r: venacava.wire.Request, call: Call) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } fails { venacava.wire.Hangup, Refusal } {
     let h = venacava.wire.Headers.new()
     match call.target {
         .Item { sort, id, name } => {
@@ -187,7 +187,7 @@ priv fn check(r: venacava.wire.Request, old: Option<venacava.shelf.Item>) fails 
     }
 }
 
-priv fn put(a: venacava.app.App, mut c: venacava.wire.Conn, r: venacava.wire.Request, call: Call) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { venacava.wire.Hangup, Refusal } {
+priv fn put(a: venacava.app.App, mut c: venacava.wire.Conn, r: venacava.wire.Request, call: Call) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } fails { venacava.wire.Hangup, Refusal } {
     let .Item { sort, id, name } = call.target else { fail no(405) }
     if r.header("Content-Range").is_some() { fail no(400) }
     let data = c.read_all(venacava.shelf.MOST_BYTES)? ?? fail of_shelf(.TooLarge, sort)
@@ -214,7 +214,7 @@ priv fn put(a: venacava.app.App, mut c: venacava.wire.Conn, r: venacava.wire.Req
     c.reply(if there { 204 } else { 201 }, h, "")?
 }
 
-priv fn delete(a: venacava.app.App, mut c: venacava.wire.Conn, r: venacava.wire.Request, call: Call) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { venacava.wire.Hangup, Refusal } {
+priv fn delete(a: venacava.app.App, mut c: venacava.wire.Conn, r: venacava.wire.Request, call: Call) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } fails { venacava.wire.Hangup, Refusal } {
     match call.target {
         .Item { sort, id, name } => {
             let t = a.shelves.take(call.home, sort, id) catch { e => fail of_shelf(e, sort) }
@@ -231,7 +231,7 @@ priv fn delete(a: venacava.app.App, mut c: venacava.wire.Conn, r: venacava.wire.
 }
 
 /// Copies or moves an event or contact, also into another calendar.
-priv fn transfer(a: venacava.app.App, mut c: venacava.wire.Conn, r: venacava.wire.Request, call: Call) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { venacava.wire.Hangup, Refusal } {
+priv fn transfer(a: venacava.app.App, mut c: venacava.wire.Conn, r: venacava.wire.Request, call: Call) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } fails { venacava.wire.Hangup, Refusal } {
     let .Item { sort, id, name } = call.target else { fail no(403) }
     let to = r.header("Destination") ?? fail no(400)
     if !to.starts_with("/") {
@@ -264,7 +264,7 @@ priv fn transfer(a: venacava.app.App, mut c: venacava.wire.Conn, r: venacava.wir
 
 // Reading XML
 
-priv fn read_xml(mut c: venacava.wire.Conn) -> Vec<venacava.dav.Element> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { venacava.wire.Hangup, Refusal } {
+priv fn read_xml(mut c: venacava.wire.Conn) -> Vec<venacava.dav.Element> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { venacava.wire.Hangup, Refusal } {
     let data = venacava.dav.body(mut c, MOST_XML) catch {
         venacava.dav.No { status } => fail no(status),
         _ => ?,
@@ -344,14 +344,14 @@ priv fn Answer.new() -> Answer {
     x
 }
 
-priv fn Answer.flow(mut x: Answer, mut c: venacava.wire.Conn) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { venacava.wire.Hangup } {
+priv fn Answer.flow(mut x: Answer, mut c: venacava.wire.Conn) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { venacava.wire.Hangup } {
     if x.out.len() < PIECE { return }
     if !c.has_started() { c.start(207, headers(), .None)? }
     c.send(x.out.view_of())?
     x.out.clear()
 }
 
-priv fn Answer.end(mut x: Answer, mut c: venacava.wire.Conn) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { venacava.wire.Hangup } {
+priv fn Answer.end(mut x: Answer, mut c: venacava.wire.Conn) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { venacava.wire.Hangup } {
     x.out.push_str("</D:multistatus>\n")
     if c.has_started() {
         c.send(x.out.view_of())?
@@ -602,7 +602,7 @@ priv fn known_item(x: venacava.shelf.Item) -> Known { Known { about: .None, mark
 
 // Looking around
 
-priv fn find(a: venacava.app.App, mut c: venacava.wire.Conn, r: venacava.wire.Request, call: Call) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { venacava.wire.Hangup, Refusal } {
+priv fn find(a: venacava.app.App, mut c: venacava.wire.Conn, r: venacava.wire.Request, call: Call) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } fails { venacava.wire.Hangup, Refusal } {
     let asked = read_xml(mut c)?
     if !asked.is_empty() && (asked[0].name.local != "propfind" || asked[0].name.space != DAV) { fail no(400) }
     let w = wish_in(asked)
@@ -693,7 +693,7 @@ priv fn is_colour(text: str) -> bool {
     true
 }
 
-priv fn patch(a: venacava.app.App, mut c: venacava.wire.Conn, call: Call) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { venacava.wire.Hangup, Refusal } {
+priv fn patch(a: venacava.app.App, mut c: venacava.wire.Conn, call: Call) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } fails { venacava.wire.Hangup, Refusal } {
     let all = read_xml(mut c)?
     if all.is_empty() || all[0].name.local != "propertyupdate" { fail no(400) }
     let named: Vec<venacava.dav.Name> = []
@@ -725,7 +725,7 @@ priv fn patch(a: venacava.app.App, mut c: venacava.wire.Conn, call: Call) needs 
     x.end(mut c)?
 }
 
-priv fn make(a: venacava.app.App, mut c: venacava.wire.Conn, r: venacava.wire.Request, call: Call) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { venacava.wire.Hangup, Refusal } {
+priv fn make(a: venacava.app.App, mut c: venacava.wire.Conn, r: venacava.wire.Request, call: Call) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } fails { venacava.wire.Hangup, Refusal } {
     let .Shelf { sort, id } = call.target else { fail no(403) }
     if r.method == "MKCALENDAR" && !(sort is .Calendars) { fail Refusal { status: 403, reason: "<C:calendar-collection-location-ok/>" } }
     let all = read_xml(mut c)?
@@ -759,7 +759,7 @@ priv fn make(a: venacava.app.App, mut c: venacava.wire.Conn, r: venacava.wire.Re
 
 // Questions
 
-priv fn report(a: venacava.app.App, mut c: venacava.wire.Conn, r: venacava.wire.Request, call: Call) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { venacava.wire.Hangup, Refusal } {
+priv fn report(a: venacava.app.App, mut c: venacava.wire.Conn, r: venacava.wire.Request, call: Call) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } fails { venacava.wire.Hangup, Refusal } {
     let all = read_xml(mut c)?
     if all.is_empty() { fail no(400) }
     let what = all[0].name.local.clone()
@@ -781,7 +781,7 @@ priv fn report(a: venacava.app.App, mut c: venacava.wire.Conn, r: venacava.wire.
 }
 
 /// Looks for users by name. Nobody finds anybody but themselves, as others aren't their business.
-priv fn people(mut c: venacava.wire.Conn, call: Call, all: Vec<venacava.dav.Element>, w: Wish) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { venacava.wire.Hangup } {
+priv fn people(mut c: venacava.wire.Conn, call: Call, all: Vec<venacava.dav.Element>, w: Wish) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { venacava.wire.Hangup } {
     let fits = true
     for i in children(all, 0) {
         if all[i].name.local != "property-search" { continue }
@@ -817,7 +817,7 @@ priv fn look_at(a: venacava.app.App, home: venacava.files.Home, sort: venacava.s
 }
 
 /// The entries whose addresses are given.
-priv fn fetch(a: venacava.app.App, mut c: venacava.wire.Conn, call: Call, all: Vec<venacava.dav.Element>, w: Wish) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { venacava.wire.Hangup, Refusal } {
+priv fn fetch(a: venacava.app.App, mut c: venacava.wire.Conn, call: Call, all: Vec<venacava.dav.Element>, w: Wish) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } fails { venacava.wire.Hangup, Refusal } {
     let x = Answer.new()
     let z = venacava.moments.Zones.new(a.zone)
     for i in children(all, 0) {
@@ -843,7 +843,7 @@ priv fn fetch(a: venacava.app.App, mut c: venacava.wire.Conn, call: Call, all: V
 }
 
 /// What has changed since the last time.
-priv fn changes(a: venacava.app.App, mut c: venacava.wire.Conn, call: Call, all: Vec<venacava.dav.Element>, w: Wish) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { venacava.wire.Hangup, Refusal } {
+priv fn changes(a: venacava.app.App, mut c: venacava.wire.Conn, call: Call, all: Vec<venacava.dav.Element>, w: Wish) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } fails { venacava.wire.Hangup, Refusal } {
     let .Shelf { sort, id } = call.target else { fail Refusal { status: 403, reason: "<D:supported-report/>" } }
     let token = match child(all, 0, "sync-token") { .Some(i) => all[i].text.trim().clone(), .None => "" }
     let most = std.u64.MAX
@@ -903,7 +903,7 @@ priv fn changes(a: venacava.app.App, mut c: venacava.wire.Conn, call: Call, all:
 }
 
 /// The entries that a filter lets through.
-priv fn query(a: venacava.app.App, mut c: venacava.wire.Conn, call: Call, all: Vec<venacava.dav.Element>, w: Wish) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { venacava.wire.Hangup, Refusal } {
+priv fn query(a: venacava.app.App, mut c: venacava.wire.Conn, call: Call, all: Vec<venacava.dav.Element>, w: Wish) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } fails { venacava.wire.Hangup, Refusal } {
     let sort: venacava.shelf.Sort = if all[0].name.local == "calendar-query" { .Calendars } else { .Contacts }
     let ids: Vec<str> = match call.target {
         .Shelf { sort: s, id } => if s == sort { [id.clone()] } else { fail Refusal { status: 403, reason: "<D:supported-report/>" } }
@@ -1090,7 +1090,7 @@ priv fn contact_matches(all: Vec<venacava.dav.Element>, filter: u64, s: venacava
 priv fn stamp(t: i64) -> str { "${venacava.moments.clock_text(t)}Z" }
 
 /// At which times somebody isn't free (RFC 4791, 7.10).
-priv fn busy(a: venacava.app.App, mut c: venacava.wire.Conn, call: Call, all: Vec<venacava.dav.Element>) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { venacava.wire.Hangup, Refusal } {
+priv fn busy(a: venacava.app.App, mut c: venacava.wire.Conn, call: Call, all: Vec<venacava.dav.Element>) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } fails { venacava.wire.Hangup, Refusal } {
     let .Shelf { sort, id } = call.target else { fail Refusal { status: 403, reason: "<D:supported-report/>" } }
     let i = child(all, 0, "time-range") ?? fail no(400)
     let range = range_of(all[i]) ?? fail no(400)

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: MIT
 // Copyright (C) 2026 anartz
 /// How `Door.greet` serves clients that only speak TLS 1.2. What it gives back is a socket of
 /// Blood's own library, which knows 1.3 alone. So the client talks to a line of this library, a
@@ -17,8 +17,8 @@ priv const LEAVING_TIME: u64 = 10_000_000_000
 priv struct Bridge {
     /// Wakes `Door.keep`. There is nobody to carry anything while this is empty.
     waker: Option<std.sys.Waker>
-    server: Option<tls.TlsServer>
-    roots: tls.TrustStore
+    server: Option<tls.Server>
+    client: Option<tls.Client>
     /// When the certificate for the inside was made. Both ends are in this program and take this for
     /// the present, so that it never ends, however long the program runs.
     made: std.time.Timestamp
@@ -45,14 +45,15 @@ priv struct Couple {
     inner_left: bool = false
 }
 
-priv fn bridge_new() -> Bridge { Bridge { waker: .None, server: .None, roots: tls.TrustStore.new(), made: std.time.Timestamp { ns: 0 }, fresh: Vec.new_linear() } }
+priv fn bridge_new() -> Bridge { Bridge { waker: .None, server: .None, client: .None, made: std.time.Timestamp { ns: 0 }, fresh: Vec.new_linear() } }
 
 /// Lets go of a bridge. `Door.keep` has closed all connections of it when it ended, so nothing is
 /// left open here unless the program ends anyway.
-priv fn bridge_end(move b: Bridge, move pairs: std.sync.Channel<Pair>) {
-    let Bridge { waker, server, fresh, .. } = move b
+priv fn bridge_end(move b: Bridge, move pairs: std.sync.Channel<Pair>) needs { tls.Tls } {
+    let Bridge { waker, server, client, fresh, .. } = move b
     if move waker is .Some(w) { w.release() }
-    if move server is .Some(s) { tls.TlsServer.close(move s) }
+    if move server is .Some(s) { tls.Tls.close_server(move s) }
+    if move client is .Some(c) { tls.Client.close(move c) }
     for c in move fresh {
         let Couple { outer, inner, .. } = move c
         let _ = line_into_raw(move outer)
@@ -65,7 +66,7 @@ priv fn bridge_end(move b: Bridge, move pairs: std.sync.Channel<Pair>) {
     }
 }
 
-priv fn couple_close(move c: Couple) needs { std.sys.Net } {
+priv fn couple_close(move c: Couple) needs { std.sys.Net, tls.Tls } {
     let Couple { outer, inner, .. } = move c
     outer.close()
     inner.close()
@@ -75,7 +76,7 @@ priv fn couple_close(move c: Couple) needs { std.sys.Net } {
 priv fn has_bridge(d: Door) -> bool { d.bridge.with { mut b => b.waker is .Some(_) } }
 
 /// Leads a client with TLS 1.2 to a stream that the program can use.
-priv fn lead_inside(d: Door, move outer: Line, deadline: u64) -> tls.io.Stream needs { std.sys.Net, std.sys.Clock, std.sys.Random } fails { Trouble } {
+priv fn lead_inside(d: Door, move outer: Line, deadline: u64) -> tls.io.Stream needs { std.sys.Net, std.sys.Clock, std.sys.Random, tls.Tls } fails { Trouble } {
     match move (try agree_inside(d, deadline)) {
         .Err(e) => {
             outer.close()
@@ -100,73 +101,22 @@ priv fn lead_inside(d: Door, move outer: Line, deadline: u64) -> tls.io.Stream n
 priv struct Ends { ours: tls.io.Stream, program: tls.io.Stream }
 
 /// Makes a pair of sockets with a session of TLS 1.3 between them.
-priv fn agree_inside(d: Door, deadline: u64) -> Ends needs { std.sys.Net, std.sys.Clock, std.sys.Random } fails { Trouble } {
+priv fn agree_inside(d: Door, deadline: u64) -> Ends needs { std.sys.Net, std.sys.Clock, std.sys.Random, tls.Tls } fails { Trouble } {
     let odd = Trouble.Refused { text: "the way inside can't be built" }
     let seeds = std.sys.Random.bytes(64) catch { _ => fail Trouble.NoRandom }
-    let name = tls.ServerName.parse(INSIDE) catch { _ => fail odd }
-    let begun: Option<tls.ServerHandshake> = d.bridge.with { mut b => if b.server is .Some(s) { Option.Some(s.handshake(tls.array32(seeds[32..64]))) } else { Option.None } }
-    let roots = d.bridge.with { mut b => b.roots.clone() }
-    let made = d.bridge.with { mut b => b.made }
+    defer std.crypto.Wipe.wipe_in_place(mut seeds)
+    let begun = d.bridge.with { mut b => if b.server is .Some(s) { (try tls.Tls.accept(s, tls.array32(seeds[32..64]))).ok() } else { Option.None } }
     let server = move begun ?? fail odd
-    let client = tls.TlsHandshake.client(tls.ClientConfig { server_name: name, roots }, tls.array32(seeds[0..32]), made)
-    let to_server = std.bytes.Bytes.new()
-    let to_client = std.bytes.Bytes.new()
-    // The client speaks first, then the server says all it has to say, and the client ends it.
-    let c = client.step(mut to_client, mut to_server) catch {
-        _ => {
-            server.abort()
-            fail odd
-        }
+    let asked = d.bridge.with { mut b => if b.client is .Some(c) { (try c.open(tls.array32(seeds[0..32]), b.made)).ok() } else { Option.None } }
+    let client = move asked ?? {
+        tls.Tls.close(move server)
+        fail odd
     }
-    let waiting = match move c {
-        .NeedMore { hs } => move hs
-        .Established { session, .. } => {
-            session.abort()
-            server.abort()
-            fail odd
-        }
-    }
-    let s = server.step(mut to_server, mut to_client) catch {
-        _ => {
-            waiting.abort()
-            fail odd
-        }
-    }
-    let server = match move s {
-        .NeedMore { hs } => move hs
-        .Established { session, .. } => {
-            session.abort()
-            waiting.abort()
-            fail odd
-        }
-    }
-    let c = waiting.step(mut to_client, mut to_server) catch {
-        _ => {
-            server.abort()
-            fail odd
-        }
-    }
-    let ours = match move c {
-        .Established { session, .. } => move session
-        .NeedMore { hs } => {
-            hs.abort()
-            server.abort()
-            fail odd
-        }
-    }
-    let s = server.step(mut to_server, mut to_client) catch {
-        _ => {
-            ours.abort()
-            fail odd
-        }
-    }
-    let theirs = match move s {
-        .Established { session, .. } => move session
-        .NeedMore { hs } => {
-            hs.abort()
-            ours.abort()
-            fail odd
-        }
+    let to_client: Vec<u8> = []
+    if !(agree(client, server, mut to_client) ?? false) {
+        tls.Tls.close(move client)
+        tls.Tls.close(move server)
+        fail odd
     }
     let now = std.sys.Clock.now()
     match move d.pairs.recv_timeout(if deadline > now { deadline - now } else { 0 }) {
@@ -174,15 +124,26 @@ priv fn agree_inside(d: Door, deadline: u64) -> Ends needs { std.sys.Net, std.sy
             let Pair { ours: near, program: far } = move pair
             let wire = tls.io.Wire.new(move near)
             // What the server has said last is still on its way.
-            wire.queue_read(to_client.view_of())
-            Ends { ours: tls.io.Stream.from_session(move wire, move ours, .None), program: tls.io.Stream.from_session(tls.io.Wire.new(move far), move theirs, .Some("http/1.1")) }
+            wire.queue_read(to_client)
+            Ends { ours: tls.io.Stream.from_conn(move wire, move client, .None), program: tls.io.Stream.from_conn(tls.io.Wire.new(move far), move server, .Some("http/1.1")) }
         }
         .Err(_) => {
-            ours.abort()
-            theirs.abort()
+            tls.Tls.close(move client)
+            tls.Tls.close(move server)
             fail odd
         }
     }
+}
+
+/// Lets both ends agree on their keys, without any network between them. What the server says after
+/// that is left in `to_client`.
+priv fn agree(client: tls.Conn, server: tls.Conn, mut to_client: Vec<u8>) -> bool needs { tls.Tls } fails { tls.Error } {
+    let to_server: Vec<u8> = []
+    // The client speaks first, then the server says all it has to say, and the client ends it.
+    tls.Tls.step(client, mut to_client, mut to_server)? is .NeedMore
+        && tls.Tls.step(server, mut to_server, mut to_client)? is .NeedMore
+        && tls.Tls.step(client, mut to_client, mut to_server)? is .Established { .. }
+        && tls.Tls.step(server, mut to_server, mut to_client)? is .ServerEstablished { .. }
 }
 
 /// What a look at a couple led to.
@@ -190,7 +151,7 @@ priv fn agree_inside(d: Door, deadline: u64) -> Ends needs { std.sys.Net, std.sy
 priv enum Step { Stays, Over }
 
 /// Carries what can be carried now, without waiting.
-priv fn couple_step(mut c: Couple) -> Step needs { std.sys.Net, std.sys.Clock } {
+priv fn couple_step(mut c: Couple) -> Step needs { std.sys.Net, std.sys.Clock, tls.Tls } {
     while c.end is .None {
         let up = carry(mut c.outer, mut c.inner, mut c.up, mut c.up_over)
         let down = carry(mut c.inner, mut c.outer, mut c.down, mut c.down_over)
@@ -210,7 +171,7 @@ priv fn couple_step(mut c: Couple) -> Step needs { std.sys.Net, std.sys.Clock } 
 
 /// Moves bytes from one end to the other. No more than one record waits in `held`, so a side that
 /// is slow slows down the other one too.
-priv fn carry(mut from: Line, mut to: Line, mut held: std.bytes.Bytes, mut over: bool) -> Flow needs { std.sys.Net } {
+priv fn carry(mut from: Line, mut to: Line, mut held: std.bytes.Bytes, mut over: bool) -> Flow needs { std.sys.Net, tls.Tls } {
     let moved = false
     if held.is_empty() && !over {
         match from.read(mut held) {
@@ -257,35 +218,32 @@ priv struct Looks { outer: std.sys.Interest, inner: std.sys.Interest }
 
 priv const WAKE: std.sys.Token = std.sys.Token { raw: 0xffff_ffff }
 
-priv fn carrier_open(d: Door) -> Carrier needs { std.sys.Clock, std.sys.Random, std.sys.Poll, std.sys.Net, std.sys.Unix } fails { std.sys.IoError, Trouble } {
+priv fn carrier_open(d: Door) -> Carrier needs { std.sys.Clock, std.sys.Random, std.sys.Poll, std.sys.Net, std.sys.Unix, tls.Tls } fails { std.sys.IoError, Trouble } {
     let odd = Trouble.Refused { text: "the way inside can't be built" }
     let made = std.sys.Clock.wall()
     let authority = new_authority("Inside")?
+    let name = tls.ServerName.parse(INSIDE) catch { _ => fail odd }
+    let roots = tls.TrustStore.from_pem(authority.pem) catch { _ => fail odd }
     let identity = authority.issue([INSIDE])?
     let identities: Vec<tls.ServerIdentity> = Vec.new_linear()
     identities.push(move identity)
-    let server = tls.TlsServer.from_config(tls.ServerConfig { identities: move identities, fallback: .Some(0), alpn: [] }) catch { _ => fail odd }
-    let roots = tls.TrustStore.from_pem(authority.pem) catch {
-        _ => {
-            tls.TlsServer.close(move server)
-            fail odd
-        }
-    }
+    let server = tls.Tls.open_server(tls.ServerConfig { identities: move identities, fallback: .Some(0), alpn: [] }) catch { _ => fail odd }
     let poll = std.sys.Poll.open() catch {
         e => {
-            tls.TlsServer.close(move server)
+            tls.Tls.close_server(move server)
             fail e
         }
     }
     let waker = std.sys.Poller.waker(mut poll, WAKE) catch {
         e => {
-            tls.TlsServer.close(move server)
+            tls.Tls.close_server(move server)
             std.sys.Poll.close(mut poll) ?? ()
             fail e
         }
     }
+    let client = tls.Client.from_config(tls.ClientConfig { server_name: name, roots })
     let before = d.bridge.with { mut b =>
-        let old = Bridge { waker: .Some(move waker), server: .Some(move server), roots, made, fresh: Vec.new_linear() }
+        let old = Bridge { waker: .Some(move waker), server: .Some(move server), client: .Some(move client), made, fresh: Vec.new_linear() }
         std.mem.swap(mut b, mut old)
         move old
     }
@@ -295,7 +253,7 @@ priv fn carrier_open(d: Door) -> Carrier needs { std.sys.Clock, std.sys.Random, 
 }
 
 /// Ends the carrying, and closes everything that belongs to it.
-priv fn carrier_close(d: Door, move c: Carrier) needs { std.sys.Net, std.sys.Poll } {
+priv fn carrier_close(d: Door, move c: Carrier) needs { std.sys.Net, std.sys.Poll, tls.Tls } {
     let Carrier { poll, couples, .. } = move c
     let before = d.bridge.with { mut b =>
         let old = bridge_new()
@@ -358,7 +316,7 @@ priv fn inner_pair() -> (std.os.Fd, std.os.Fd) needs { std.sys.Net, std.sys.Cloc
 }
 
 /// Carries bytes until `until`, a time of `Clock.now()`. It sleeps while nothing comes.
-priv fn carrier_run(d: Door, mut c: Carrier, until: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Unix, std.sys.Random } {
+priv fn carrier_run(d: Door, mut c: Carrier, until: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Unix, std.sys.Random, tls.Tls } {
     let events: Vec<std.sys.PollEvent> = []
     while std.sys.Clock.now() < until && !std.tasks.scope_cancelled() {
         // Those who leave get a limited time.
@@ -384,7 +342,7 @@ priv fn carrier_run(d: Door, mut c: Carrier, until: u64) needs { std.sys.Net, st
     }
 }
 
-priv fn look_at_new(mut c: Carrier, move couple: Couple) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+priv fn look_at_new(mut c: Carrier, move couple: Couple) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
     let nothing = Looks { outer: std.sys.Interest.empty(), inner: std.sys.Interest.empty() }
     let i: u64 = 0
     while i < c.couples.len() && c.couples[i] is .Some(_) { i += 1 }
@@ -399,7 +357,7 @@ priv fn look_at_new(mut c: Carrier, move couple: Couple) needs { std.sys.Net, st
 }
 
 /// Does for a couple what can be done now, and tells the poller what comes next.
-priv fn look_at(mut c: Carrier, i: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+priv fn look_at(mut c: Carrier, i: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
     if i >= c.couples.len() { return }
     match move std.mem.replace(mut c.couples[i], .None) {
         .None => {}

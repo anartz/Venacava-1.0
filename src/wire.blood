@@ -86,7 +86,7 @@ priv const DRAIN: u64 = 33_554_432
 
 /// Takes a connection through the door. Nothing comes back if it was no visit.
 pub fn Conn.open(move fd: std.os.Fd, door: MitralS.Door) -> Option<Conn>
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Hangup } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } fails { Hangup } {
     Conn.met(door.greet(move fd, std.sys.Clock.now() + HEAD_TIME) catch { _ => fail Hangup {} }, door.is_public())
 }
 
@@ -113,7 +113,7 @@ priv fn Conn.over(move socket: http.Socket, public: bool) -> Conn {
     }
 }
 
-pub fn Conn.close(move c: Conn) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+pub fn Conn.close(move c: Conn) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
     let Conn { socket, .. } = move c
     socket.close()
 }
@@ -155,7 +155,7 @@ priv fn verb_of(rx: [u8]) -> Option<Verb> {
 }
 
 /// Reads until a whole head is there, and takes it out of the buffer.
-pub fn Conn.next(mut c: Conn, crowded: bool) -> Next needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+pub fn Conn.next(mut c: Conn, crowded: bool) -> Next needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
     c.body = .None
     c.started = false
     c.bare = false
@@ -231,7 +231,7 @@ pub fn Conn.body_size(c: Conn) -> Option<u64> {
 
 /// Puts the next piece of the body at the end of `into`. The answer is how long it was, and 0 at
 /// the end of the body.
-pub fn Conn.read(mut c: Conn, mut into: std.bytes.Bytes) -> u64 needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Hangup } {
+pub fn Conn.read(mut c: Conn, mut into: std.bytes.Bytes) -> u64 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Hangup } {
     if c.body is .None { return 0 }
     if c.expects_continue {
         c.expects_continue = false
@@ -241,7 +241,7 @@ pub fn Conn.read(mut c: Conn, mut into: std.bytes.Bytes) -> u64 needs { std.sys.
 }
 
 priv fn Conn.read_sized(mut c: Conn, mut into: std.bytes.Bytes) -> u64
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Hangup } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Hangup } {
     if c.left == 0 { return 0 }
     let had = std.num.min(c.rx.len(), c.left)
     let n = if had > 0 {
@@ -257,7 +257,7 @@ priv fn Conn.read_sized(mut c: Conn, mut into: std.bytes.Bytes) -> u64
 }
 
 priv fn Conn.read_chunked(mut c: Conn, mut into: std.bytes.Bytes) -> u64
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Hangup } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Hangup } {
     let before = into.len()
     while true {
         let used = c.decoder.feed(c.rx.view_of(), mut into) catch { _ => fail Hangup {} }
@@ -270,7 +270,7 @@ priv fn Conn.read_chunked(mut c: Conn, mut into: std.bytes.Bytes) -> u64
 }
 
 /// The whole body, or nothing if it is longer than `most`.
-pub fn Conn.read_all(mut c: Conn, most: u64) -> Option<std.bytes.Bytes> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Hangup } {
+pub fn Conn.read_all(mut c: Conn, most: u64) -> Option<std.bytes.Bytes> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Hangup } {
     if (c.body_size() ?? 0) > most { return .None }
     let all = std.bytes.Bytes.new()
     while c.read(mut all)? > 0 {
@@ -281,7 +281,7 @@ pub fn Conn.read_all(mut c: Conn, most: u64) -> Option<std.bytes.Bytes> needs { 
 
 /// Reads what the handler left of the body, so that the next request can follow. A long one isn't
 /// worth that, so then the connection ends.
-pub fn Conn.finish(mut c: Conn) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Hangup } {
+pub fn Conn.finish(mut c: Conn) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Hangup } {
     if c.expects_continue {
         // The client is still waiting to be asked for it, and may or may not send it now.
         c.keep = false
@@ -301,7 +301,7 @@ pub fn Conn.finish(mut c: Conn) needs { std.sys.Net, std.sys.Poll, std.sys.Clock
     }
 }
 
-priv fn Conn.raw_send(mut c: Conn, data: [u8]) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Hangup } {
+priv fn Conn.raw_send(mut c: Conn, data: [u8]) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Hangup } {
     c.socket.write_all(data, std.sys.Clock.now() + PIECE_TIME) catch { _ => fail Hangup {} }
 }
 
@@ -324,7 +324,7 @@ pub fn Headers.set(mut h: Headers, name: str, value: str) {
 /// Sends the head of an answer. After it come `length` bytes through `send`, or, if that is
 /// unknown, as many as there are, and then `done`.
 pub fn Conn.start(mut c: Conn, status: u16, headers: Headers, length: Option<u64>)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Hangup } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Hangup } {
     let out = std.bytes.Bytes.with_capacity(1024)
     out.push_str("HTTP/1.1 ")
     out.push_u64(status.to_u64())
@@ -360,7 +360,7 @@ pub fn Conn.has_started(c: Conn) -> bool { c.started }
 /// Whether only the head of the answer goes out.
 pub fn Conn.is_bare(c: Conn) -> bool { c.bare }
 
-pub fn Conn.send(mut c: Conn, data: [u8]) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Hangup } {
+pub fn Conn.send(mut c: Conn, data: [u8]) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Hangup } {
     if c.bare || data.is_empty() { return }
     if c.chunked {
         let size = std.bytes.Bytes.new()
@@ -378,7 +378,7 @@ pub fn Conn.send(mut c: Conn, data: [u8]) needs { std.sys.Net, std.sys.Poll, std
 }
 
 /// Ends the answer. One that is shorter than announced can only be ended by cutting it off.
-pub fn Conn.done(mut c: Conn) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Hangup } {
+pub fn Conn.done(mut c: Conn) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Hangup } {
     if c.bare { return }
     if c.chunked { c.raw_send(b"0\r\n\r\n")? } else if c.owed > 0 { fail Hangup {} }
 }
@@ -387,7 +387,7 @@ pub fn Conn.done(mut c: Conn) needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
 priv const WORTH_PACKING: u64 = 1200
 
 /// A whole answer at once, packed if that makes it shorter.
-pub fn Conn.reply(mut c: Conn, status: u16, headers: Headers, body: [u8]) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Hangup } {
+pub fn Conn.reply(mut c: Conn, status: u16, headers: Headers, body: [u8]) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Hangup } {
     if c.unpacks && body.len() > WORTH_PACKING {
         let packed = std.compress.gzip.compress_level(body, 4)
         if packed.len() < body.len() {
@@ -406,7 +406,7 @@ pub fn Conn.reply(mut c: Conn, status: u16, headers: Headers, body: [u8]) needs 
 }
 
 /// Tells the client that its request can't be read, and that this is the end.
-pub fn Conn.refuse(mut c: Conn, status: u16) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Hangup } {
+pub fn Conn.refuse(mut c: Conn, status: u16) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Hangup } {
     c.keep = false
     let headers = Headers.new()
     headers.set("Content-Type", "text/plain; charset=utf-8")

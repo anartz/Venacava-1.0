@@ -72,7 +72,7 @@ priv fn of_files(t: venacava.files.Trouble) -> No {
 /// Whoever makes a request, and what it is about.
 priv struct Call { user: str, home: venacava.files.Home, place: venacava.paths.Place }
 
-pub fn serve(a: venacava.app.App, mut c: venacava.wire.Conn, r: venacava.wire.Request) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, venacava.machine.Machine } fails { venacava.wire.Hangup } {
+pub fn serve(a: venacava.app.App, mut c: venacava.wire.Conn, r: venacava.wire.Request) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, venacava.machine.Machine, tls.Tls } fails { venacava.wire.Hangup } {
     if r.method == "OPTIONS" {
         let h = venacava.wire.Headers.new()
         h.set("DAV", "1, 2")
@@ -119,7 +119,7 @@ priv fn place_at(path: str) -> venacava.paths.Place fails { No } {
     venacava.paths.Place.from_url(path["/dav/".len()..]) ?? fail No { status: 400 }
 }
 
-priv fn handle(a: venacava.app.App, mut c: venacava.wire.Conn, r: venacava.wire.Request) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, venacava.machine.Machine } fails { venacava.wire.Hangup, No } {
+priv fn handle(a: venacava.app.App, mut c: venacava.wire.Conn, r: venacava.wire.Request) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, venacava.machine.Machine, tls.Tls } fails { venacava.wire.Hangup, No } {
     let user = enter(a, r)?
     if r.path.starts_with("/sync/") { return venacava.sync_tree.answer(a, mut c, r, user)? }
     let call = Call { home: a.store.home(user), user, place: place_at(r.path)? }
@@ -187,7 +187,7 @@ priv fn throw_away(home: venacava.files.Home, place: venacava.paths.Place) needs
 }
 
 /// Receives a file.
-priv fn put(a: venacava.app.App, mut c: venacava.wire.Conn, r: venacava.wire.Request, call: Call) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, venacava.machine.Machine } fails { venacava.wire.Hangup, No } {
+priv fn put(a: venacava.app.App, mut c: venacava.wire.Conn, r: venacava.wire.Request, call: Call) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, venacava.machine.Machine, tls.Tls } fails { venacava.wire.Hangup, No } {
     // A part of a file would take the place of the whole.
     if r.header("Content-Range").is_some() { fail No { status: 400 } }
     has_parent(call.home, call.place)?
@@ -256,7 +256,7 @@ priv fn moment(text: str) -> Option<std.time.Timestamp> {
 }
 
 /// Writes the body to a file. A status of 0 means that nobody is left to be told.
-priv fn fill(mut c: venacava.wire.Conn, mut file: venacava.files.Incoming) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { No } {
+priv fn fill(mut c: venacava.wire.Conn, mut file: venacava.files.Incoming) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { No } {
     let piece = std.bytes.Bytes.with_capacity(venacava.wire.PIECE)
     while true {
         piece.clear()
@@ -267,7 +267,7 @@ priv fn fill(mut c: venacava.wire.Conn, mut file: venacava.files.Incoming) needs
 }
 
 /// Copies or moves something to the address in `Destination`.
-priv fn transfer(a: venacava.app.App, mut c: venacava.wire.Conn, r: venacava.wire.Request, call: Call) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { venacava.wire.Hangup, No } {
+priv fn transfer(a: venacava.app.App, mut c: venacava.wire.Conn, r: venacava.wire.Request, call: Call) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } fails { venacava.wire.Hangup, No } {
     let copy = r.method == "COPY"
     let from = call.place
     let to = destination(r)?
@@ -480,11 +480,11 @@ priv fn text_of(raw: [u8]) -> str {
     b.into_str_lossy()
 }
 
-pub fn body(mut c: venacava.wire.Conn, most: u64) -> std.bytes.Bytes needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { venacava.wire.Hangup, No } {
+pub fn body(mut c: venacava.wire.Conn, most: u64) -> std.bytes.Bytes needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { venacava.wire.Hangup, No } {
     c.read_all(most)? ?? fail No { status: 413 }
 }
 
-pub fn send_xml(mut c: venacava.wire.Conn, status: u16, out: std.bytes.Bytes) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { venacava.wire.Hangup } {
+pub fn send_xml(mut c: venacava.wire.Conn, status: u16, out: std.bytes.Bytes) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { venacava.wire.Hangup } {
     let h = venacava.wire.Headers.new()
     h.set("Content-Type", "application/xml; charset=utf-8")
     c.reply(status, h, out.view_of())?
@@ -563,7 +563,7 @@ pub fn push_names(mut out: std.bytes.Bytes, wanted: Vec<Name>, status: u16) {
     out.push_str("</D:prop><D:status>HTTP/1.1 $status ${http.reason(status)}</D:status></D:propstat>")
 }
 
-priv fn find(a: venacava.app.App, mut c: venacava.wire.Conn, r: venacava.wire.Request, call: Call) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { venacava.wire.Hangup, No } {
+priv fn find(a: venacava.app.App, mut c: venacava.wire.Conn, r: venacava.wire.Request, call: Call) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { venacava.wire.Hangup, No } {
     let e = call.home.stat(call.place) catch { x => fail of_files(x) }
     let data = body(mut c, MOST_XML)?
     let ask: Ask = .All
@@ -597,7 +597,7 @@ priv fn find(a: venacava.app.App, mut c: venacava.wire.Conn, r: venacava.wire.Re
 
 /// Changes properties. Only the time of a file can be, which Windows does after each copy. For
 /// its other wishes it is told that they were granted, or it would report an error.
-priv fn patch(a: venacava.app.App, mut c: venacava.wire.Conn, r: venacava.wire.Request, call: Call) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { venacava.wire.Hangup, No } {
+priv fn patch(a: venacava.app.App, mut c: venacava.wire.Conn, r: venacava.wire.Request, call: Call) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { venacava.wire.Hangup, No } {
     let e = call.home.stat(call.place) catch { x => fail of_files(x) }
     if !call.place.is_top() { may_change(a, call, r, call.place, false)? }
     let data = body(mut c, MOST_XML)?
@@ -643,7 +643,7 @@ priv fn push_lock(mut out: std.bytes.Bytes, x: Lock) needs { std.sys.Clock } {
     out.push_str("</D:lockroot></D:activelock>")
 }
 
-priv fn send_lock(mut c: venacava.wire.Conn, status: u16, x: Lock) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { venacava.wire.Hangup } {
+priv fn send_lock(mut c: venacava.wire.Conn, status: u16, x: Lock) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { venacava.wire.Hangup } {
     let out = std.bytes.Bytes.new()
     out.push_str(HEAD)
     out.push_str("<D:prop xmlns:D=\"DAV:\"><D:lockdiscovery>")
@@ -664,7 +664,7 @@ priv fn lasting(r: venacava.wire.Request) -> u64 {
     LONGEST_LOCK
 }
 
-priv fn lock(a: venacava.app.App, mut c: venacava.wire.Conn, r: venacava.wire.Request, call: Call) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, venacava.machine.Machine } fails { venacava.wire.Hangup, No } {
+priv fn lock(a: venacava.app.App, mut c: venacava.wire.Conn, r: venacava.wire.Request, call: Call) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, venacava.machine.Machine, tls.Tls } fails { venacava.wire.Hangup, No } {
     if call.place.is_top() { fail No { status: 403 } }
     let data = body(mut c, MOST_XML)?
     let until = std.sys.Clock.now() + lasting(r) * SECOND

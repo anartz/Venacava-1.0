@@ -206,7 +206,7 @@ priv fn told(names: Vec<str>) -> Vec<str> {
 }
 
 pub fn main() -> u8 needs { std.sys.Host } {
-    provide { venacava.machine.Own, std.tasks.PoolTasks } {
+    provide { venacava.machine.Own, std.tasks.PoolTasks, tls.Unaudited } {
         run() catch {
             Wrong { text } => {
                 std.sys.Stdio.eprintln("venacava: $text")
@@ -221,7 +221,7 @@ pub fn main() -> u8 needs { std.sys.Host } {
     }
 }
 
-priv fn run() needs { std.sys.Host, venacava.machine.Machine, std.tasks.Tasks } fails { Wrong } {
+priv fn run() needs { std.sys.Host, venacava.machine.Machine, std.tasks.Tasks, tls.Tls } fails { Wrong } {
     // This one has options of its own.
     if (std.sys.Env.arg(0) ?? "") == "sync" {
         // It has not been tried enough there, and it handles files that nobody has a copy of.
@@ -239,7 +239,7 @@ priv fn run() needs { std.sys.Host, venacava.machine.Machine, std.tasks.Tasks } 
 }
 
 /// Opens what is kept in the folder, or makes it.
-priv fn open(o: Options, door: MitralS.Settings) -> venacava.app.App needs { std.sys.Host, venacava.machine.Machine } fails { Wrong } {
+priv fn open(o: Options, door: MitralS.Settings) -> venacava.app.App needs { std.sys.Host, venacava.machine.Machine, tls.Tls } fails { Wrong } {
     let wrong = "can't use the folder ${o.data}"
     for dir in [o.data.clone(), "${o.data}/users"] {
         venacava.machine.Machine.make_private(dir) catch {
@@ -258,7 +258,7 @@ priv fn open(o: Options, door: MitralS.Settings) -> venacava.app.App needs { std
 }
 
 /// For somebody who can't sign in any more. Whoever may write to the folder may do that.
-priv fn new_password(o: Options, name: str) needs { std.sys.Host, venacava.machine.Machine } fails { Wrong } {
+priv fn new_password(o: Options, name: str) needs { std.sys.Host, venacava.machine.Machine, tls.Tls } fails { Wrong } {
     if !(std.sys.Fs.exists("${o.data}/venacava.json") ?? false) { fail Wrong { text: "there are no accounts in ${o.data}" } }
     let a = open(o, MitralS.Settings { source: .Plain, names: [], dir: "" })?
     defer venacava.app.App.close(move a)
@@ -268,7 +268,7 @@ priv fn new_password(o: Options, name: str) needs { std.sys.Host, venacava.machi
     say("Change it in the settings. If the server is running, start it again.")
 }
 
-priv fn start(o: Options) needs { std.sys.Host, venacava.machine.Machine, std.tasks.Tasks } fails { Wrong } {
+priv fn start(o: Options) needs { std.sys.Host, venacava.machine.Machine, std.tasks.Tasks, tls.Tls } fails { Wrong } {
     let a = open(o, door_of(o))?
     defer venacava.app.App.close(move a)
     let listener = http.listen_on(if o.local { http.LOOPBACK } else { http.ANY_ADDR }, o.port) catch { e => fail Wrong { text: "can't listen on port ${o.port}: $e. Vena Cava may be running already. If not, choose another one with --port" } }
@@ -322,7 +322,7 @@ priv fn greet(a: venacava.app.App, o: Options) needs { std.sys.Host, venacava.ma
 }
 
 /// Waits for connections and starts a task for each.
-priv fn welcome(a: venacava.app.App, listener: std.os.Fd) needs { std.sys.Host, venacava.machine.Machine, std.tasks.Tasks } {
+priv fn welcome(a: venacava.app.App, listener: std.os.Fd) needs { std.sys.Host, venacava.machine.Machine, std.tasks.Tasks, tls.Tls } {
     // A task can't take the connection with it, so it is handed over here.
     let line: std.sync.Channel<std.os.Fd> = std.sync.Channel.new(GUESTS)
     defer std.sync.Channel.close_drain(move line) { move fd => std.sys.Net.close_quiet(move fd) }
@@ -371,13 +371,13 @@ priv fn welcome(a: venacava.app.App, listener: std.os.Fd) needs { std.sys.Host, 
     }
 }
 
-priv fn next_guest(a: venacava.app.App, line: std.sync.Channel<std.os.Fd>) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, venacava.machine.Machine } {
+priv fn next_guest(a: venacava.app.App, line: std.sync.Channel<std.os.Fd>) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, venacava.machine.Machine, tls.Tls } {
     let fd = line.recv() catch { _ => return }
     converse(a, move fd) ?? ()
 }
 
 /// Answers all requests of a connection until the client leaves.
-pub fn converse(a: venacava.app.App, move fd: std.os.Fd) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, venacava.machine.Machine } fails { venacava.wire.Hangup } {
+pub fn converse(a: venacava.app.App, move fd: std.os.Fd) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, venacava.machine.Machine, tls.Tls } fails { venacava.wire.Hangup } {
     let c = venacava.wire.Conn.open(move fd, a.door)? ?? return
     defer venacava.wire.Conn.close(move c)
     a.guests.fetch_add(1, .Relaxed)

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: MIT
 // Copyright (C) 2026 anartz
 /// The door of a server: it takes a fresh connection and gives back one that is encrypted.
 namespace MitralS
@@ -50,7 +50,7 @@ pub struct Status {
 priv struct Batch { identity: tls.ServerIdentity, until: std.time.Timestamp, authority: Option<str>, made: std.time.Timestamp, files: i64 = 0, temporary: bool = false }
 
 /// What is in use: for TLS 1.3 a server of Blood's library, and for 1.2 the same certificate again.
-priv struct Live { server: Option<tls.TlsServer>, paper: Option<Paper>, status: Status, made: std.time.Timestamp, files: i64 = 0 }
+priv struct Live { server: Option<tls.Server>, paper: Option<Paper>, status: Status, made: std.time.Timestamp, files: i64 = 0 }
 
 /// What a public authority wants to see, while it checks a name.
 priv struct Trial {
@@ -77,7 +77,7 @@ pub struct Door {
 priv const HOUR: i64 = 3_600_000_000_000
 
 /// Opens a door, with certificates that can be used at once.
-pub fn Door.open(settings: Settings) -> Door needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Trouble } {
+pub fn Door.open(settings: Settings) -> Door needs { std.sys.Fs, std.sys.Clock, std.sys.Random, tls.Tls } fails { Trouble } {
     if settings.names.is_empty() && !(settings.source is .Plain) { fail Trouble.BadName { name: "" } }
     let settings = settings.clone()
     settings.names = without_repeats(settings.names)
@@ -97,7 +97,7 @@ priv fn without_repeats(names: Vec<str>) -> Vec<str> {
     out
 }
 
-pub fn Door.close(move d: Door) {
+pub fn Door.close(move d: Door) needs { tls.Tls } {
     let Door { live, trials, bridge, pairs, listener, .. } = move d
     if move listener.into_inner() is .Some(w) { w.release() }
     bridge_end(move bridge.into_inner(), move pairs)
@@ -110,9 +110,9 @@ priv fn end_trial(move t: Trial) {
     paper_wipe(move paper)
 }
 
-priv fn Live.end(move l: Live) {
+priv fn Live.end(move l: Live) needs { tls.Tls } {
     let Live { server, paper, .. } = move l
-    if move server is .Some(s) { tls.TlsServer.close(move s) }
+    if move server is .Some(s) { tls.Tls.close_server(move s) }
     if move paper is .Some(p) { paper_wipe(move p) }
 }
 
@@ -139,7 +139,7 @@ priv fn Door.set_problem(d: Door, text: str) {
 
 priv fn Door.ring(d: Door) { d.listener.with { mut l => if l is .Some(w) { w.wake() } } }
 
-priv fn gather(settings: Settings) -> Live needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Trouble } {
+priv fn gather(settings: Settings) -> Live needs { std.sys.Fs, std.sys.Clock, std.sys.Random, tls.Tls } fails { Trouble } {
     let now = std.sys.Clock.wall()
     if settings.source is .Plain {
         return Live { server: .None, paper: .None, status: Status { names: settings.names.clone(), until: std.time.Timestamp { ns: std.i64.MAX }, authority: .None, problem: "" }, made: now }
@@ -154,16 +154,24 @@ priv fn gather(settings: Settings) -> Live needs { std.sys.Fs, std.sys.Clock, st
 }
 
 /// Makes ready what connections need.
-priv fn live_of(settings: Settings, move batch: Batch) -> Live fails { Trouble } {
+priv fn live_of(settings: Settings, move batch: Batch) -> Live needs { tls.Tls } fails { Trouble } {
     let Batch { identity, until, authority, made, files, temporary } = move batch
     let paper = Paper { chain: identity.chain.clone(), key: identity.key.duplicate() }
     let identities: Vec<tls.ServerIdentity> = Vec.new_linear()
     identities.push(move identity)
-    match move (try tls.TlsServer.from_config(tls.ServerConfig { identities: move identities, fallback: .Some(0), alpn: ["http/1.1"] })) {
-        .Ok(server) => Live { server: .Some(move server), paper: .Some(move paper), status: Status { names: settings.names.clone(), until, authority, problem: "", temporary }, made, files }
-        .Err(e) => {
+    let config = tls.ServerConfig { identities: move identities, fallback: .Some(0), alpn: ["http/1.1"] }
+    // This tells better than opening it what is wrong with the certificates.
+    if (try config.validate()) is .Err(e) {
+        config.wipe()
+        paper_wipe(move paper)
+        fail Trouble.Refused { text: "$e" }
+    }
+    let opened: Option<tls.Server> = try tls.Tls.open_server(move config)
+    match move opened {
+        .Some(server) => Live { server: .Some(move server), paper: .Some(move paper), status: Status { names: settings.names.clone(), until, authority, problem: "", temporary }, made, files }
+        .None => {
             paper_wipe(move paper)
-            fail Trouble.Refused { text: "$e" }
+            fail Trouble.Refused { text: "no connections can be made with these certificates" }
         }
     }
 }
@@ -219,7 +227,7 @@ priv fn from_disk(settings: Settings, directory: str) -> Batch needs { std.sys.F
 /// from a public authority. For `Door.greet` it also carries the bytes of clients with TLS 1.2. It
 /// sleeps as long as there is nothing to do, and belongs into a task of its own.
 pub fn Door.keep(d: Door) needs {
-    std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.TlsRoots, std.sys.Unix, std.tasks.Tasks
+    std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.TlsRoots, std.sys.Unix, std.tasks.Tasks, tls.Tls
 } {
     if d.is_plain() { return }
     let carrier: Option<Carrier> = if d.settings.older { try carrier_open(d) } else { Option.None }
@@ -241,7 +249,7 @@ pub fn Door.keep(d: Door) needs {
     if move carrier is .Some(c) { carrier_close(d, move c) }
 }
 
-priv fn Door.carry(d: Door, move carrier: Option<Carrier>, until: u64) -> Option<Carrier> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Unix, std.sys.Random } {
+priv fn Door.carry(d: Door, move carrier: Option<Carrier>, until: u64) -> Option<Carrier> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Unix, std.sys.Random, tls.Tls } {
     match move carrier {
         .None => .None
         .Some(c) => {
@@ -295,13 +303,13 @@ priv fn file_times(chain: str, key: str) -> i64 needs { std.sys.Fs } {
 }
 
 /// Gets new certificates if it is time for them, or if there are others in the files.
-pub fn Door.look_after(d: Door) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.TlsRoots } {
+pub fn Door.look_after(d: Door) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.TlsRoots, tls.Tls } {
     if d.is_due() || d.is_replaced() { d.renew() }
 }
 
 /// Gets new certificates. Connections that are open keep theirs. If it fails, the old ones stay,
 /// and the status tells why. A public authority is never asked more often than once in an hour.
-pub fn Door.renew(d: Door) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.TlsRoots } {
+pub fn Door.renew(d: Door) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.TlsRoots, tls.Tls } {
     if d.settings.source is .Automatic { directory, contact } {
         let past = past_attempts(d, directory)
         if past.until > std.sys.Clock.wall().ns {
@@ -315,7 +323,7 @@ pub fn Door.renew(d: Door) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, st
 }
 
 /// Puts new certificates in the place of the old ones, or tells why there are none.
-priv fn Door.replace(d: Door, move got: Result<Live, Trouble>) needs { std.sys.Fs, std.sys.Clock } {
+priv fn Door.replace(d: Door, move got: Result<Live, Trouble>) needs { std.sys.Fs, std.sys.Clock, tls.Tls } {
     match move got {
         .Ok(fresh) => {
             d.live.with { mut live => std.mem.swap(mut live, mut fresh) }
@@ -334,7 +342,7 @@ priv fn Door.replace(d: Door, move got: Result<Live, Trouble>) needs { std.sys.F
 /// be done. It waits for the client, so it belongs into the task of the connection. Nothing comes
 /// back if the connection was no visit, such as a check by the authority; it is closed then.
 pub fn Door.greet(d: Door, move fd: std.os.Fd, deadline: u64) -> Option<http.Socket>
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { std.sys.IoError, tls.Error, Trouble } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } fails { std.sys.IoError, tls.Error, Trouble } {
     if d.is_plain() { return .Some(http.Socket.from_fd(move fd)?) }
     let a = arrive(move fd, .None, d.settings.older && has_bridge(d))?
     let line = d.wait_for(move a, deadline)? ?? return .None
@@ -348,14 +356,14 @@ pub fn Door.greet(d: Door, move fd: std.os.Fd, deadline: u64) -> Option<http.Soc
 /// Answers a connection to the port for plain HTTP, in the task of that connection: checks by a
 /// public authority get what they want, and everybody else is sent to HTTPS on `port`.
 pub fn Door.turn_away(d: Door, move fd: std.os.Fd, port: u16, deadline: u64)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { std.sys.IoError, Trouble } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } fails { std.sys.IoError, Trouble } {
     let a = d.receive_plain(move fd, port)?
     let line = d.wait_for(move a, deadline)? ?? return
     line.close()
 }
 
 /// Waits for the client at every step, until it is in or gone.
-priv fn Door.wait_for(d: Door, move a: Arrival, deadline: u64) -> Option<Line> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+priv fn Door.wait_for(d: Door, move a: Arrival, deadline: u64) -> Option<Line> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { std.sys.IoError } {
     let poll = match move (try std.sys.Poll.open()) {
         .Ok(p) => move p
         .Err(e) => {
