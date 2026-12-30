@@ -48,6 +48,21 @@ test "a door needs names, and good ones" {
     }
 }
 
+test "a program without TLS can only open a plain door" {
+    provide { std.sys.Host, tls.Disabled } {
+        let dir = std.r#test.TempDir.with_prefix("MitralS")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        Door.close(Door.open(Settings { source: .Plain, names: [], dir: "" })?)
+        match move (try Door.open(local(dir.path(), ["localhost"]))) {
+            .Ok(d) => {
+                Door.close(move d)
+                assert false
+            }
+            .Err(e) => assert e.text().contains("this program can't speak TLS")
+        }
+    }
+}
+
 /// Lets one client in and greets it. The answer is what went wrong.
 priv fn welcome(d: Door, listener: std.os.Fd) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } {
     let fd = std.sys.Net.accept(listener) catch { _ => return "nobody came" }
@@ -71,7 +86,7 @@ priv fn visit(listener: std.os.Fd, authority: str) -> str needs { std.sys.Host, 
 }
 
 test "a client gets in, also after the certificates changed" {
-    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited } {
+    provide { std.sys.Host, tls.Unaudited, std.tasks.PoolTasks } {
         let dir = std.r#test.TempDir.with_prefix("MitralS")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let d = Door.open(local(dir.path(), ["localhost", "127.0.0.1"]))?

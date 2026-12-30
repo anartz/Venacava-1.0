@@ -159,21 +159,17 @@ priv fn live_of(settings: Settings, move batch: Batch) -> Live needs { tls.Tls }
     let paper = Paper { chain: identity.chain.clone(), key: identity.key.duplicate() }
     let identities: Vec<tls.ServerIdentity> = Vec.new_linear()
     identities.push(move identity)
-    let config = tls.ServerConfig { identities: move identities, fallback: .Some(0), alpn: ["http/1.1"] }
-    // This tells better than opening it what is wrong with the certificates.
-    if (try config.validate()) is .Err(e) {
-        config.wipe()
-        paper_wipe(move paper)
-        fail Trouble.Refused { text: "$e" }
-    }
-    let opened: Option<tls.Server> = try tls.Tls.open_server(move config)
-    match move opened {
-        .Some(server) => Live { server: .Some(move server), paper: .Some(move paper), status: Status { names: settings.names.clone(), until, authority, problem: "", temporary }, made, files }
-        .None => {
+    let server = tls.Tls.open_server(tls.ServerConfig { identities: move identities, fallback: .Some(0), alpn: ["http/1.1"] }) catch {
+        tls.Error.Cert { .. } | tls.Error.Alert { .. } | tls.Error.Protocol { .. } | tls.Error.Truncated { .. } | tls.Error.Io { .. } | tls.Error.Disabled => {
             paper_wipe(move paper)
-            fail Trouble.Refused { text: "no connections can be made with these certificates" }
+            fail Trouble.Refused { text: "this program can't speak TLS" }
+        }
+        e => {
+            paper_wipe(move paper)
+            fail Trouble.Refused { text: "$e" }
         }
     }
+    Live { server: .Some(move server), paper: .Some(move paper), status: Status { names: settings.names.clone(), until, authority, problem: "", temporary }, made, files }
 }
 
 priv fn from_authority(settings: Settings, title: str) -> Batch needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Trouble } {
@@ -227,7 +223,7 @@ priv fn from_disk(settings: Settings, directory: str) -> Batch needs { std.sys.F
 /// from a public authority. For `Door.greet` it also carries the bytes of clients with TLS 1.2. It
 /// sleeps as long as there is nothing to do, and belongs into a task of its own.
 pub fn Door.keep(d: Door) needs {
-    std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.TlsRoots, std.sys.Unix, std.tasks.Tasks, tls.Tls
+    std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.TlsRoots, std.sys.Unix, tls.Tls, std.tasks.Tasks
 } {
     if d.is_plain() { return }
     let carrier: Option<Carrier> = if d.settings.older { try carrier_open(d) } else { Option.None }

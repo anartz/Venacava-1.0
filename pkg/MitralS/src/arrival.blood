@@ -188,11 +188,15 @@ priv fn listen(d: Door, move wire: tls.io.Wire, mut rx: std.bytes.Bytes, seed: [
 }
 
 priv fn begin_newer(d: Door, move wire: tls.io.Wire, seed: [u8; 32]) -> Turn needs { tls.Tls } {
-    let begun: Option<tls.Conn> = d.live.with { mut live => if live.server is .Some(s) { (try tls.Tls.accept(s, seed)).ok() } else { Option.None } }
-    match move begun {
+    match move d.accept(seed) {
         .Some(conn) => .On { coming: .Newer { conn: move conn }, wire: move wire }
         .None => .Out { wire: move wire }
     }
+}
+
+/// Begins a session of TLS 1.3 with the certificate in use.
+priv fn Door.accept(d: Door, seed: [u8; 32]) -> Option<tls.Conn> needs { tls.Tls } {
+    d.live.with { mut live => if live.server is .Some(s) { try tls.Tls.accept(s, seed) } else { Option.None } }
 }
 
 /// What came of answering a client's first message with TLS 1.2.
@@ -235,24 +239,23 @@ priv fn follow(move begun: Begun, move wire: tls.io.Wire, mut rx: std.bytes.Byte
 }
 
 priv fn go_newer(move conn: tls.Conn, move wire: tls.io.Wire, mut rx: std.bytes.Bytes) -> Turn needs { std.sys.Net, tls.Tls } {
-    // From here on Blood's library takes what it needs out of the wire itself.
     wire.queue_read(rx.view_of())
     rx.zeroize()
-    match try wire.step_handshake(conn) {
-        .Err(_) => {
-            tls.Tls.close(move conn)
-            farewell(move wire)
+    match (try wire.step_handshake(conn)) {
+        .Ok(.NeedMore) => {
+            // What isn't used yet waits here again, for the rest of it.
+            wire.take_read(mut rx)
+            send_on(Coming.Newer { conn: move conn }, move wire)
         }
-        .Ok(.NeedMore) => send_on(Coming.Newer { conn: move conn }, move wire)
         .Ok(.ServerEstablished { peer }) => {
             let stream = tls.io.Stream.from_conn(move wire, move conn, peer.alpn)
             let _ = stream.flush()
             .In { line: line_newer(move stream) }
         }
-        // That is how a client's side ends, and this is none.
-        .Ok(.Established { .. }) => {
+        // Why it failed is queued already.
+        .Err(_) | .Ok(.Established { .. }) => {
             tls.Tls.close(move conn)
-            .Out { wire: move wire }
+            farewell(move wire)
         }
     }
 }
