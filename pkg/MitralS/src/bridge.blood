@@ -110,7 +110,7 @@ priv fn agree_inside(d: Door, deadline: u64) -> Ends needs { std.sys.Net, std.sy
     let theirs = move begun ?? fail odd
     let made = d.bridge.with { mut b => b.made }
     let roots = d.bridge.with { mut b => b.roots.share() }
-    let asked = try tls.Tls.open_client(name, roots, [], [], tls.array32(seeds[0..32]), made)
+    let asked = try tls.Tls.open_client(name, roots, [], [], [], tls.array32(seeds[0..32]), made)
     roots.release()
     let ours = match move asked {
         .Ok(conn) => move conn
