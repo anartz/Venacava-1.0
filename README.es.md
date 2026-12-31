@@ -53,7 +53,7 @@ Medido en Linux de 64 bits:
 
 | | |
 |---|---|
-| El programa | Un archivo de unos 4,8 MB, sin nada que instalar y sin base de datos |
+| El programa | Un archivo de unos 4,4 MB, sin nada que instalar y sin base de datos |
 | Memoria cuando nadie la usa | 6 MB |
 | Memoria en uso | Unos 25 MB, y hasta 50 MB un momento mientras alguien entra |
 | Procesador cuando nadie la usa | Prácticamente nada |
@@ -277,7 +277,7 @@ con HTTPS, también en casa.
 
 ## Lo que debes saber antes de confiar en ella
 
-- Es la versión 0.2.1, y el propio Blood está todavía en pruebas. Guarda otra copia de tus archivos en otro
+- Es la versión 0.2.2, y el propio Blood está todavía en pruebas. Guarda otra copia de tus archivos en otro
   sitio.
 - Nadie ha auditado su seguridad, ni la criptografía de la biblioteca de Blood y de MitralS.
 - No tiene documentos de oficina, como sí tiene Nextcloud, ni aplicaciones propias para el móvil.
@@ -293,7 +293,7 @@ con HTTPS, también en casa.
 
 ## Compilarla
 
-Con Blood 0.0.28:
+Con Blood 0.0.29:
 
 ```sh
 blood test

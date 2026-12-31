@@ -20,11 +20,11 @@ jobs:
     steps:
       - run: git config --global core.autocrlf false
       - uses: actions/checkout@v4
-      - name: Blood 0.0.28
+      - name: Blood 0.0.29
         shell: pwsh
         run: |
-          curl.exe -fsSL --retry 5 -o "$env:RUNNER_TEMP\install.ps1" https://raw.githubusercontent.com/anomalyco/blood/v0.0.28/tools/install/install.ps1
-          & "$env:RUNNER_TEMP\install.ps1" -Version 0.0.28 -InstallRoot "$env:RUNNER_TEMP\blood" -NoPathUpdate
+          curl.exe -fsSL --retry 5 -o "$env:RUNNER_TEMP\install.ps1" https://raw.githubusercontent.com/anomalyco/blood/v0.0.29/tools/install/install.ps1
+          & "$env:RUNNER_TEMP\install.ps1" -Version 0.0.29 -InstallRoot "$env:RUNNER_TEMP\blood" -NoPathUpdate
           "$env:RUNNER_TEMP\blood\bin" >> $env:GITHUB_PATH
       - run: blood --version
       - run: blood check --all-errors

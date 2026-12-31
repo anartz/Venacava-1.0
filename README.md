@@ -50,7 +50,7 @@ Measured on 64-bit Linux:
 
 | | |
 |---|---|
-| The program | One file of about 4.8 MB, with nothing to install and no database |
+| The program | One file of about 4.4 MB, with nothing to install and no database |
 | Memory when nobody uses it | 6 MB |
 | Memory in use | About 25 MB, and up to 50 MB for a moment while people sign in |
 | Processor when nobody uses it | None to speak of |
@@ -269,7 +269,7 @@ HTTPS, also at home.
 
 ## What to know before you trust it
 
-- This is version 0.2.1, and Blood itself is still a preview. Keep a copy of your files somewhere else.
+- This is version 0.2.2, and Blood itself is still a preview. Keep a copy of your files somewhere else.
 - Nobody has audited its security, nor the cryptography of Blood's library and of MitralS.
 - It has no office documents, as Nextcloud does, and no apps of its own for phones.
 - The synchroniser is new. It was stopped by force hundreds of times while files were changing on both sides,
@@ -284,7 +284,7 @@ HTTPS, also at home.
 
 ## Building it
 
-With Blood 0.0.28:
+With Blood 0.0.29:
 
 ```sh
 blood test
