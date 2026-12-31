@@ -1,0 +1,54 @@
+// SPDX-License-Identifier: MIT
+// Copyright (C) 2026 anartz
+namespace MitralS
+
+/// What a client says that speaks TLS 1.2 alone, or whose word of TLS 1.3 got lost on the way.
+priv fn old_hello() -> Hello {
+    Hello { version: VERSION_1_2, random: [7; 32], suites: [0xc02b], groups: .Some([29]), schemes: [0x0403], name: "localhost" }
+}
+
+/// Begins with such a client. What the server answers is appended to `tx`.
+priv fn begin_old(newer: bool, mut tx: std.bytes.Bytes) -> Older needs { std.sys.Clock, std.sys.Random } fails { Trouble, tls.RuleBroken } {
+    let identity = new_authority("Test")?.issue(["localhost"])?
+    let paper = Paper { chain: identity.chain.clone(), key: identity.key.duplicate() }
+    identity.wipe()
+    let got = try older_begin(old_hello(), [1, 0, 0, 0], paper, [], newer, [9; 32], mut tx)
+    paper_wipe(move paper)
+    (move got)?
+}
+
+test "a client learns that both could speak TLS 1.3" {
+    provide { std.sys.Host } {
+        for newer in [true, false] {
+            let tx = std.bytes.Bytes.new()
+            older_wipe(begin_old(newer, mut tx)?)
+            // Behind the head of the record, that of the message, and the version.
+            let random: [u8] = tx.view_range(11, 43)
+            assert std.bytes.eq(random[24..32], b"DOWNGRD\x01") == newer
+        }
+    }
+}
+
+test "records without anything in them don't go on forever" {
+    provide { std.sys.Host } {
+        let tx = std.bytes.Bytes.new()
+        let o = begin_old(true, mut tx)?
+        let rx = std.bytes.Bytes.new()
+        // Half a head is no reason to complain yet.
+        rx.push_bytes([HANDSHAKE_RECORD, 3, 3])
+        let half = try older_step(mut o, mut rx, mut tx)
+        rx.push_bytes([0, 0])
+        let whole = try older_step(mut o, mut rx, mut tx)
+        older_wipe(move o)
+        assert half is .Ok(false)
+        assert whole is .Err(_)
+    }
+}
+
+test "a number that P-256 can't use is replaced" {
+    let far: [u8; 32] = [0xff; 32]
+    assert !tls.p256_scalar_valid(far)
+    assert tls.p256_scalar_valid(secret_number(far))
+    let good: [u8; 32] = [9; 32]
+    assert std.bytes.eq(secret_number(good), good)
+}

@@ -2,6 +2,8 @@
 name: Windows
 
 on:
+  # The button "Run workflow" on the page of the workflow.
+  workflow_dispatch:
   push:
     branches: [windows]
 
@@ -51,7 +53,7 @@ jobs:
         with: { name: 'venacava-${{ matrix.os }}', path: venacava.exe, retention-days: 5 }
       # The program that was just tested, so that it can go into a download.
       - name: Keep the program
-        if: matrix.os == 'windows-2022'
+        if: matrix.os == 'windows-2022' && github.ref == 'refs/heads/windows'
         run: |
           mkdir -Force built > $null; copy venacava.exe built\venacava.exe
           (Get-FileHash built\venacava.exe).Hash

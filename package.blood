@@ -3,7 +3,7 @@
 /// Your own cloud at home: a server for your files, written in Blood from end to end.
 Package {
     name: "venacava"
-    version: "0.2.0"
+    version: "0.2.1"
     entry: "venacava.main"
     // To ask Linux or Windows whether a program still has a file open (`files.writers`).
     // Windows also makes the folder with the files, and tells which network the router is in.
