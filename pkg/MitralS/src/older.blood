@@ -38,7 +38,8 @@ priv const FINISHED: u8 = 20
 
 /// What a cipher adds at most to a record.
 priv const RECORD_MORE: u64 = 24
-/// A client that only sends records without anything in them is let go after this many.
+/// A client that only sends records without anything in them is let go after this many in a row.
+/// OpenSSL has the same limit. Before there are keys, not even one is allowed.
 priv const EMPTY_MAX: u64 = 32
 /// The longest message that a client sends after its first.
 priv const MESSAGE_MAX: u64 = 1024
@@ -126,9 +127,9 @@ priv fn scheme_for(key: tls.ServerKey, offered: Vec<u16>) -> tls.SigScheme fails
 }
 
 /// Answers the first message of a client. `protocols` are those to speak within TLS, the best one
-/// first. `newer` tells whether this server speaks TLS 1.3 too: then a client that does so
-/// itself has to learn that somebody kept the two from it (RFC 8446 §4.1.3). What there is to
-/// send is appended to `tx`.
+/// first. `newer` tells whether this server speaks TLS 1.3 too. Then it always says so: a client
+/// that speaks it as well learns that somebody kept the two from it (RFC 8446 §4.1.3), and others
+/// don't mind. What there is to send is appended to `tx`.
 priv fn older_begin(hello: Hello, message: [u8], paper: Paper, protocols: Vec<str>, newer: bool, seed: [u8; 32], mut tx: std.bytes.Bytes) -> Older fails { tls.RuleBroken } {
     if !speaks_older(hello) { fail broken(.VersionDowngrade) }
     if newer && hello.suites.contains(FALLBACK) {
@@ -145,14 +146,13 @@ priv fn older_begin(hello: Hello, message: [u8], paper: Paper, protocols: Vec<st
     let drawn: [u8; 96] = [0; 96]
     tls.hkdf_expand(tls.HashAlg.Sha256, seed, "MitralS tls 1.2", mut drawn)
     defer std.mem.volatile_zero(mut drawn)
-    let own = tls.array32(drawn[0..32])
-    if !tls.p256_scalar_valid(own) { fail broken(.InternalError) }
+    let own = secret_number(tls.array32(drawn[0..32]))
     let randoms: [u8; 64] = [0; 64]
     for i in 0..32 {
         randoms[i] = hello.random[i]
         randoms[32 + i] = drawn[32 + i]
     }
-    if newer && speaks_newer(hello) {
+    if newer {
         let mark: [u8] = b"DOWNGRD\x01"
         for i in 0..8 { randoms[56 + i] = mark[i] }
     }
@@ -234,6 +234,13 @@ priv fn older_begin(hello: Hello, message: [u8], paper: Paper, protocols: Vec<st
         protocol
         empty: 0
     }
+}
+
+/// One number in four billion is none that P-256 can use. Then what is made of it takes its place.
+priv fn secret_number(drawn: [u8; 32]) -> [u8; 32] {
+    let own = drawn
+    while !tls.p256_scalar_valid(own) { own = sha256(own) }
+    own
 }
 
 /// The client's favourite of those that both can speak: all of them are good, and the client
@@ -333,12 +340,18 @@ priv fn whole_record(rx: [u8]) -> Option<u64> fails { tls.RuleBroken } {
 
 /// Goes on with agreeing on keys, as far as `rx` reaches. The answer is whether that is done.
 priv fn older_step(mut o: Older, mut rx: std.bytes.Bytes, mut tx: std.bytes.Bytes) -> bool fails { tls.RuleBroken } {
+    let at: u64 = 0
     while !(o.stage is .Open) {
-        let len = whole_record(rx.view_of())? ?? return false
-        o.take(rx.byte(0), rx.view_range(RECORD_HEAD, RECORD_HEAD + len), mut tx)?
-        rx.consume(RECORD_HEAD + len)
+        let len = whole_record(rx.view_range(at, rx.len()))? ?? break
+        // Each record has to bring something (RFC 5246 §6.2.1). Otherwise there would be no end to
+        // them, and whoever serves all clients with one thread would only serve this one.
+        if len == 0 { fail broken(.UnexpectedMessage) }
+        let from = at + RECORD_HEAD
+        o.take(rx.byte(at), rx.view_range(from, from + len), mut tx)?
+        at = from + len
     }
-    true
+    rx.consume(at)
+    o.stage is .Open
 }
 
 /// One record on the way to common keys.
@@ -367,7 +380,9 @@ priv fn Older.take(mut o: Older, kind: u8, body: [u8], mut tx: std.bytes.Bytes) 
         }
         .Finish => {
             if kind != HANDSHAKE_RECORD { fail broken(.UnexpectedMessage) }
+            let before = o.inbox.len()
             o.coming.unseal(kind, body, mut o.inbox)?
+            if o.inbox.len() == before { fail broken(.UnexpectedMessage) }
             let want = std.bytes.Bytes.new()
             o.push_finished("client finished", mut want)
             // A client may cut this message in pieces, though none does.
