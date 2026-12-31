@@ -54,7 +54,7 @@ Medido en Linux de 64 bits:
 | | |
 |---|---|
 | El programa | Un archivo de unos 4,4 MB, sin nada que instalar y sin base de datos |
-| Memoria cuando nadie la usa | 6 MB |
+| Memoria cuando nadie la usa | 5 MB |
 | Memoria en uso | Unos 25 MB, y hasta 50 MB un momento mientras alguien entra |
 | Procesador cuando nadie la usa | Prácticamente nada |
 | Una página con 30 archivos | 3 kB de datos y medio milisegundo de trabajo |
@@ -78,7 +78,7 @@ Para Mac todavía no hay. Sus navegadores y su Finder pueden usar uno que esté 
 
 | Navegador | Probado con |
 |---|---|
-| Hemoglobin | 0.7.4 |
+| Hemoglobin | 0.8.1 |
 | Chrome, Edge y los demás basados en Chromium | Chromium 159 |
 | Firefox | 153 ESR |
 | Safari | WebKitGTK 2.52, que tiene el mismo motor. No en un Mac ni en un iPhone |
