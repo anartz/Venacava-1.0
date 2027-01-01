@@ -55,13 +55,15 @@ Medido en Linux de 64 bits:
 |---|---|
 | El programa | Un archivo de unos 4,4 MB, sin nada que instalar y sin base de datos |
 | Memoria cuando nadie la usa | 5 MB |
-| Memoria en uso | Unos 25 MB, y hasta 50 MB un momento mientras alguien entra |
+| Memoria en uso | Unos 10 MB |
+| Memoria como mucho, un momento | 25 MB mientras alguien entra, 15 MB para hacer la copia pequeña de una foto de móvil, y 100 MB o más con un PNG enorme |
 | Procesador cuando nadie la usa | Prácticamente nada |
-| Una página con 30 archivos | 3 kB de datos y medio milisegundo de trabajo |
-| Un mes, con 10.000 eventos guardados | Unos 5 milisegundos |
+| Una página con 30 archivos | 3 kB de datos y un tercio de milisegundo de trabajo |
+| Una carpeta con 400 archivos | Unos 1,3 milisegundos |
+| Un mes, con 10.000 eventos guardados | Unos 4 milisegundos |
 | La lista de contactos, con 5.000 | Unos 6 milisegundos |
 | Mantener al día 10.000 archivos, cuando nada cambia | 14 MB de memoria en ese ordenador y el 0,1 % de su procesador |
-| Un .zip de 9 GB | Se hace mientras se descarga, con 27 MB de memoria |
+| Un .zip de 9 GB | Se hace mientras se descarga, con menos de 10 MB de memoria |
 
 ## Dónde funciona
 
@@ -277,7 +279,7 @@ con HTTPS, también en casa.
 
 ## Lo que debes saber antes de confiar en ella
 
-- Es la versión 0.2.3, y el propio Blood está todavía en pruebas. Guarda otra copia de tus archivos en otro
+- Es la versión 0.2.4, y el propio Blood está todavía en pruebas. Guarda otra copia de tus archivos en otro
   sitio.
 - Nadie ha auditado su seguridad, ni la criptografía de la biblioteca de Blood y de MitralS.
 - No tiene documentos de oficina, como sí tiene Nextcloud, ni aplicaciones propias para el móvil.
@@ -287,13 +289,14 @@ con HTTPS, también en casa.
   lo ha usado nadie durante días.
 - El calendario y los contactos se han probado con vdirsyncer y la biblioteca `caldav`, pero todavía no con
   un iPhone, un Mac, DAVx5 o Thunderbird de verdad.
-- Las fotos HEIC del iPhone se guardan y salen entre las fotos, pero sin vista previa.
+- Las fotos HEIC del iPhone se guardan y salen entre las fotos, pero sin vista previa. Igual las imágenes de más
+  de 67 megapíxeles, o de 32 si no son JPEG.
 - El WebDAV pasa las pruebas de `litmus`, salvo las que guardan propiedades propias junto a un archivo,
   que Vena Cava rechaza.
 
 ## Compilarla
 
-Con Blood 0.0.29:
+Con Blood 0.0.30:
 
 ```sh
 blood test

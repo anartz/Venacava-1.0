@@ -207,6 +207,7 @@ priv fn told(names: Vec<str>) -> Vec<str> {
 
 pub fn main() -> u8 needs { std.sys.Host } {
     provide { venacava.machine.Own, std.tasks.PoolTasks, tls.Unaudited } {
+        venacava.machine.Machine.keep_little()
         run() catch {
             Wrong { text } => {
                 std.sys.Stdio.eprintln("venacava: $text")

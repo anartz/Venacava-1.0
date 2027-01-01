@@ -1,0 +1,58 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 anartz
+namespace venacava.pages
+
+// What `View.rows` has to come to, as templates that see to all dangers by themselves.
+
+priv fn small_as_template(url: str, e: venacava.files.Entry, common: bool) -> html.Html {
+    if common { return html"<span class='pic'>${venacava.look.Icon.Common.html()}</span>" }
+    let kind = if e.folder { venacava.kinds.Kind.Folder } else { venacava.kinds.of(e.name) }
+    if kind is .Photo && venacava.picture.is_picture(venacava.paths.ending_of(e.name)) {
+        return html"<img class='pic' src='$url?thumb=${e.modified.ns}' alt='' loading='lazy' width='40' height='40'>"
+    }
+    html"<span class='pic ${kind.class()}'>${kind.icon().html()}</span>"
+}
+
+priv fn View.row_as_template(v: View, base: str, row: Row, picks: bool) -> html.Html {
+    let e = row.entry
+    let url = "$base/${e.place.url()}"
+    let when = v.when(e.modified)
+    let size = if e.folder { "" } else { v.lang.size(e.size) }
+    let where = html.when(!row.inside.is_empty()) { html"<span class='in'>${row.inside}</span>" }
+    let brief = html.when(!row.common) { html"<span class='in small'>${if e.folder { when.clone() } else { "$size · $when" }}</span>" }
+    let tick = html.when(picks) {
+        html"<label class='pick'><input type='checkbox' name='pick' value='${e.place.text().to_owned()}' aria-label='${v.say("Select", "Seleccionar")} ${e.name}'></label>"
+    }
+    let more = html.when(picks) {
+        let about = if e.folder { "/about/${e.place.url()}" } else { "$url#about" }
+        html"<a class='more' href='$about' aria-label='${v.say("Options for", "Opciones de")} ${e.name}'></a>"
+    }
+    html"<li>$tick<a class='open' href='$url'>${small_as_template(url, e, row.common)}<span class='name'>${e.name}$where$brief</span><span class='when'>$when</span><span class='size'>$size</span></a>$more</li>"
+}
+
+test "rows are the same as from a template, whatever the names" {
+    let names: Vec<str> = [
+        "Recipe.txt", "Beach.jpg", "Trip.mp4", "Song.flac", "Old.zip", "Report.pdf", "thing", ".hidden", "Año nuevo 🎉.webp"
+        "<script>alert(1)<script>.html", "a' onmouseover='alert(1)", "b\" onerror=\"alert(1).jpg", "&amp; &lt;b&gt;", "javascript:alert(1)", "100% #1?raw=1&x=2.png", "`{}()[]", "<li><ul>"
+    ]
+    let now = std.time.parse_rfc3339("2026-08-14T18:30:05Z")?
+    for lang in [venacava.lang.Lang.En, venacava.lang.Lang.Es] {
+        let v = View { lang, name: "emma", admin: false, seal: "x", zone: venacava.zone.Zone.utc(), now }
+        for base in ["/files", "/s/abc"] {
+            let all: Vec<Row> = []
+            for i in 0..names.len() * 8 {
+                let name = names[i / 8]
+                let place = venacava.paths.Place.parse("In <here> & 'there'/$name") ?? venacava.paths.Place.top()
+                assert place.name() == name
+                let modified = std.time.Timestamp { ns: now.ns - i.to_i64() * 3_600_000_000_000 }
+                let entry = venacava.files.Entry { name: name.clone(), place, folder: i % 2 == 1, size: i * 99_999, modified, id: i }
+                all.push(Row { entry, inside: if i % 4 > 1 { "With <Ann> & 'Bob'" } else { "" }, common: i % 8 > 3 })
+            }
+            for picks in [true, false] {
+                let want = html.each(all) { r => v.row_as_template(base, r, picks) }
+                let got = v.rows(base, all, picks)
+                assert got.into_str() == want.into_str()
+            }
+        }
+    }
+}

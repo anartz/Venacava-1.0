@@ -16,7 +16,7 @@ pub struct View {
 @derive(Copy, Eq)
 pub enum Tab { Files, Photos, Calendar, Contacts, Tasks, Links, Trash, Settings }
 
-pub const VERSION: str = "0.2.3"
+pub const VERSION: str = "0.2.4"
 
 pub fn View.say(v: View, en: str, es: str) -> str { v.lang.say(en, es) }
 
@@ -261,29 +261,95 @@ pub struct Row {
     pub common: bool = false
 }
 
-/// The small picture of a file, or a drawing of its kind.
-priv fn small(base: str, e: venacava.files.Entry, common: bool) -> html.Html {
-    if common { return html"<span class='pic'>${venacava.look.Icon.Common.html()}</span>" }
-    let kind = if e.folder { venacava.kinds.Kind.Folder } else { venacava.kinds.of(e.name) }
-    if kind is .Photo && venacava.picture.is_picture(venacava.paths.ending_of(e.name)) {
-        return html"<img class='pic' src='$base/${e.place.url()}?thumb=${e.modified.ns}' alt='' loading='lazy' width='40' height='40'>"
-    }
-    html"<span class='pic ${kind.class()}'>${kind.icon().html()}</span>"
+/// The rows of a list. There can be hundreds of them, and reading a template anew for each would
+/// be most of the work for a page. So they are put together by hand, and a test compares them
+/// with such a template. `raw_trusted` only gets what is written here. Whatever has to do with
+/// names goes through `text`, which makes it harmless between quotes, too. Addresses begin with
+/// `base`, so they can't be anything else than addresses of this server.
+pub fn View.rows(v: View, base: str, rows: Vec<Row>, picks: bool) -> html.Html {
+    let b = html.Buffer.with_capacity(rows.len() * 900)
+    for row in rows { v.put_row(mut b, base, row, picks) }
+    b.finish()
 }
 
-priv fn View.row(v: View, base: str, row: Row, picks: bool) -> html.Html {
+priv fn View.put_row(v: View, mut b: html.Buffer, base: str, row: Row, picks: bool) {
     let e = row.entry
-    let about = if e.folder { "/about/${e.place.url()}" } else { "$base/${e.place.url()}#about" }
+    let way = e.place.url()
+    let url = "$base/$way"
+    let when = v.when(e.modified)
     let size = if e.folder { "" } else { v.lang.size(e.size) }
-    let brief = if row.common { "" } else if e.folder { v.when(e.modified) } else { "$size · ${v.when(e.modified)}" }
-    let where = html.when(!row.inside.is_empty()) { html"<span class='in'>${row.inside}</span>" }
-    let tick = html.when(picks) {
-        html"<label class='pick'><input type='checkbox' name='pick' value='${e.place.text().to_owned()}' aria-label='${v.say("Select", "Seleccionar")} ${e.name}'></label>"
+    b.raw_trusted("<li>")
+    if picks {
+        b.raw_trusted("<label class='pick'><input type='checkbox' name='pick' value='")
+        b.text(e.place.text().to_owned())
+        b.raw_trusted("' aria-label='")
+        b.text(v.say("Select", "Seleccionar"))
+        b.raw_trusted(" ")
+        b.text(e.name)
+        b.raw_trusted("'></label>")
     }
-    let more = html.when(picks) {
-        html"<a class='more' href='$about' aria-label='${v.say("Options for", "Opciones de")} ${e.name}'></a>"
+    b.raw_trusted("<a class='open' href='")
+    b.text(url)
+    b.raw_trusted("'>")
+    put_small(mut b, url, e, row.common)
+    b.raw_trusted("<span class='name'>")
+    b.text(e.name)
+    if !row.inside.is_empty() {
+        b.raw_trusted("<span class='in'>")
+        b.text(row.inside)
+        b.raw_trusted("</span>")
     }
-    html"<li>$tick<a class='open' href='$base/${e.place.url()}'>${small(base, e, row.common)}<span class='name'>${e.name}$where${html.when(!brief.is_empty()) { html"<span class='in small'>$brief</span>" }}</span><span class='when'>${v.when(e.modified)}</span><span class='size'>$size</span></a>$more</li>"
+    if !row.common {
+        b.raw_trusted("<span class='in small'>")
+        if !e.folder {
+            b.text(size)
+            b.raw_trusted(" · ")
+        }
+        b.text(when)
+        b.raw_trusted("</span>")
+    }
+    b.raw_trusted("</span><span class='when'>")
+    b.text(when)
+    b.raw_trusted("</span><span class='size'>")
+    b.text(size)
+    b.raw_trusted("</span></a>")
+    if picks {
+        b.raw_trusted("<a class='more' href='")
+        if e.folder {
+            b.raw_trusted("/about/")
+            b.text(way)
+        } else {
+            b.text(url)
+            b.raw_trusted("#about")
+        }
+        b.raw_trusted("' aria-label='")
+        b.text(v.say("Options for", "Opciones de"))
+        b.raw_trusted(" ")
+        b.text(e.name)
+        b.raw_trusted("'></a>")
+    }
+    b.raw_trusted("</li>")
+}
+
+/// The small picture of a file, or a drawing of its kind.
+priv fn put_small(mut b: html.Buffer, url: str, e: venacava.files.Entry, common: bool) {
+    let kind = if e.folder { venacava.kinds.Kind.Folder } else { venacava.kinds.of(e.name) }
+    if !common && kind is .Photo && venacava.picture.is_picture(venacava.paths.ending_of(e.name)) {
+        b.raw_trusted("<img class='pic' src='")
+        b.text(url)
+        b.raw_trusted("?thumb=")
+        b.i64(e.modified.ns)
+        b.raw_trusted("' alt='' loading='lazy' width='40' height='40'>")
+        return
+    }
+    b.raw_trusted("<span class='pic")
+    if !common {
+        b.raw_trusted(" ")
+        b.raw_trusted(kind.class())
+    }
+    b.raw_trusted("'>")
+    b.html(if common { venacava.look.Icon.Common.html() } else { kind.icon().html() })
+    b.raw_trusted("</span>")
 }
 
 /// The way from the top to a folder.
@@ -397,7 +463,7 @@ pub fn View.folder(v: View, l: Listing, notice: html.Html) -> html.Html {
     let list = if l.rows.is_empty() {
         html"<div class='card none'>${venacava.look.Icon.Folder.html()}<strong>${v.say("Nothing here yet", "Aquí no hay nada todavía")}</strong>$tip</div>"
     } else {
-        html"<form class='picking' method='post' action='/do/pick'>${v.sealed()}${hidden("in", l.place.text().to_owned())}<div class='card'>${v.heads("/files", l)}<ul class='list'>${html.each(rows) { r => v.row("/files", r, true) }}</ul></div>${v.bulk(l.access.edit)}</form>"
+        html"<form class='picking' method='post' action='/do/pick'>${v.sealed()}${hidden("in", l.place.text().to_owned())}<div class='card'>${v.heads("/files", l)}<ul class='list'>${v.rows("/files", rows, true)}</ul></div>${v.bulk(l.access.edit)}</form>"
     }
     let rest = html.when(l.hidden > 0) {
         html"<p class='hint pad'><a href='/files/${l.place.url()}?all=1'>${v.say("Show ${venacava.lang.count(l.hidden, "hidden item", "hidden items")}", "Mostrar ${venacava.lang.count(l.hidden, "elemento oculto", "elementos ocultos")}")}</a></p>"
@@ -410,7 +476,7 @@ pub fn View.found(v: View, query: str, rows: Vec<Row>, cut: bool) -> html.Html {
     let list = if rows.is_empty() {
         html"<div class='card none'>${venacava.look.Icon.Search.html()}<strong>${v.say("Nothing found", "No hay resultados")}</strong><span>${v.say("Names are searched, not what is in the files.", "Se busca en los nombres, no dentro de los archivos.")}</span></div>"
     } else {
-        html"<form class='picking' method='post' action='/do/pick'>${v.sealed()}<div class='card'><ul class='list'>${html.each(rows) { r => v.row("/files", r, true) }}</ul></div>${v.bulk(true)}</form>"
+        html"<form class='picking' method='post' action='/do/pick'>${v.sealed()}<div class='card'><ul class='list'>${v.rows("/files", rows, true)}</ul></div>${v.bulk(true)}</form>"
     }
     let more = html.when(cut) { html"<p class='hint pad'>${v.say("There are more. Add a word to narrow it down.", "Hay más. Añade otra palabra para afinar.")}</p>" }
     v.page(.Files, title, query, html"<div class='title'><h1>$title</h1></div>$list$more")
@@ -863,7 +929,7 @@ pub fn View.shared_folder(v: View, base: str, title: str, l: Listing) -> html.Ht
     let list = if l.rows.is_empty() {
         html"<div class='card none'>${venacava.look.Icon.Folder.html()}<strong>${v.say("This folder is empty", "Esta carpeta está vacía")}</strong></div>"
     } else {
-        html"<div class='card'><ul class='list'>${html.each(rows) { r => v.row(base, r, false) }}</ul></div>"
+        html"<div class='card'><ul class='list'>${v.rows(base, rows, false)}</ul></div>"
     }
     public(v.lang, name, html"$way<div class='title'><h1>$name</h1><a class='btn main' href='$base/${l.place.url()}?zip=1'>${venacava.look.Icon.Down.html()}${v.say("Download all", "Descargar todo")}</a></div>$list$pager")
 }

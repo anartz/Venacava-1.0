@@ -42,12 +42,14 @@ pub service Machine {
     /// Whether the window with the text closes as soon as this program ends, as it does after a
     /// double click. Nobody could read then why it ended.
     fn has_own_window() -> bool
+    /// Has all large pieces of memory go back to the system as soon as nobody needs them.
+    fn keep_little()
 }
 
 /// All that this needs from the system, for `main` and tests.
-pub bundle Own = { std.os.Libc, Volumes, Kernel, Here }
+pub bundle Own = { std.os.Libc, Volumes, Heap, Kernel, Here }
 
-pub layer Here: Machine needs { std.sys.Fs, std.os.Libc, Volumes, Kernel } {
+pub layer Here: Machine needs { std.sys.Fs, std.os.Libc, Volumes, Heap, Kernel } {
     fn writers(path: str) -> Writers {
         if std.os.target() is .Linux { return leased(path) }
         if std.os.target() is .Windows {
@@ -88,6 +90,12 @@ pub layer Here: Machine needs { std.sys.Fs, std.os.Libc, Volumes, Kernel } {
         if !(std.os.target() is .Windows) { return false }
         let list: Vec<u32> = [0, 0]
         Kernel.console_processes(mut list, 2) == 1
+    }
+    fn keep_little() {
+        if std.os.target() is .Linux {
+            let _ = Heap.option(MMAP_THRESHOLD, LARGE)
+            let _ = Heap.option(TRIM_THRESHOLD, LARGE)
+        }
     }
 }
 
@@ -130,6 +138,18 @@ priv fn room_on_linux(path: str) -> Option<(u64, u64)> needs { Volumes } {
     let piece = long_at(told, 8)
     .Some((piece * long_at(told, 32), piece * long_at(told, 16)))
 }
+
+@target(os: "linux")
+pub shareable extern service Heap {
+    priv fn option(which: i32, value: i32) -> i32 = "mallopt"
+}
+
+/// The C library gives large pieces back at first. But each one that it gets makes it keep more the
+/// next time, up to 64 MB for each thread, even if that was the only photo of the day. It doesn't
+/// do so once it was told what to keep: no piece from `LARGE` on, and less than that of the rest.
+priv const MMAP_THRESHOLD: i32 = -3
+priv const TRIM_THRESHOLD: i32 = -1
+priv const LARGE: i32 = 1_048_576
 
 priv fn long_at(raw: [u8], at: u64) -> u64 { word_at(raw, at).to_u64() | word_at(raw, at + 4).to_u64() << 32 }
 
