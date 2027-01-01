@@ -85,6 +85,8 @@ priv struct Row {
     photo: bool
     /// The title without accents, to sort by.
     key: str
+    /// Whether that begins with a letter.
+    letter: bool
 }
 
 priv fn stop(status: u16, en: str, es: str) -> venacava.app.Stop { venacava.app.Stop { status, en: en.clone(), es: es.clone() } }
@@ -149,13 +151,13 @@ priv fn gather(a: venacava.app.App, here: venacava.app.Here, query: str) -> (Vec
         books.push(Book { id: id.clone(), name: t.shelf.about.name.clone() })
         for x in t.shelf.items {
             if x.facts.kind == "group" || !fits(x.facts, words) { continue }
-            rows.push(Row { spot: Spot { book: id.clone(), name: x.name.clone() }, title: x.facts.title.clone(), note: x.facts.note.clone(), etag: x.etag.clone(), photo: x.facts.kind == "photo", key: venacava.sorting.plain(x.facts.title) })
+            let key = venacava.sorting.plain(x.facts.title)
+            rows.push(Row { spot: Spot { book: id.clone(), name: x.name.clone() }, title: x.facts.title.clone(), note: x.facts.note.clone(), etag: x.etag.clone(), photo: x.facts.kind == "photo", letter: is_letter(key), key: move key })
         }
     }
     rows.sort_by { x, y =>
-        let left = is_letter(x.key)
         // Letters first, and numbers and signs behind them.
-        if left != is_letter(y.key) { return if left { Ordering.Less } else { Ordering.Greater } }
+        if x.letter != y.letter { return if x.letter { Ordering.Less } else { Ordering.Greater } }
         venacava.sorting.compare(x.key, y.key)
     }
     (books, rows)
@@ -353,9 +355,9 @@ priv fn photo(a: venacava.app.App, mut c: venacava.wire.Conn, r: venacava.wire.R
     if venacava.sending.has_version(r, etag) { return c.start(304, h, .Some(0))? }
     let made: Option<Vec<u8>> = .None
     if venacava.people.photo(sheet_of(data)?, 0) is .Some(raw) {
-        a.busy.acquire(1)
-        defer a.busy.release(1)
-        made = venacava.picture.shrink(raw.view_of(), if small { SMALL_SIDE } else { SIDE })
+        a.studio.places.acquire(1)
+        defer a.studio.places.release(1)
+        made = a.studio.shrink(raw.view_of(), if small { SMALL_SIDE } else { SIDE })
     }
     if made is .Some(jpeg) {
         h.set("Content-Type", "image/jpeg")
@@ -675,9 +677,9 @@ priv fn checked(a: venacava.app.App, v: venacava.pages.View, mut t: Typed, file:
     if t.card.name().is_empty() { return .Some(v.say("Give the contact a name, or at least a company, a phone or an e-mail address.", "Ponle un nombre al contacto, o al menos una empresa, un teléfono o un correo.")) }
     t.card.birthday = birthday_of(t) ?? return .Some(v.say("There is no such birthday. It needs a day and a month. The year can stay empty.", "Ese cumpleaños no existe. Hacen falta el día y el mes. El año puede quedar vacío."))
     if !file.is_empty() {
-        a.busy.acquire(1)
-        defer a.busy.release(1)
-        t.card.photo = .Some(venacava.picture.shrink(file.view_of(), SIDE) ?? return .Some(v.say("That picture can't be read. Use a JPEG, PNG, WebP or GIF, and choose it again.", "Esa imagen no se puede leer. Usa JPEG, PNG, WebP o GIF y vuelve a elegirla.")))
+        a.studio.places.acquire(1)
+        defer a.studio.places.release(1)
+        t.card.photo = .Some(a.studio.shrink(file.view_of(), SIDE) ?? return .Some(v.say("That picture can't be read. Use a JPEG, PNG, WebP or GIF, and choose it again.", "Esa imagen no se puede leer. Usa JPEG, PNG, WebP o GIF y vuelve a elegirla.")))
     }
     .None
 }

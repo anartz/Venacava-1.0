@@ -21,6 +21,8 @@ priv fn bare(c: u32) -> u32 {
 /// `s` in lower case and without accents. A Mac sends an accent as a character of its own,
 /// behind its letter, so those are left out.
 pub fn plain(s: str) -> str {
+    // Most names have none of those letters.
+    if std.text.is_ascii(s) { return std.text.ascii_lower_str(s) }
     let out = ""
     for c in std.text.lower(s).chars() {
         if c >= 0x300 && c < 0x370 { continue }

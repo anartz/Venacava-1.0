@@ -11,8 +11,7 @@ pub struct App {
     pub zone_name: str
     /// What the first user has to type in, so that nobody else in the network can be first.
     pub code: str
-    /// How many small pictures are made at once.
-    pub busy: std.sync.Semaphore
+    pub studio: venacava.picture.Studio
     /// How many connections are open.
     pub guests: std.sync.Atomic<u32>
     pub locks: venacava.dav.Locks
@@ -37,7 +36,7 @@ pub fn App.open(data: str, code: str, hint: str, door: MitralS.Settings) -> App
         zone_name: venacava.moments.name_here(hint, zone)
         zone
         code: code.clone()
-        busy: std.sync.Semaphore.new(2)
+        studio: venacava.picture.Studio.new()
         guests: std.sync.Atomic.new(0u32)
         locks: venacava.dav.Locks.new()
         watches: venacava.sync_tree.Watches.new()
@@ -382,18 +381,24 @@ pub fn place_of(r: venacava.wire.Request, start: str) -> venacava.paths.Place fa
 
 /// Sorts a list: folders first, and then as asked for.
 priv fn sorted(move entries: Vec<venacava.files.Entry>, order: venacava.pages.Order, reverse: bool) -> Vec<venacava.files.Entry> {
-    entries.sort_by { a, b =>
+    // Each name is made ready once, and not again for each comparison.
+    let all: Vec<(str, venacava.files.Entry)> = []
+    for e in move entries { all.push((venacava.sorting.plain(e.name), move e)) }
+    all.sort_by { x, y =>
+        let a = x.1
+        let b = y.1
         if a.folder != b.folder { return if a.folder { Ordering.Less } else { Ordering.Greater } }
-        let by_name = venacava.sorting.by_name(a.name, b.name)
         let by = match order {
-            .Name => by_name
+            .Name => Ordering.Equal
             .Date => a.modified.ns.cmp(b.modified.ns)
-            .Size => if a.folder { by_name } else { a.size.cmp(b.size) }
+            .Size => if a.folder { Ordering.Equal } else { a.size.cmp(b.size) }
         }
-        let whole = if by is .Equal { by_name } else { by }
+        let whole = if by is .Equal { venacava.sorting.compare(x.0, y.0) } else { by }
         if reverse { whole.reverse() } else { whole }
     }
-    entries
+    let out: Vec<venacava.files.Entry> = []
+    for (_, e) in move all { out.push(move e) }
+    out
 }
 
 /// What somebody may do with what is at a place.
@@ -443,7 +448,7 @@ priv fn listing(home: venacava.files.Home, place: venacava.paths.Place, r: venac
         hidden = before - entries.len()
     }
     let rows: Vec<venacava.pages.Row> = []
-    for e in sorted(move entries, order, reverse) { rows.push(venacava.pages.Row { entry: e.clone(), inside: "" }) }
+    for e in move sorted(move entries, order, reverse) { rows.push(venacava.pages.Row { entry: move e, inside: "" }) }
     venacava.pages.Listing { place: place.clone(), access: access(home, place), rows, order, reverse, hidden, all, page: std.num.parse_u64(r.param("page")) ?? 0 }
 }
 
@@ -456,7 +461,7 @@ priv fn App.content(a: App, mut c: venacava.wire.Conn, r: venacava.wire.Request,
         return true
     }
     if !r.param("thumb").is_empty() {
-        venacava.sending.thumb(mut c, r, home, e, a.busy)?
+        venacava.sending.thumb(mut c, r, home, e, a.studio)?
     } else if !r.param("raw").is_empty() {
         venacava.sending.file(mut c, r, home, e, .Show, r.param("raw") == "${e.modified.ns}")?
     } else if r.param("download") == "1" {

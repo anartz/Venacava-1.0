@@ -142,22 +142,28 @@ priv fn sight(a: venacava.app.App, here: venacava.app.Here, first: i64, end: i64
     let from = z.instant_here(first * DAY)
     let to = z.instant_here(end * DAY)
     let (cals, items) = look(a, here, { x => x.facts.kind != "VJOURNAL" && x.facts.from < to && x.facts.to >= from && x.facts.from > venacava.events.ALWAYS })?
-    let bits: Vec<venacava.pages.Bit> = []
+    // Each with its title as it is compared.
+    let found: Vec<(str, venacava.pages.Bit)> = []
     let cut = false
     for (cal, x) in items {
-        if bits.len() >= MOST {
+        if found.len() >= MOST {
             cut = true
             break
         }
         let s = sheet_of(here, cals[cal].id, x.name) ?? continue
         let times = venacava.events.times(mut z, s, from, to, MOST_OF_ONE)
         if times.len() == MOST_OF_ONE { cut = true }
-        for t in times { bits.push(bit_of(mut z, s, t, cal, x.name)) }
+        for t in times {
+            let bit = bit_of(mut z, s, t, cal, x.name)
+            found.push((venacava.sorting.plain(bit.title), move bit))
+        }
     }
-    bits.sort_by { p, q =>
-        let by = p.from.cmp(q.from)
-        if by is .Equal { venacava.sorting.by_name(p.title, q.title) } else { by }
+    found.sort_by { p, q =>
+        let by = p.1.from.cmp(q.1.from)
+        if by is .Equal { venacava.sorting.compare(p.0, q.0) } else { by }
     }
+    let bits: Vec<venacava.pages.Bit> = []
+    for (_, bit) in move found { bits.push(move bit) }
     venacava.pages.Sight { cals, bits, cut }
 }
 

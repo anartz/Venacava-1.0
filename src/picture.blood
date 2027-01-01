@@ -101,8 +101,36 @@ pub fn is_picture(ending: str) -> bool {
 
 /// Pictures with more pixels than that aren't opened, as they'd take too much memory: a small
 /// file can claim to be enormous. JPEG needs far less of it, as it is read at a smaller size.
-priv const MOST_PIXELS: u64 = 40_000_000
-priv const MOST_IN_JPEG: u64 = 250_000_000
+/// Blood's library makes none smaller that has more, so opening it would be for nothing.
+priv const MOST_PIXELS: u64 = image.DEFAULT_MAX_PIXELS
+priv const MOST_IN_JPEG: u64 = image.MAX_RASTER_PIXELS
+
+/// From so many pixels on, opening a picture takes more than about 50 MB.
+priv const MANY_PIXELS: u64 = 12_000_000
+priv const MANY_IN_JPEG: u64 = 50_000_000
+
+/// Where pictures are worked on. Only a few at once, as that takes memory, and only one of the
+/// very large ones.
+pub struct Studio {
+    pub places: std.sync.Semaphore
+    priv large: std.sync.Semaphore
+}
+
+pub fn Studio.new() -> Studio { Studio { places: std.sync.Semaphore.new(2), large: std.sync.Semaphore.new(1) } }
+
+/// The same as `shrink`, for whoever has one of the `places`.
+pub fn Studio.shrink(s: Studio, data: [u8], side: u32) -> Option<Vec<u8>> {
+    if is_large(data) { s.large.with_permit(1) { shrink(data, side) } } else { shrink(data, side) }
+}
+
+priv fn is_large(data: [u8]) -> bool {
+    let head = image.inspect(data, caps(data)) catch { _ => return false }
+    head.w.to_u64() * head.h.to_u64() > if head.format is .Jpeg { MANY_IN_JPEG } else { MANY_PIXELS }
+}
+
+priv fn caps(data: [u8]) -> image.Caps {
+    image.Caps { max_pixels: if data.len() > 2 && data[0] == 0xff && data[1] == 0xd8 { MOST_IN_JPEG } else { MOST_PIXELS } }
+}
 
 /// A small copy, as a JPEG that fits into a square of `side`, turned the right way up.
 pub fn shrink(data: [u8], side: u32) -> Option<Vec<u8>> {
@@ -110,7 +138,7 @@ pub fn shrink(data: [u8], side: u32) -> Option<Vec<u8>> {
 }
 
 priv fn shrunk(data: [u8], side: u32) -> Vec<u8> fails { image.Error } {
-    let caps = image.Caps { max_pixels: if data.len() > 2 && data[0] == 0xff && data[1] == 0xd8 { MOST_IN_JPEG } else { MOST_PIXELS } }
+    let caps = caps(data)
     let head = image.inspect(data, caps)?
     let longest = std.num.max(head.w, head.h)
     let full = if head.format is .Jpeg {
@@ -127,7 +155,7 @@ priv fn shrunk(data: [u8], side: u32) -> Vec<u8> fails { image.Error } {
         full
     }
     let flat = if head.has_alpha { image.flatten_rgba(small, 0xff_ffff)? } else { small }
-    let turned = turn(flat, if head.format is .Jpeg { notes(data).turn } else { 1 })
+    let turned = turn(move flat, if head.format is .Jpeg { notes(data).turn } else { 1 })
     image.jpeg_encode_420(turned, 80)?
 }
 
@@ -139,8 +167,8 @@ priv fn fit(w: u32, h: u32, side: u32) -> (u32, u32) {
 }
 
 /// Turns and mirrors a picture as `Notes.turn` says.
-priv fn turn(source: image.Image, how: u16) -> image.Image {
-    if how < 2 || how > 8 { return source.clone() }
+priv fn turn(move source: image.Image, how: u16) -> image.Image {
+    if how < 2 || how > 8 { return source }
     let w = source.w.to_u64()
     let h = source.h.to_u64()
     let on_side = how >= 5

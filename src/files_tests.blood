@@ -183,6 +183,7 @@ pub layer Holding(count: std.sync.Shared<Mutex<i64>>, taken: bool, free: u64): v
     fn room(_path: str) -> Option<(u64, u64)> { .Some((free, 1000)) }
     fn zone_name() -> str { "" }
     fn has_own_window() -> bool { false }
+    fn keep_little() {}
 }
 
 priv fn replace_all_ways(h: Home) -> str needs { std.sys.Fs, std.sys.Random, std.sys.Clock, venacava.machine.Machine } fails { Trouble } {

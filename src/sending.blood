@@ -169,9 +169,8 @@ priv const MOST: u64 = 100_000_000
 /// How large small pictures are, at most.
 priv const SIDE: u32 = 320
 
-/// Sends the small copy of a picture, and makes it first if need be. `busy` keeps too many from
-/// being made at once, as that takes memory.
-pub fn thumb(mut c: venacava.wire.Conn, r: venacava.wire.Request, home: venacava.files.Home, e: venacava.files.Entry, busy: std.sync.Semaphore)
+/// Sends the small copy of a picture, and makes it first if need be.
+pub fn thumb(mut c: venacava.wire.Conn, r: venacava.wire.Request, home: venacava.files.Home, e: venacava.files.Entry, studio: venacava.picture.Studio)
     needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } fails { venacava.wire.Hangup, venacava.files.Trouble } {
     let headers = venacava.wire.Headers.new()
     headers.set("X-Content-Type-Options", "nosniff")
@@ -185,7 +184,7 @@ pub fn thumb(mut c: venacava.wire.Conn, r: venacava.wire.Request, home: venacava
     }
     let data = match home.thumb(e) {
         .Some(found) => found
-        .None => make_thumb(home, e, busy)?
+        .None => make_thumb(home, e, studio)?
     }
     if data.is_empty() {
         headers.set("Content-Type", "image/svg+xml")
@@ -196,16 +195,16 @@ pub fn thumb(mut c: venacava.wire.Conn, r: venacava.wire.Request, home: venacava
     c.reply(200, headers, data.view_of())?
 }
 
-priv fn make_thumb(home: venacava.files.Home, e: venacava.files.Entry, busy: std.sync.Semaphore) -> Vec<u8>
+priv fn make_thumb(home: venacava.files.Home, e: venacava.files.Entry, studio: venacava.picture.Studio) -> Vec<u8>
     needs { std.sys.Fs, std.sys.Random } fails { venacava.files.Trouble } {
-    busy.acquire(1)
-    defer busy.release(1)
+    studio.places.acquire(1)
+    defer studio.places.release(1)
     // Somebody else may have made it while this one waited.
     if home.thumb(e) is .Some(found) { return found }
     let small: Vec<u8> = []
     if e.size <= MOST && !e.folder {
         let whole = home.read_start(e.place, MOST)?
-        small = venacava.picture.shrink(whole.view_of(), SIDE) ?? []
+        small = studio.shrink(whole.view_of(), SIDE) ?? []
     }
     home.keep_thumb(e, small)?
     small
