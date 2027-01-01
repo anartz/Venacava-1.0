@@ -161,7 +161,12 @@ priv fn couple_step(mut c: Couple) -> Step needs { std.sys.Net, std.sys.Clock, t
             c.outer.finish()
             c.inner.finish()
             c.end = .Some(std.sys.Clock.now() + LEAVING_TIME)
-        } else if !(up is .Moved) && !(down is .Moved) { return .Stays }
+        } else if !(up is .Moved) && !(down is .Moved) {
+            // Reading from an end also sends what waits there. If something is held for an end where
+            // nothing waits any more, it can go on now, and no poller would tell.
+            let ready = !c.up.is_empty() && !c.inner.wants_write() || !c.down.is_empty() && !c.outer.wants_write()
+            if !ready { return .Stays }
+        }
     }
     if !c.outer_left { c.outer_left = !(c.outer.leave() is .Blocked) }
     if !c.inner_left { c.inner_left = !(c.inner.leave() is .Blocked) }

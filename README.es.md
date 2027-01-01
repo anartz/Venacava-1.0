@@ -277,7 +277,7 @@ con HTTPS, también en casa.
 
 ## Lo que debes saber antes de confiar en ella
 
-- Es la versión 0.2.2, y el propio Blood está todavía en pruebas. Guarda otra copia de tus archivos en otro
+- Es la versión 0.2.3, y el propio Blood está todavía en pruebas. Guarda otra copia de tus archivos en otro
   sitio.
 - Nadie ha auditado su seguridad, ni la criptografía de la biblioteca de Blood y de MitralS.
 - No tiene documentos de oficina, como sí tiene Nextcloud, ni aplicaciones propias para el móvil.

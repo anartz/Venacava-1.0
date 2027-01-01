@@ -269,7 +269,7 @@ HTTPS, also at home.
 
 ## What to know before you trust it
 
-- This is version 0.2.2, and Blood itself is still a preview. Keep a copy of your files somewhere else.
+- This is version 0.2.3, and Blood itself is still a preview. Keep a copy of your files somewhere else.
 - Nobody has audited its security, nor the cryptography of Blood's library and of MitralS.
 - It has no office documents, as Nextcloud does, and no apps of its own for phones.
 - The synchroniser is new. It was stopped by force hundreds of times while files were changing on both sides,
