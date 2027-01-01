@@ -16,7 +16,7 @@ pub struct View {
 @derive(Copy, Eq)
 pub enum Tab { Files, Photos, Calendar, Contacts, Tasks, Links, Trash, Settings }
 
-pub const VERSION: str = "0.2.2"
+pub const VERSION: str = "0.2.3"
 
 pub fn View.say(v: View, en: str, es: str) -> str { v.lang.say(en, es) }
 
